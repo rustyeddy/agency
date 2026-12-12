@@ -1,12 +1,22 @@
 ---
 name: trader-dev
-description: Use when shipping GitHub changes. Route Claude to GPT review.
+description: Use when shipping Trader changes or running price studies.
 version: 1.10.0
 ---
 
 # Trader Dev
 
 Run a GitHub issue through Claude Code implementation, independent GPT review and tests, and a linked pull request. Stop before merge unless the user explicitly authorizes it. This is a manually invoked development workflow, not a deployment workflow.
+
+## Route research before opening an issue
+
+For historical counts or patterns, use Investor for the study and Trader for prices; do not substitute a baseline backtest. Implement reusable price studies as tested Go in Investor, following the repository's development practices, and catalog their protocols in `docs/studies/`. Do not present an ad hoc script as the finished implementation. Store each execution's spec, provenance, results and report separately under the configured Portfolio root at `research/<research-id>/studies/<study-id>/`, and leave evidence unpublished unless asked. For candle-direction research, compare each bar's close to its own open: higher is up, lower is down, equal is flat; close-to-close answers a different question. See `references/price-studies.md` for retrieval, denominator checks, and reproduction. Apply the repository's issue and review workflow to code changes; don't start it merely to investigate historical data.
+
+## Issue plans and review follow-up
+
+When Rusty explicitly asks for an implementation plan on an issue, post it on that issue with open questions and proposed assumptions, then read his follow-up before implementing; the issue is the review record. Do not infer authorization to publish a plan from an ordinary request for analysis.
+
+After addressing Trader PR review findings, reply to the relevant inline comments with the resolution, and do not resolve review threads unless asked; this preserves the review trail.
 
 ## Invocation
 
