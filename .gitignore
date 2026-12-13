@@ -29,6 +29,15 @@ go.work.sum
 # env file
 .env
 
+# Hermes agent runtime state and credentials; do not distribute
+agents/*/auth.json
+agents/*/mcp-tokens/
+agents/*/vault/
+agents/*/state.db*
+agents/*/sessions/
+agents/*/memories/
+agents/*/logs/
+
 # Editor/IDE
 # .idea/
 # .vscode/
