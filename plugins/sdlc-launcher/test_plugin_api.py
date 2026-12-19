@@ -19,10 +19,23 @@ class ApiTests(unittest.TestCase):
         app.include_router(module.router)
         self.client = TestClient(app)
 
-    def test_backend_refuses_write_mode_and_arbitrary_flags(self):
+    def test_backend_refuses_unknown_mode_and_arbitrary_flags(self):
         for body in ({'target': 'strategies 72', 'mode': 'start'},
                      {'target': 'strategies 72', 'mode': 'dry-run', 'args': ['--write']}):
             self.assertEqual(self.client.post('/runs', json=body).status_code, 422)
+
+    def test_local_issue_run_queues_fixed_command_for_canonical_issue(self):
+        url = 'https://github.com/rustyeddy/strategies/issues/73'
+        body = {'target': url}
+        future = Future()
+        with patch.object(module, 'RUNS', {}), patch.object(module.POOL, 'submit', return_value=future) as submit:
+            self.assertEqual(self.client.post('/develop', json={**body, 'target': url.replace('/issues/', '/pull/')}).status_code, 422)
+            self.assertEqual(self.client.post('/develop', json={**body, 'package': './internal/example'}).status_code, 422)
+            self.assertEqual(self.client.post('/develop', json={**body, 'publish': True}).status_code, 422)
+            response = self.client.post('/develop', json=body)
+            self.assertEqual(response.status_code, 202)
+            submit.assert_called_once_with(module.invoke_script, 'sdlc_develop.py', ['--', url])
+            self.assertEqual(self.client.get('/runs/latest').json()['run_id'], response.json()['run_id'])
 
     def test_preview_resolves_live_pr(self):
         target = self.client.post('/preview', json={'target': 'strategies 72'})
@@ -32,6 +45,19 @@ class ApiTests(unittest.TestCase):
 
     def test_unknown_run_is_not_found(self):
         self.assertEqual(self.client.get('/runs/unknown').status_code, 404)
+
+    def test_resume_queues_only_the_recovery_path(self):
+        url = 'https://github.com/rustyeddy/strategies/issues/73'
+        with patch.object(module, 'RUNS', {}), patch.object(module.POOL, 'submit', return_value=Future()) as submit:
+            response = self.client.post('/develop/resume', json={'target': url})
+            self.assertEqual(response.status_code, 202)
+            submit.assert_called_once_with(module.invoke_script, 'sdlc_develop.py', ['--resume', '--', url])
+
+    def test_saved_checkpoints_are_discoverable_when_run_cache_is_empty(self):
+        saved = {'items': [{'url': 'https://github.com/rustyeddy/strategies/issues/73'}]}
+        with patch.object(module, 'RUNS', {}), patch.object(module, 'invoke_script', return_value=saved) as invoke:
+            self.assertEqual(self.client.get('/develop/resumable').json(), saved)
+            invoke.assert_called_once_with('sdlc_develop.py', ['--list-resumable'])
 
     def test_cleanup_requires_one_time_preview_confirmation(self):
         plan = {'state': 'ready', 'url': 'https://github.com/rustyeddy/strategies/pull/77', 'fingerprint': 'x'*64}

@@ -96,3 +96,37 @@ class CleanupTests(unittest.TestCase):
         manager = Cleanup(self.repo, replace(self.pr, state='OPEN', merge=None), expected_origins={str(self.remote)})
         with self.assertRaisesRegex(CleanupError, 'verified merged PR'):
             manager.preview()
+
+    def test_squash_with_exact_tree_removes_owned_branch_and_preserves_unrelated_edits(self):
+        self.git('switch', '-c', 'squash-test')
+        self.git('commit', '--allow-empty', '-m', 'squashed topic')
+        squash = self.git('rev-parse', 'HEAD')
+        self.git('push', '--force', 'origin', 'HEAD:main')
+        self.git('switch', 'main')
+        self.record()
+        keep = self.repo / 'personal.txt'
+        keep.write_text('keep my work\n')
+        manager = Cleanup(self.repo, replace(self.pr, merge=squash), expected_origins={str(self.remote)})
+        plan = manager.preview()
+        self.assertEqual(plan['branch_proof'], 'squash-tree-match')
+        result = manager.apply(plan['fingerprint'])
+        self.assertEqual(result['main_after'], squash)
+        self.assertEqual(keep.read_text(), 'keep my work\n')
+        self.assertFalse(self.work.exists())
+        self.assertEqual(self.git('branch', '--list', 'test/owned'), '')
+
+    def test_local_file_collision_leaves_user_work_and_branch_alone(self):
+        self.git('switch', 'build-merge')
+        (self.repo / 'collision.txt').write_text('upstream\n')
+        self.git('add', 'collision.txt')
+        self.git('commit', '-m', 'upstream file')
+        self.git('push', 'origin', 'HEAD:main')
+        self.git('switch', 'main')
+        self.record()
+        local = self.repo / 'collision.txt'
+        local.write_text('my file\n')
+        with self.assertRaisesRegex(CleanupError, 'overlap'):
+            self.cleanup.preview()
+        self.assertTrue(self.work.exists())
+        self.assertEqual(self.git('rev-parse', 'main'), self.base)
+        self.assertEqual(local.read_text(), 'my file\n')

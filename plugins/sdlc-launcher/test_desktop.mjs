@@ -7,8 +7,10 @@ const requests = []
 let pane
 let revealed
 let latest = { state: 'idle' }
+let saved = []
 let latestOptions
 let cleanupScenario = false
+let issueScenario = false
 let state = []
 let slot = 0
 const jsx = (type, props) => ({ type, props })
@@ -17,6 +19,7 @@ const exportsByModule = {
   '@hermes/plugin-sdk': { Button: 'button', Input: 'input', PALETTE_AREA: 'palette', ROUTES_AREA: 'routes',
     SIDEBAR_PROFILE_GROUP_HEADER_AREA: 'sidebar', useValue: value => value,
     useQuery: options => {
+      if (options.queryKey[1] === 'resumable') return { data: { items: saved }, refetch: async () => {} }
       latestOptions = options
       return { data: latest, refetch: async () => { latest = await options.queryFn() } }
     },
@@ -45,10 +48,13 @@ plugin.namespace.default.register({
   onDispose: () => {},
   rest: async (path, options) => {
     requests.push({ path, options })
-    if (path === '/preview') return { kind: 'pr', state: cleanupScenario ? 'merged' : 'open', number: 72, repo: 'rustyeddy/strategies', url: canonical, checkout: '/src/strategies' }
+    if (path === '/preview') return issueScenario
+      ? { kind: 'issue', state: 'open', number: 73, repo: 'rustyeddy/strategies', url: 'https://github.com/rustyeddy/strategies/issues/73', checkout: '/src/strategies' }
+      : { kind: 'pr', state: cleanupScenario ? 'merged' : 'open', number: 72, repo: 'rustyeddy/strategies', url: canonical, checkout: '/src/strategies' }
     if (path === '/cleanup/preview') return { state: 'ready', token: 'test-token', checkout: '/src/strategies', remove_worktree: true, worktree: '/src/test-owned', remove_branch: true, branch: 'test/owned' }
     if (path === '/cleanup/apply') return { run_id: 'test-cleanup' }
     if (path === '/runs') return { run_id: 'test-run' }
+    if (path === '/develop' || path === '/develop/resume') return { run_id: 'test-development' }
     if (path === '/runs/latest') return { state: 'running', requested_target: canonical, mode: 'review' }
     throw new Error(path)
   }
@@ -106,4 +112,43 @@ assert.equal(requests.filter(request => request.path === '/cleanup/apply').lengt
 button('Confirm local cleanup').props.onClick()
 await new Promise(resolve => setImmediate(resolve))
 assert.equal(requests.find(request => request.path === '/cleanup/apply').options.body.token, 'test-token')
-console.log('Sidebar, review reopening, and separate cleanup preview and confirmation passed (SDK harness).')
+cleanupScenario = false
+issueScenario = true
+state = []
+const issueURL = 'https://github.com/rustyeddy/strategies/issues/73'
+latest = { state: 'finished', kind: 'issue', mode: 'dry-run', url: issueURL, summary: 'Dry-run result' }
+const resume = button('Continue to development')
+assert.ok(resume, 'a reopened completed issue dry run offers to continue')
+resume.props.onClick()
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(requests.at(-1).path, '/preview')
+assert.equal(requests.at(-1).options.body.target, issueURL)
+assert.equal(requests.some(request => request.path === '/develop'), false)
+const develop = 'Run development locally'
+assert.equal(button(develop)?.props.disabled, false)
+assert.equal(all(render(), 'input').some(input => input.props['aria-label'] === 'Go package'), false)
+assert.equal(button('Review PR (read-only)'), undefined)
+assert.ok(all(render(), 'button').findIndex(node => node.props.children === develop) <
+  all(render(), 'button').findIndex(node => node.props.children === 'Dry Run'))
+button(develop).props.onClick()
+await new Promise(resolve => setImmediate(resolve))
+const sent = requests.find(request => request.path === '/develop')
+assert.equal(sent.options.body.target, issueURL)
+assert.deepEqual(Object.keys(sent.options.body), ['target'])
+state = []
+latest = { state: 'failed', mode: 'develop-local', requested_target: issueURL, error: 'Timed out.' }
+const resumeDevelopment = button('Resume development')
+assert.ok(resumeDevelopment, 'a failed run offers to resume without a new preview')
+resumeDevelopment.props.onClick()
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(requests.find(request => request.path === '/develop/resume').options.body.target, issueURL)
+assert.equal(requests.filter(request => request.path === '/develop').length, 1)
+state = []
+latest = { state: 'idle' }
+saved = [{ url: issueURL, repo: 'rustyeddy/strategies', number: 73, branch: 'sdlc/saved-73' }]
+const afterRestart = button('Resume development · strategies #73')
+assert.ok(afterRestart, 'a durable checkpoint is reachable even when no recent runs are loaded')
+afterRestart.props.onClick()
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(requests.filter(request => request.path === '/develop/resume').at(-1).options.body.target, issueURL)
+console.log('Sidebar, review reopening, separate cleanup confirmation, and local issue development passed (SDK harness).')

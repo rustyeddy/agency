@@ -40,6 +40,11 @@ class RunInput(TargetInput):
     mode: Literal['dry-run', 'review']
 
 
+class DevelopInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    target: str = Field(pattern=r'^https://github\.com/rustyeddy/(strategies|trader)/issues/[1-9][0-9]{0,9}$')
+
+
 class CleanupConfirmation(BaseModel):
     model_config = ConfigDict(extra='forbid')
     token: str = Field(pattern=r'^[a-f0-9]{32}$')
@@ -53,11 +58,11 @@ def invoke_script(script, args):
     try:
         response = subprocess.run(
             [sys.executable, '-B', str(AGENCY / 'bin' / script), *args],
-            cwd=AGENCY, capture_output=True, text=True, timeout=145,
+            cwd=AGENCY, capture_output=True, text=True, timeout=1800 if script == 'sdlc_develop.py' else 145,
         )
         if response.returncode:
             for line in reversed(response.stderr.splitlines()):
-                for prefix in ('SDLC preflight stopped: ', 'SDLC cleanup stopped: '):
+                for prefix in ('SDLC preflight stopped: ', 'SDLC cleanup stopped: ', 'SDLC development stopped: '):
                     if line.startswith(prefix):
                         return {'error': line.removeprefix(prefix)[:800]}
             return {'error': 'Launcher failed before it returned a result.'}
@@ -81,6 +86,30 @@ def start(payload: RunInput):
     with LOCK:
         run_id = enqueue(payload.mode, payload.target, invoke, payload.mode, payload.target)
     return {'run_id': run_id}
+
+
+@router.post('/develop', status_code=202)
+def develop(payload: DevelopInput):
+    with LOCK:
+        run_id = enqueue('develop-local', payload.target, invoke_script, 'sdlc_develop.py',
+                         ['--', payload.target])
+    return {'run_id': run_id}
+
+
+@router.post('/develop/resume', status_code=202)
+def resume_development(payload: DevelopInput):
+    with LOCK:
+        run_id = enqueue('develop-local', payload.target, invoke_script, 'sdlc_develop.py',
+                         ['--resume', '--', payload.target])
+    return {'run_id': run_id}
+
+
+@router.get('/develop/resumable')
+def resumable_development():
+    result = invoke_script('sdlc_develop.py', ['--list-resumable'])
+    if 'error' in result:
+        raise HTTPException(503, detail=result['error'])
+    return result
 
 
 def enqueue(mode, target, worker, *args):

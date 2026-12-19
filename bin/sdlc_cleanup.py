@@ -160,6 +160,64 @@ class Cleanup:
             raise CleanupError('Unable to verify remote main.')
         return refs[wants[0]]
 
+    def commit_shape(self, sha, *, network):
+        result = command(self.args('show', '-s', '--format=%H %T %P', sha))
+        if not result.returncode:
+            identity, tree, *parents = result.stdout.split()
+        elif network:
+            row = json.loads(checked(['gh', 'api', f'repos/{self.pr.repo}/commits/{sha}']))
+            identity, tree = row['sha'], row['commit']['tree']['sha']
+            parents = [item['sha'] for item in row['parents']]
+        else:
+            raise CleanupError('Could not verify the squash commit locally after fetch.')
+        if identity != sha or not oid(tree) or not all(map(oid, parents)):
+            raise CleanupError('Could not verify exact commit trees and parents.')
+        return tree, parents
+
+    def branch_proof(self, remote, *, network):
+        pr = self.pr
+        if self.ancestor(pr.head, remote, network=network):
+            return 'ancestor'
+        merge_tree, parents = self.commit_shape(pr.merge, network=network)
+        head_tree, _ = self.commit_shape(pr.head, network=network)
+        if (len(parents) == 1 and merge_tree == head_tree
+                and self.ancestor(parents[0], pr.head, network=network)):
+            return 'squash-tree-match'
+        raise CleanupError('The topic history is not an ancestor and an exact squash tree match cannot be proven; local branch retained.')
+
+    def retained_edits(self):
+        status = command(self.args('status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'))
+        if status.returncode:
+            raise CleanupError('Could not read the retained checkout status.')
+        paths = {}
+        for entry in status.stdout.split('\0'):
+            if not entry:
+                continue
+            name = entry[3:]
+            path = self.checkout / name
+            if path.is_symlink():
+                value = 'link:' + os.readlink(path)
+            elif path.is_file():
+                with path.open('rb') as stream:
+                    value = hashlib.file_digest(stream, 'sha256').hexdigest()
+            else:
+                value = 'absent' if not path.exists() else f'mode:{path.stat().st_mode}'
+            index = self.git('ls-files', '--stage', '--', name) if entry[0] not in ' ?' else ''
+            paths[name] = (entry[:2], value, index)
+        return paths
+
+    def incoming_paths(self, before, after):
+        if before == after:
+            return set()
+        diff = command(self.args('diff', '--name-only', '--no-renames', '-z', before, after, '--'))
+        if not diff.returncode:
+            return set(diff.stdout.split('\0')) - {''}
+        compared = json.loads(checked(['gh', 'api', f'repos/{self.pr.repo}/compare/{before}...{after}']))
+        files = compared.get('files')
+        if not isinstance(files, list) or len(files) >= 300:
+            raise CleanupError('Cannot verify the complete incoming file list; local edits were preserved.')
+        return {name for row in files for name in (row['filename'], row.get('previous_filename')) if name}
+
     def preview(self):
         pr = self.pr
         if pr.state != 'MERGED' or not oid(pr.merge):
@@ -174,7 +232,7 @@ class Cleanup:
         result = {**asdict(pr), 'checkout': str(self.checkout), 'main_before': local, 'remote_main': remote,
                   'worktree': str(path) if path else None, 'remove_worktree': bool(linked),
                   'remove_branch': branch is not None, 'remove_tracking_ref': tracking is not None}
-        if not linked and not branch and not tracking and (path is None or not os.path.lexists(path)):
+        if not linked and not branch and not tracking and (path is None or not os.path.lexists(path)) and (path is None or local == remote):
             return {**result, 'state': 'already-clean'}
         if path is None:
             raise CleanupError('No verified SDLC ownership record; no local artifacts will be removed.')
@@ -189,16 +247,23 @@ class Cleanup:
             raise CleanupError('A local topic ref moved since the merged head.')
         if linked and self.git('status', '--porcelain=v1', '--untracked-files=all', '--ignored', cwd=path):
             raise CleanupError('The PR worktree is dirty, including untracked or ignored files.')
-        if self.git('status', '--porcelain=v1', '--untracked-files=all'):
-            raise CleanupError('The retained checkout is dirty; no stash or reset is permitted.')
         if any(w.get('branch') == 'refs/heads/main' and w.get('worktree') != str(self.checkout) for w in worktrees):
             raise CleanupError('main is checked out in another worktree.')
         current = self.git('symbolic-ref', '--short', 'HEAD')
         if not local or not self.ancestor(local, remote, network=True):
             raise CleanupError('Local main cannot be fast-forwarded to remote main.')
-        if any(not self.ancestor(sha, remote, network=True) for sha in (pr.head, pr.merge)):
-            raise CleanupError('Remote main does not retain the verified merged head and merge commit.')
-        result.update(state='ready', current_branch=current)
+        if not self.ancestor(pr.merge, remote, network=True):
+            raise CleanupError('Remote main does not retain the verified merge commit.')
+        proof = self.branch_proof(remote, network=True) if branch is not None else 'already-absent'
+        edits = self.retained_edits()
+        if edits and current != 'main':
+            raise CleanupError('The retained checkout has local changes off main; will not switch branches.')
+        incoming = self.incoming_paths(local, remote) if edits else set()
+        if any(a == b or a.startswith(b + '/') or b.startswith(a + '/') for a in edits for b in incoming):
+            raise CleanupError('Incoming main changes overlap local edits; no checkout updates or removals were made.')
+        edits_hash = hashlib.sha256(json.dumps(edits, sort_keys=True).encode()).hexdigest()
+        result.update(state='ready', current_branch=current, branch_proof=proof,
+                      preserved_local_paths=len(edits), local_edits_fingerprint=edits_hash)
         raw = json.dumps(result, sort_keys=True, separators=(',', ':')).encode()
         return {**result, 'fingerprint': hashlib.sha256(raw).hexdigest()}
 
@@ -208,18 +273,18 @@ class Cleanup:
             raise CleanupError('Cleanup preview changed. Preview again before confirming.')
         completed = []
         try:
+            before_edits = self.retained_edits()
             self.git('fetch', '--no-tags', 'origin', 'refs/heads/main')
             remote = self.git('rev-parse', 'FETCH_HEAD')
             if remote != plan['remote_main'] or self.preview() != plan:
                 raise CleanupError('Cleanup preview changed during fetch. Preview again before confirming.')
-            if any(not self.ancestor(sha, remote, network=False) for sha in (plan['main_before'], self.pr.head, self.pr.merge)):
+            if any(not self.ancestor(sha, remote, network=False) for sha in (plan['main_before'], self.pr.merge)):
                 raise CleanupError('Local ancestry verification failed after fetch.')
-            self.git('switch', '--no-overwrite-ignore', 'main')
-            completed.append('switched to main')
-            self.git('merge', '--ff-only', '--no-overwrite-ignore', remote)
-            if self.ref('refs/heads/main') != remote:
-                raise CleanupError('Could not verify updated main.')
-            completed.append('verified main at the approved tip')
+            if plan['remove_branch'] and self.branch_proof(remote, network=False) != plan['branch_proof']:
+                raise CleanupError('Local branch proof changed after fetch.')
+            if plan['current_branch'] != 'main':
+                self.git('switch', '--no-overwrite-ignore', 'main')
+                completed.append('switched to main')
             if plan['remove_worktree']:
                 path = plan['worktree']
                 if (self.git('rev-parse', 'HEAD', cwd=path) != self.pr.head
@@ -230,9 +295,12 @@ class Cleanup:
                 if os.path.lexists(path) or any(w.get('worktree') == path for w in self.worktrees()):
                     raise CleanupError('Could not verify worktree removal.')
                 completed.append(f'removed worktree {path}')
-            refs = ((plan['remove_branch'], f'refs/heads/{self.pr.branch}', ('branch', '-d', '--', self.pr.branch)),
+            topic = f'refs/heads/{self.pr.branch}'
+            if plan['remove_branch'] and any(w.get('branch') == topic for w in self.worktrees()):
+                raise CleanupError('The local topic branch is still checked out.')
+            refs = ((plan['remove_branch'], topic, ('update-ref', '--no-deref', '-d', topic, self.pr.head)),
                     (plan['remove_tracking_ref'], f'refs/remotes/origin/{self.pr.branch}',
-                     ('update-ref', '-d', f'refs/remotes/origin/{self.pr.branch}', self.pr.head)))
+                     ('update-ref', '--no-deref', '-d', f'refs/remotes/origin/{self.pr.branch}', self.pr.head)))
             for remove, ref, args in refs:
                 if remove:
                     if self.ref(ref) != self.pr.head:
@@ -241,6 +309,12 @@ class Cleanup:
                     if self.ref(ref) is not None:
                         raise CleanupError(f'Could not verify removal of {ref}.')
                     completed.append(f'removed {ref}')
+            if self.ref('refs/heads/main') != plan['main_before'] or self.retained_edits() != before_edits:
+                raise CleanupError('Local main or its edits changed during cleanup; no fast-forward attempted.')
+            self.git('merge', '--ff-only', '--no-overwrite-ignore', remote)
+            if self.ref('refs/heads/main') != remote or self.retained_edits() != before_edits:
+                raise CleanupError('Could not verify updated main and preserved local edits.')
+            completed.append('verified main at the approved tip')
         except CleanupError as exc:
             raise CleanupError(f'{exc} Completed: {"; ".join(completed) if completed else "no checkout updates or removals"}.') from exc
         return {**plan, 'state': 'cleaned', 'main_after': remote, 'completed': completed}
