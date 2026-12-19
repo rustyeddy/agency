@@ -14,8 +14,9 @@ func isolate(cmd *exec.Cmd) {
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 }
 
-// killGroup kills what is left of the command's process group. The group ID
-// stays valid while any member lives, which is the only case it is used in.
+// killGroup kills what is left of the command's process group once the command
+// itself has ended. The group ID stays reserved while any member lives; with
+// none left the signal finds no group and does nothing.
 func killGroup(cmd *exec.Cmd) {
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

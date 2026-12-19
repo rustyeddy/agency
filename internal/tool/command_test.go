@@ -162,3 +162,23 @@ func TestBuildResolvesAtStartup(t *testing.T) {
 		t.Errorf("%v, %v", m, err)
 	}
 }
+
+func TestDescendantsDoNotOutliveTheCall(t *testing.T) {
+	for name, script := range map[string]string{
+		"failed, pipe held":      `(sleep 4; touch "$1") & exit 3`,
+		"succeeded, pipe closed": `(sleep 1; touch "$1") >/dev/null 2>&1 & exit 0`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			marker := filepath.Join(t.TempDir(), "survivor")
+			r, err := call(t, sh(t, script, nil), context.Background(), marker)
+			if failed := strings.HasPrefix(name, "failed"); (err != nil) != failed || (failed && r.ExitCode != 3) {
+				t.Fatalf("%+v, %v", r, err)
+			}
+			time.Sleep(3 * time.Second)
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatal("a descendant outlived the call")
+			}
+		})
+	}
+}

@@ -112,6 +112,7 @@ func (c *command) run(ctx context.Context, input json.RawMessage) (json.RawMessa
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	isolate(cmd)
 	runErr := cmd.Run()
+	killGroup(cmd) // Nothing the command started outlives the call, however it ended.
 	res := workflow.CommandResult{ExitCode: -1, Stdout: string(stdout.buf), Stderr: string(stderr.buf),
 		StdoutBytes: stdout.total, StderrBytes: stderr.total,
 		StdoutTruncated: stdout.total > int64(len(stdout.buf)), StderrTruncated: stderr.total > int64(len(stderr.buf))}
@@ -126,7 +127,6 @@ func (c *command) run(ctx context.Context, input json.RawMessage) (json.RawMessa
 		res.TimedOut = true
 		failure = fmt.Errorf("command timed out after %s and was killed", c.timeout)
 	case errors.Is(runErr, exec.ErrWaitDelay):
-		killGroup(cmd) // The leader is gone; a descendant still holds the pipes.
 		failure = errors.New("command left a process holding its output open; killed")
 	case runErr != nil && cmd.ProcessState == nil:
 		return nil, fmt.Errorf("start command: %w", runErr) // Never ran.

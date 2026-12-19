@@ -275,7 +275,9 @@ func (p Param) stringValue(raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("must be one of %q", p.Enum)
 	}
 	if p.Pattern != "" {
-		if re, err := regexp.Compile(p.Pattern); err != nil || !re.MatchString(v) {
+		// Group the pattern: in ^a|b$ the anchors bind to one alternative each,
+		// so on its own it would accept any value that starts with a.
+		if re, err := regexp.Compile(`\A(?:` + p.Pattern + `)\z`); err != nil || !re.MatchString(v) {
 			return "", errors.New("does not match the required pattern")
 		}
 	}

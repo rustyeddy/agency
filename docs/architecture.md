@@ -152,10 +152,10 @@ Security properties:
   the rest is counted and dropped, and the result says so
   (`stdout_truncated`, `stderr_truncated`, `stdout_bytes`, `stderr_bytes`).
 - On timeout or cancellation the whole process group is killed (Unix; on other
-  platforms only the command itself). After the command exits, a descendant
-  that still holds its output pipes is waited for at most two seconds and then
-  killed, so it cannot hang a run. A command therefore cannot leave a
-  background process running.
+  platforms only the command itself). When the command ends, for whatever
+  reason, anything left in its process group is killed too; output pipes a
+  descendant still holds are waited for at most two seconds, so it cannot hang
+  a run. A program that deliberately starts its own session escapes this.
 - The result is a JSON object with `exit_code` (-1 if the command did not exit
   normally), `timed_out`, `stdout` and `stderr`. A nonzero exit or a timeout is
   an error result: the model sees both the output and the error.

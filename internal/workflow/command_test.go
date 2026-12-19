@@ -130,3 +130,13 @@ func TestLoadResolvesCommandPathsAgainstTheConfigFile(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// Anchors bind to one alternative each, so the pattern is matched as a group.
+func TestPatternMatchesTheWholeValue(t *testing.T) {
+	c := CommandSpec{Params: []Param{{Name: "f", Type: "string", Required: true, Pattern: `^a\.txt|b\.txt$`}}}
+	for value, ok := range map[string]bool{"a.txt": true, "b.txt": true, "a.txt/../../x": false, "../../x/b.txt": false} {
+		if _, err := c.Argv(json.RawMessage(`{"f":"` + value + `"}`)); (err == nil) != ok {
+			t.Errorf("%q: %v", value, err)
+		}
+	}
+}
