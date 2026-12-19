@@ -23,11 +23,12 @@ type Skill struct {
 	Instructions string `json:"instructions,omitempty"`
 }
 
-// Tool is a capability declaration, not executable code. An adapter must
-// register an implementation before a runtime can invoke it.
+// Tool is a capability declaration. A tool with a Command can be offered to
+// models; one without is only listed, and no runtime can invoke it.
 type Tool struct {
-	ID          string `json:"id"`
-	Description string `json:"description"`
+	ID          string       `json:"id"`
+	Description string       `json:"description"`
+	Command     *CommandSpec `json:"command,omitempty"`
 }
 
 type Workflow struct {
@@ -68,7 +69,14 @@ type Limits struct {
 	MaxCallsPerRun   int     `json:"max_calls_per_run,omitempty"`
 	MaxTokensPerRun  int     `json:"max_tokens_per_run,omitempty"`
 	MaxCostUSDPerRun float64 `json:"max_cost_usd_per_run,omitempty"`
+	// MaxToolCallsPerRun caps the tool calls a model requests in one run,
+	// refused ones included; zero means DefaultMaxToolCalls. Exceeding it
+	// fails the run.
+	MaxToolCallsPerRun int `json:"max_tool_calls_per_run,omitempty"`
 }
+
+// DefaultMaxToolCalls is the tool call cap when the configuration sets none.
+const DefaultMaxToolCalls = 20
 
 // Providers are the model providers roles can run on.
 var Providers = []string{"claude", "openai"}
@@ -163,6 +171,14 @@ func (c Config) Validate() error {
 		if err := add(tools, "tool", t.ID); err != nil {
 			return err
 		}
+		if t.Command != nil {
+			if strings.TrimSpace(t.Description) == "" {
+				return fmt.Errorf("tool %q: a command tool needs a description for the model", t.ID)
+			}
+			if err := t.Command.validate(t.ID); err != nil {
+				return err
+			}
+		}
 	}
 	for _, a := range c.Agents {
 		if err := add(agents, "agent", a.ID); err != nil {
@@ -182,7 +198,7 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	if l := c.Limits; l.MaxCallsPerRun < 0 || l.MaxTokensPerRun < 0 || l.MaxCostUSDPerRun < 0 {
+	if l := c.Limits; l.MaxCallsPerRun < 0 || l.MaxTokensPerRun < 0 || l.MaxCostUSDPerRun < 0 || l.MaxToolCallsPerRun < 0 {
 		return fmt.Errorf("limits must not be negative")
 	}
 	if c.LLM != nil {

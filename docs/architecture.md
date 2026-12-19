@@ -16,7 +16,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
                   internal/llm (provider adapters)
 ```
 
-`internal/workflow` does not depend on `journal`, `model`, `service` or
+`internal/workflow` does not depend on `journal`, `model`, `tool`, `service` or
 `transport`; they depend on it.
 
 ## Packages
@@ -27,8 +27,9 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
 | `internal/service` | The application boundary for workflow use cases. It knows nothing about transports. |
 | `internal/transport` | HTTP handler over the service. Transports must not bypass the service. |
-| `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, strict output validation, per-call journaling. |
-| `internal/llm` | Provider-independent `Agent` interface and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. |
+| `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
+| `internal/tool` | The command tool: executable resolution, environment, process handling and output limits. |
+| `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. |
 | `internal/journal` | Append-only journal behind a narrow `Journal` interface, currently immutable JSON files. See [journal.md](journal.md). |
 | `internal/version` | The `version` command and `--version` flag. |
 
@@ -36,7 +37,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 
 One JSON file, decoded strictly: unknown keys, trailing data and a second JSON
 value are errors. It declares `agents`, `skills`, `tools` and `workflows`, plus
-optional `llm`, `roles`, `limits`, `authority`, `team`, `context`,
+optional `llm`, `roles`, `limits` (calls, tokens, cost and tool calls per run), `authority`, `team`, `context`,
 `skills_dir` and `journal_dir`. Relative `skills_dir` and `journal_dir` paths
 are resolved against the configuration file, not the working directory. Every
 command validates the configuration, and loads its skills ([skill-files.md](skill-files.md)),
@@ -56,15 +57,117 @@ in the journal was interrupted before it finished.
 
 ## Tools
 
-A tool is a capability declaration (`tools` in the configuration), not
-executable code. The engine only passes a runtime a `CallTool` function that
-refuses every call in dry-run mode, refuses tools the agent did not declare, and
-refuses tools with no registered implementation.
+A tool is declared under `tools` in the configuration and granted to agents by
+ID in their `tools` list. A declaration with only an `id` and `description` is
+listed but cannot be called; the model runtime refuses to start if an agent
+names one. A declaration with a `command` can be offered to a model.
 
-**Agents cannot call tools yet.** `cmd/agency` registers no tool
-implementations and the model runtime does not send tool definitions to the
-providers, so declared tools can only be validated and listed. Tool execution
-is planned in [agency#3](https://github.com/rustyeddy/agency/issues/3).
+The engine hands a runtime a `CallTool` function, the only way to run a tool.
+It refuses (wrapping `workflow.ErrToolRefused`) every call in dry-run mode,
+every tool the agent did not declare, and every tool with no registered
+implementation. `agency run --runtime model` registers the command tools;
+dry-run and `serve` register none, so no tool ever executes there, and no
+executable has to exist.
+
+### The model loop
+
+`internal/model` offers an agent only the tools it declares. It calls the
+model, and while the response asks for tools it runs each call through
+`CallTool`, returns the results, and calls again. The final response is
+validated as an artifact exactly as before.
+
+- Every model call, including each of the loop, counts toward the run's call,
+  token and cost limits (a retried attempt counts too).
+- Every requested tool call counts toward `limits.max_tool_calls_per_run`
+  (default 20, negative is rejected), refused ones included, so a model cannot
+  loop on refusals. A response that asks for more calls than remain runs none
+  of them and fails the run.
+- A refused, invalid or failed call is journaled and returned to the model as
+  an error result so it can adapt. A journal write failure, cancellation, or an
+  exceeded limit ends the run.
+- Retries re-send a model request only. A tool is never re-executed by a retry.
+- Tool output reaches the model labeled as untrusted evidence, and the
+  instructions say so.
+- The provider adapters keep each assistant turn as an opaque `State` and
+  replay it unchanged with the results (Claude: the content blocks, thinking
+  blocks included; OpenAI: the output items, reasoning items included). A
+  response that stops for any reason other than a complete answer or a
+  complete request for tools is an error.
+
+### Command tools
+
+```json
+{
+  "id": "read-note",
+  "description": "Print one of the note files.",
+  "command": {
+    "read_only": true,
+    "executable": "cat",
+    "args": ["--"],
+    "workdir": "data",
+    "timeout_seconds": 5,
+    "max_output_bytes": 8192,
+    "env": ["LANG"],
+    "params": [
+      {"name": "file", "type": "string", "description": "The note file to print.",
+       "required": true, "enum": ["release-notes.txt", "known-issues.txt"]}
+    ]
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `read_only` | Required, must be `true`. The engine cannot prove that a command changes nothing; this is the operator's statement, and the operator who declares a command is responsible for it. Configurations without it do not load. |
+| `executable` | An absolute path, a path relative to the configuration file, or a bare name. A bare name is looked up on the operator's `PATH` once, when the model runtime starts; a result relative to the working directory is refused. Relative paths are never resolved against the working directory. |
+| `args` | Fixed leading arguments. |
+| `params` | What the model may supply, in argv order after `args`. |
+| `timeout_seconds` | Default 30, at most 600. |
+| `max_output_bytes` | Per stream (stdout, stderr), default 65536, at most 1 MiB. |
+| `env` | Names of environment variables to pass through. |
+| `workdir` | Relative to the configuration file; defaults to the configuration file's directory. |
+
+A param has `name` (lowercase), `type` (`string`, `integer` or `boolean`),
+`description`, `required`, and for strings `enum`, an anchored `pattern`
+(`^...$`, RE2, matched against the whole value) and `max_length` (bytes,
+default 256, at most 4096). With `flag` (for example `--mode`) a value becomes
+the single argv element `--mode=value`, and a boolean becomes `--flag` when
+true. Without `flag` a string or integer is a positional argument; positional
+params must be required, so later ones never shift. Declarations are
+validated when the configuration loads, and the schema offered to the model is
+generated from them.
+
+Security properties:
+
+- The command is started from an argument list with `os/exec`, never a shell.
+  The model chooses no executable and no flag name.
+- Arguments are validated against the declaration: unknown or missing
+  parameters, wrong types (`1.5` or `"1"` for an integer), invalid UTF-8, NUL
+  and other control characters, empty strings, over-long values, enum or
+  pattern mismatches, and, for positional params, values starting with `-`.
+- Only `LC_ALL=C` plus the variables named in `env` (as set when the runtime
+  started) reach the command. Provider API keys are not passed unless a
+  declaration lists them, which it should not.
+- Stdin is empty. Stdout and stderr are each kept up to the limit in memory;
+  the rest is counted and dropped, and the result says so
+  (`stdout_truncated`, `stderr_truncated`, `stdout_bytes`, `stderr_bytes`).
+- On timeout or cancellation the whole process group is killed (Unix; on other
+  platforms only the command itself). After the command exits, a descendant
+  that still holds its output pipes is waited for at most two seconds and then
+  killed, so it cannot hang a run. A command therefore cannot leave a
+  background process running.
+- The result is a JSON object with `exit_code` (-1 if the command did not exit
+  normally), `timed_out`, `stdout` and `stderr`. A nonzero exit or a timeout is
+  an error result: the model sees both the output and the error.
+- `validate` and `plan` check declarations only. They do not look for the
+  executable, because dry-run must not need it. `run --runtime model` resolves
+  every executable used by an agent, and checks `workdir`, before the first
+  model call.
+- The HTTP catalog lists a tool's `id` and `description` only, not its command.
+
+Known limits: the working directory and executable are trusted, so a command
+that can read secrets, or is not really read-only, is the operator's
+responsibility. Process-group handling is not available on Windows.
 
 ## Model runtime
 

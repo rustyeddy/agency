@@ -44,7 +44,7 @@ func newRT(roles map[string]entry) *Runtime {
 		authority: testAuthority,
 		team:      "a test team",
 		context:   "SHARED CONTEXT",
-		limits:    workflow.Limits{MaxCallsPerRun: defaultMaxCalls, MaxTokensPerRun: defaultMaxTokens},
+		limits:    workflow.Limits{MaxCallsPerRun: defaultMaxCalls, MaxTokensPerRun: defaultMaxTokens, MaxToolCallsPerRun: workflow.DefaultMaxToolCalls},
 		backoff:   time.Millisecond,
 		ledgers:   map[string]*ledger{},
 	}

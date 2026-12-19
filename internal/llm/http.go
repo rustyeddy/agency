@@ -104,3 +104,21 @@ func TextResponse(provider, kind string, parts []string, usage Usage) (Response,
 	}
 	return Response{Text: strings.Join(parts, "\n"), Usage: usage}, nil
 }
+
+// CheckCalls fails closed on tool calls a provider returned: each needs an ID
+// and a name, IDs are unique, and the input is valid JSON.
+func CheckCalls(provider string, calls []ToolCall) error {
+	seen := map[string]bool{}
+	for _, c := range calls {
+		switch {
+		case c.ID == "" || c.Name == "":
+			return errors.New(provider + ": tool call without id or name")
+		case seen[c.ID]:
+			return fmt.Errorf("%s: duplicate tool call id %q", provider, c.ID)
+		case !json.Valid(c.Input):
+			return fmt.Errorf("%s: tool call %q has invalid arguments", provider, c.ID)
+		}
+		seen[c.ID] = true
+	}
+	return nil
+}

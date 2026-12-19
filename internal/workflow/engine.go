@@ -281,14 +281,14 @@ func (e *Engine) toolCaller(agent Agent) CallTool {
 			return nil, err
 		}
 		if e.mode == "dry-run" {
-			return nil, errors.New("tools cannot execute in dry-run mode")
+			return nil, fmt.Errorf("%w: tools cannot execute in dry-run mode", ErrToolRefused)
 		}
 		if !slices.Contains(allowed, id) {
-			return nil, fmt.Errorf("agent %q is not allowed to call %q", agent.ID, id)
+			return nil, fmt.Errorf("%w: agent %q is not allowed to call %q", ErrToolRefused, agent.ID, id)
 		}
 		fn, ok := e.tools[id]
 		if !ok {
-			return nil, fmt.Errorf("tool %q is not connected", id)
+			return nil, fmt.Errorf("%w: tool %q is not connected", ErrToolRefused, id)
 		}
 		return fn(ctx, input)
 	}

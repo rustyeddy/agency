@@ -306,3 +306,23 @@ func TestDefaultConfigIsTheExample(t *testing.T) {
 		t.Fatalf("agents=%+v err=%v", agents, err)
 	}
 }
+
+func TestMissingToolExecutableOnlyMattersWhenRunningModels(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	path := configWith(t, map[string]any{
+		"agents": []map[string]any{{"id": "a", "role": "R", "skills": []string{"summarize-document"}, "tools": []string{"t"}}},
+		"tools": []map[string]any{{"id": "t", "description": "d", "command": map[string]any{
+			"read_only": true, "executable": "no-such-program-xyz"}}},
+		"workflows": []map[string]any{{"id": "review", "agents": []string{"a"}}},
+	})
+	var out, errOut bytes.Buffer
+	for _, args := range [][]string{{"validate"}, {"plan"}, {"run"}} {
+		if err := execute(context.Background(), append(args, "--config", path), &out, &errOut); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	err := execute(context.Background(), []string{"run", "--runtime", "model", "--journal", t.TempDir(), "--config", path}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "no-such-program-xyz") {
+		t.Fatalf("err = %v", err)
+	}
+}

@@ -18,10 +18,20 @@ import (
 func Handler(s *service.Service) http.Handler {
 	c := s.Config()
 	mux := http.NewServeMux()
+	// The catalog lists tools by ID and description only: command paths and
+	// environment names stay out of an unauthenticated API.
+	type toolInfo struct {
+		ID          string `json:"id"`
+		Description string `json:"description"`
+	}
+	tools := []toolInfo{}
+	for _, t := range c.Tools {
+		tools = append(tools, toolInfo{t.ID, t.Description})
+	}
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		write(w, http.StatusOK, map[string]any{"ok": true, "mode": "dry-run"})
 	})
-	for name, value := range map[string]any{"agents": c.Agents, "skills": c.Skills, "tools": c.Tools, "workflows": c.Workflows} {
+	for name, value := range map[string]any{"agents": c.Agents, "skills": c.Skills, "tools": tools, "workflows": c.Workflows} {
 		mux.HandleFunc("GET /api/manager/"+name, func(w http.ResponseWriter, r *http.Request) { write(w, http.StatusOK, value) })
 	}
 	mux.HandleFunc("POST /api/manager/runs", func(w http.ResponseWriter, r *http.Request) {

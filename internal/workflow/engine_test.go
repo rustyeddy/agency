@@ -70,6 +70,9 @@ func TestToolPermissions(t *testing.T) {
 			if (err == nil) != tc.allowed || (calls == 1) != tc.allowed {
 				t.Fatalf("calls=%d err=%v", calls, err)
 			}
+			if !tc.allowed && !errors.Is(err, ErrToolRefused) {
+				t.Fatalf("refusal is not ErrToolRefused: %v", err)
+			}
 		})
 	}
 }
