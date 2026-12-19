@@ -48,6 +48,11 @@ def api(path):
     return gh_json('api', '--hostname', HOST, path)
 
 
+def api_pages(path):
+    # --paginate --slurp wraps every page in one outer JSON array: [[row, ...], ...].
+    return gh_json('api', '--hostname', HOST, '--paginate', '--slurp', path)
+
+
 def read_pr(args):
     pr = gh_json('pr', 'view', args.pr, '-R', f'{HOST}/{args.repo}', '--json', FIELDS)
     url = f'https://{HOST}/{args.repo}/pull/{args.pr}'
@@ -80,6 +85,7 @@ def require_evidence(args, path, pr):
             'expected independent GitHub approval is missing, dismissed, or for a different head')
     checks = gh_json('pr', 'checks', args.pr, '-R', f'{HOST}/{args.repo}', '--json', 'name,bucket')
     require(isinstance(checks, list) and bool(checks), 'no CI checks were reported')
+    require_current_approval(args, path)
     names = set()
     for row in checks:
         require(isinstance(row, dict) and isinstance(row.get('name'), str) and bool(row['name']),
@@ -88,6 +94,41 @@ def require_evidence(args, path, pr):
         names.add(row['name'])
     missing = set(args.check) - names
     require(not missing, f'expected CI checks missing: {sorted(missing)!r}')
+
+
+REVIEW_STATES = ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED', 'PENDING')
+DECISIVE = ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')
+
+
+def require_current_approval(args, path):
+    """The selected approval must be the named reviewer's latest decisive review.
+
+    COMMENTED and PENDING never cancel an approval. Order is the review id, which
+    GitHub assigns increasing; submitted_at, when both rows have it, must agree.
+    Any other decisive review by this reviewer that is newer by either measure
+    (even another APPROVED, e.g. on a different commit) blocks: fail closed, and
+    the caller must name the newest review.
+    """
+    pages = api_pages(f'{path}/reviews?per_page=100')
+    require(isinstance(pages, list) and all(isinstance(page, list) for page in pages),
+            'cannot verify later reviews: malformed review pages')
+    rows = [row for page in pages for row in page]
+    for row in rows:
+        user = row.get('user') if isinstance(row, dict) else None
+        stamp = row.get('submitted_at', '') if isinstance(row, dict) else None
+        require(isinstance(user, dict) and isinstance(user.get('login'), str)
+                and type(row.get('id')) is int and row.get('state') in REVIEW_STATES
+                and isinstance(stamp, str), 'cannot verify later reviews: malformed review row')
+    login, selected = args.reviewer.lower(), int(args.review_id)
+    mine = [row for row in rows if row['user']['login'].lower() == login]
+    found = next((row for row in mine if row['id'] == selected), None)
+    require(found is not None and found['state'] == 'APPROVED',
+            "selected approval is missing from the reviewer's reviews or no longer approving")
+    stamp = found.get('submitted_at', '')
+    newer = next((row for row in mine if row['id'] != selected and row['state'] in DECISIVE
+                  and (row['id'] > selected or (stamp and row.get('submitted_at', '') > stamp))), None)
+    require(newer is None, f"selected approval was superseded by review {newer and newer['id']} "
+                           f"({newer and newer['state']}) from the same reviewer")
 
 
 def require_policy(args):
@@ -137,6 +178,7 @@ def main(argv=None):
         require_policy(args)
         require_evidence(args, path, pr)
         require_open(read_pr(args))
+        require_current_approval(args, path)
         if not args.apply:
             print(f"Dry run: gates passed for {pr['url']} at {args.head}; no merge requested.")
             return 0

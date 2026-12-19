@@ -40,6 +40,9 @@ class MergeTest(unittest.TestCase):
         self.rules = []
         self.later_reviews = []
         self.views = 0
+        self.review_reads = 0
+        self.withdraw_at = None
+        self.review_pages = None
         self.move_at = None
         self.merge_lands = True
         self.merge_reply_lost = False
@@ -64,7 +67,10 @@ class MergeTest(unittest.TestCase):
         if args[-1].endswith('/reviews/34'):
             return self.review
         if args[-1].endswith('/reviews?per_page=100'):
-            return [[self.review], self.later_reviews]
+            self.review_reads += 1
+            if self.withdraw_at == self.review_reads:
+                self.later_reviews = [dict(self.review, id=35, state='CHANGES_REQUESTED')]
+            return self.review_pages if self.review_pages is not None else [[self.review], self.later_reviews]
         if '/rules/branches/' in args[-1]:
             return self.rules
         if args[-1] == 'repos/owner/repo':
@@ -117,6 +123,55 @@ class MergeTest(unittest.TestCase):
         self.view['reviewDecision'] = ''
         self.later_reviews = [dict(self.review, id=35, state='CHANGES_REQUESTED')]
         self.assert_stopped('superseded')
+
+    def test_comment_and_pending_do_not_cancel_but_dismissed_does(self):
+        self.later_reviews = [dict(self.review, id=35, state='COMMENTED'),
+                              dict(self.review, id=36, state='PENDING')]
+        code, text = self.run_cli('--apply')
+        self.assertEqual(0, code, text)
+        self.merged = False
+        self.writes.clear()
+        self.later_reviews = [dict(self.review, id=35, state='DISMISSED')]
+        self.assert_stopped('superseded')
+
+    def test_newer_approval_or_submitted_at_ordering_fails_closed(self):
+        self.later_reviews = [dict(self.review, id=35)]
+        self.assert_stopped('superseded')
+        self.review['submitted_at'] = '2026-01-02T00:00:00Z'
+        self.later_reviews = [dict(self.review, id=30, state='CHANGES_REQUESTED',
+                                   submitted_at='2026-01-03T00:00:00Z')]
+        self.assert_stopped('superseded')
+
+    def test_other_reviewers_ignored_and_login_case_insensitive(self):
+        self.later_reviews = [dict(self.review, id=35, state='CHANGES_REQUESTED',
+                                   user={'login': 'someone-else', 'type': 'User'})]
+        code, text = self.run_cli('--apply')
+        self.assertEqual(0, code, text)
+        self.merged = False
+        self.writes.clear()
+        self.later_reviews = [dict(self.review, id=35, state='CHANGES_REQUESTED',
+                                   user={'login': 'MAINTAINER', 'type': 'User'})]
+        self.assert_stopped('superseded')
+
+    def test_bad_review_pages_never_write(self):
+        good = dict(self.review)
+        cases = {'not a list': {'a': 1}, 'page not a list': [good], 'row not a dict': [[good, 'x']],
+                 'missing user': [[good, {'id': 35, 'state': 'APPROVED'}]],
+                 'unknown state': [[good, dict(good, id=35, state='WEIRD')]],
+                 'string id': [[good, dict(good, id='35')]],
+                 'null submitted_at': [[dict(good, submitted_at=None)]],
+                 'selected absent': [[dict(good, id=99)]],
+                 'selected not approved': [[dict(good, state='DISMISSED')]],
+                 'empty': []}
+        for name, pages in cases.items():
+            with self.subTest(name):
+                self.review_pages = pages
+                self.assert_stopped('')
+
+    def test_approval_withdrawn_before_write_never_writes(self):
+        self.withdraw_at = 2
+        self.assert_stopped('superseded')
+        self.assertEqual(2, self.review_reads)
 
     def test_self_approval_never_writes(self):
         self.view['author'] = {'login': 'Maintainer'}
