@@ -65,6 +65,15 @@ func Load(path string) (Config, error) {
 		}
 		c.Skills[i] = loaded
 	}
+	base, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return c, err
+	}
+	for _, t := range c.Tools {
+		if t.Command != nil {
+			t.Command.resolve(base)
+		}
+	}
 	if c.JournalDir != "" && !filepath.IsAbs(c.JournalDir) {
 		c.JournalDir = filepath.Join(filepath.Dir(path), c.JournalDir)
 	}

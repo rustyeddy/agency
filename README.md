@@ -12,8 +12,8 @@ ordered agent workflows described in a JSON file.
 | --- | --- |
 | `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `version`. |
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
-| `internal/{model,llm,service,transport,journal,version}/` | LLM runtime, provider adapters, service, HTTP transport, journal and version. |
-| `examples/document-review/` | An example workflow with its own skills. |
+| `internal/{model,llm,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
+| `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md) and [journal format](docs/journal.md). |
 | `agents/`, `skills/`, `plugins/`, `bin/` | Hermes profiles, their skills, the SDLC launcher plugin and its Python scripts. Not part of the Go module. |
 
@@ -38,8 +38,11 @@ journal (`journal_dir` in the configuration or `--journal`) and
 `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. `serve` always uses the dry-run
 runtime and has no authentication, so keep it on a loopback address.
 
-Agents cannot call tools yet: declared tools are validated and listed but not
-executed (agency#3).
+Agents can call tools under `--runtime model`: a tool with a `command` is a
+read-only executable the operator declares, run without a shell, with a
+timeout, bounded output and an explicit environment. Dry runs and `serve`
+never execute tools. See [Tools](docs/architecture.md#tools), and
+`examples/tool-use/` for a workflow that reads a file with `cat`.
 
 Running the example with its configured journal writes into
 `examples/document-review/journal/`, which is gitignored.

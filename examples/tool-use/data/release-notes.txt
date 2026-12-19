@@ -1,0 +1,2 @@
+EXAMPLE release notes, version 2.
+The export command now writes UTF-8 by default.

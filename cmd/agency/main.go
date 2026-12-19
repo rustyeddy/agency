@@ -19,6 +19,7 @@ import (
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/model"
 	"github.com/rustyeddy/agency/internal/service"
+	"github.com/rustyeddy/agency/internal/tool"
 	"github.com/rustyeddy/agency/internal/transport"
 	"github.com/rustyeddy/agency/internal/version"
 	"github.com/rustyeddy/agency/internal/workflow"
@@ -51,7 +52,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "agency",
 		Short:         "Run agent workflows defined in a JSON configuration",
-		Long:          "Run and serve use the dry-run runtime unless run is given --runtime model.\nAgents cannot call tools yet.",
+		Long:          "Run and serve use the dry-run runtime unless run is given --runtime model.\nTools run only under --runtime model, never in a dry run or under serve.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -78,7 +79,10 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		if dir == "" {
 			dir = c.JournalDir
 		}
-		var m *model.Runtime
+		var (
+			m     *model.Runtime
+			tools map[string]workflow.ToolFunc
+		)
 		if runtime == "model" {
 			// Paid, model-backed research must leave a durable record.
 			if dir == "" {
@@ -86,6 +90,10 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 			}
 			if m, err = model.New(c, os.Getenv); err != nil {
 				return nil, fmt.Errorf("model runtime: %w", err)
+			}
+			// Command tools are resolved now, before any model call.
+			if tools, err = tool.Build(c, os.LookupEnv); err != nil {
+				return nil, fmt.Errorf("tools: %w", err)
 			}
 			rt, mode = m, "research"
 		}
@@ -97,7 +105,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		if m != nil {
 			m.Journal = j
 		}
-		e, err := workflow.New(c, rt, nil, mode)
+		e, err := workflow.New(c, rt, tools, mode)
 		if err != nil {
 			return nil, err
 		}

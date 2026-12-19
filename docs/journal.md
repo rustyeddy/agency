@@ -18,7 +18,7 @@ A record is one immutable revision of a logical object:
 | Field | Meaning |
 | --- | --- |
 | `id` | Stable logical ID. |
-| `kind` | `run`, `step` or `model_call`: lowercase letters, digits and underscores. |
+| `kind` | `run`, `step`, `model_call` or `tool_call`: lowercase letters, digits and underscores. |
 | `revision` | Counts up from 1. |
 | `revision_id` | Globally unique name of this exact revision, `<id>@<revision>`. |
 | `schema_version` | Record schema version, currently 1. |
@@ -50,6 +50,20 @@ revision, and old revisions are never rewritten.
   written by the model runtime. The payload has the provider, model, call and
   attempt numbers, `status` (`ok` or `error`), `error`, token counts and
   `cost_usd`.
+
+- `tool_call`, ID `<run id>/<agent id>/tool-<n>`: one per tool call the model
+  requested, written by the model runtime after the call, whether it ran or
+  not. The payload has `run_id`, `agent_id`, `tool`, `model_call` (the model
+  call that asked), `tool_call` (n), `call_id` (the provider's ID), the
+  `arguments` as the model sent them, `status` (`ok`, `failed`, `refused` or
+  `canceled`), `error`, `exit_code` (commands), `output_sha256` and
+  `output_bytes` (of the result returned to the model), `truncated`,
+  `started_at`, `finished_at` and `duration_ms`. Environment values are never
+  recorded. A refused call has no output. A call is recorded after it
+  finishes, so a process that dies mid-call leaves no record of it.
+
+Records of other kinds are unchanged, and journals written before `tool_call`
+existed remain readable.
 
 ## Files
 
