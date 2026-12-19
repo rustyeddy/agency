@@ -44,6 +44,12 @@ timeout, bounded output and an explicit environment. Dry runs and `serve`
 never execute tools. See [Tools](docs/architecture.md#tools), and
 `examples/tool-use/` for a workflow that reads a file with `cat`.
 
+`make help` lists the make targets. `make install` builds `agency` and copies it
+to `~/go/bin`, creating the directory if needed; set `INSTALL_DIR` to use
+another one (`make install INSTALL_DIR=/usr/local/bin`). That directory must be
+on your `PATH`. The default `--config` is a path relative to the working
+directory, so outside this repository pass `--config` explicitly.
+
 Running the example with its configured journal writes into
 `examples/document-review/journal/`, which is gitignored.
 
