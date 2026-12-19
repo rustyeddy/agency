@@ -1,0 +1,24 @@
+{
+	"id": "2ACKYZFI6KW4JSH3R62GJKUUSW/reviewer",
+	"kind": "step",
+	"revision": 1,
+	"revision_id": "2ACKYZFI6KW4JSH3R62GJKUUSW/reviewer@1",
+	"schema_version": 1,
+	"created_at": "2026-12-19T19:14:32.69674787Z",
+	"recorded_at": "2026-12-19T19:14:32.696757735Z",
+	"payload": {
+		"run_id": "2ACKYZFI6KW4JSH3R62GJKUUSW",
+		"agent_id": "reviewer",
+		"role": "Reviewer",
+		"skills": [
+			{
+				"id": "review-clarity",
+				"sha256": "b1896bd7344c0c50ca8fa0dfe7513b0dfdb2e6f0268ac60ed73d30d16c204b62"
+			}
+		],
+		"status": "succeeded",
+		"output": "Dry run: Reviewer; 1 skills, 0 declared tools, 1 preceding results. No analysis performed.",
+		"started_at": "2026-12-19T19:14:32.69674787Z",
+		"finished_at": "2026-12-19T19:14:32.696749537Z"
+	}
+}
