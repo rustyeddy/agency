@@ -7,3 +7,13 @@ The following GitHub repositories work together on this project:
 - https://github.com/rustyeddy/portfolio — local checkout: `/srv/portfolio`
 
 This `agency` repository holds shared workflow definitions. The `trader-dev` workflow now lives in the Strategies checkout under `agency/skills/trader-dev/`. When running it, use the repository named in the request or issue URL; don't assume one of the three is the default target.
+
+## Go module
+
+`github.com/rustyeddy/agency` (Go 1.25.1) is the workflow engine and the `agency` command. See [README.md](README.md) and [docs/](docs/).
+
+- Layout: `cmd/agency` is the composition root; `internal/workflow` is the engine and holds no dependency on the other packages; `internal/{model,llm,service,transport,journal,version}` build on it. Build output goes to `build/` (gitignored), because `bin/` holds tracked scripts.
+- Boundaries: the module must not import the other repositories listed above, and tests must pass with no network, credentials or sibling checkout. Do not change the Python SDLC launcher, plugins or `skills/` while working on Go code.
+- This repository is public. Keep domain-specific or private content out of code, tests, fixtures, examples and docs. Examples and fixtures use neutral subjects such as `examples/document-review/`. Never commit credentials; the configuration names an environment variable, not a key.
+- Behavior to preserve: the model runtime requires a journal and an `authority`; configuration decoding is strict; tools cannot run in dry-run mode; `serve` listens on loopback by default. Agents cannot call tools yet (agency#3).
+- Checks: `make check` (gofmt, `go vet`, `go test -race`, Python and Node tests). Run `go mod tidy` and confirm it changes nothing when dependencies change. `internal/journal/testdata/old-engine` is a frozen fixture: never regenerate it, because it proves old journals stay readable.

@@ -41,3 +41,12 @@ agents/*/logs/
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Go build output (bin/ holds tracked scripts, so builds go to build/).
+/build/
+
+# Python bytecode
+__pycache__/
+
+# Journals written by the example workflows
+/examples/*/journal/

@@ -1,0 +1,19 @@
+{
+	"id": "2ACKYZFI6KW4JSH3R62GJKUUSW",
+	"kind": "run",
+	"revision": 1,
+	"revision_id": "2ACKYZFI6KW4JSH3R62GJKUUSW@1",
+	"schema_version": 1,
+	"created_at": "2026-12-19T19:14:32.69422906Z",
+	"recorded_at": "2026-12-19T19:14:32.694267898Z",
+	"payload": {
+		"id": "2ACKYZFI6KW4JSH3R62GJKUUSW",
+		"workflow": "review",
+		"objective": "Review the release notes",
+		"mode": "dry-run",
+		"status": "running",
+		"started_at": "2026-12-19T19:14:32.69422906Z",
+		"finished_at": "0001-01-01T00:00:00Z",
+		"results": []
+	}
+}

@@ -1,2 +1,58 @@
 # agency
-Software Development Agency
+
+Software Development Agency.
+
+This repository holds shared workflow definitions, the Hermes agent profiles and
+SDLC launcher, and a Go workflow engine with the `agency` command, which runs
+ordered agent workflows described in a JSON file.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `version`. |
+| `internal/workflow/` | Configuration, skill loading and the workflow engine. |
+| `internal/{model,llm,service,transport,journal,version}/` | LLM runtime, provider adapters, service, HTTP transport, journal and version. |
+| `examples/document-review/` | An example workflow with its own skills. |
+| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md) and [journal format](docs/journal.md). |
+| `agents/`, `skills/`, `plugins/`, `bin/` | Hermes profiles, their skills, the SDLC launcher plugin and its Python scripts. Not part of the Go module. |
+
+## Build and run
+
+Go 1.25.1 or later. No network, credentials or other checkout are needed to
+build or test.
+
+```sh
+make build                    # writes build/agency
+build/agency validate         # uses examples/document-review/workflow.json
+build/agency plan --workflow review
+build/agency run --workflow review --objective "Review the release notes" --journal /tmp/agency-journal
+build/agency serve --listen 127.0.0.1:8090
+build/agency version
+```
+
+`--config FILE` selects another configuration. `run` is a dry run by default:
+it exercises the orchestration and makes no model calls. `run --runtime model`
+calls the LLMs named in the configuration, which costs money. It needs a
+journal (`journal_dir` in the configuration or `--journal`) and
+`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. `serve` always uses the dry-run
+runtime and has no authentication, so keep it on a loopback address.
+
+Agents cannot call tools yet: declared tools are validated and listed but not
+executed (agency#3).
+
+Running the example with its configured journal writes into
+`examples/document-review/journal/`, which is gitignored.
+
+## Checks
+
+```sh
+make check
+```
+
+runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the SDLC launcher Python
+tests and the plugin's Node test. Each part also has its own target: `fmt-check`,
+`vet`, `test`, `test-python`, `test-node`. The plugin's HTTP adapter Python tests
+need `fastapi` and are skipped with a message when it is not installed.
+`bin/test_gh_pr_merge.py` is not part of `make check`; one of its tests failed
+before the Go module was added.

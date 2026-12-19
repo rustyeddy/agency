@@ -1,0 +1,80 @@
+# Journal format
+
+The journal is an append-only record of what a run did. It lives in
+`internal/journal` behind a narrow `Journal` interface, and the only
+implementation today is a directory of immutable JSON files. The engine reports
+progress to a `workflow.Observer`, and `journal.Observer` writes it. A failed
+journal write fails the run closed and no further agents run.
+
+Set the directory with `journal_dir` in the configuration file (relative to the
+file) or `agency run --journal DIR`, which wins. `agency run` records only when
+a directory is set. `--runtime model` refuses to start without one.
+`agency serve`, `plan` and `validate` never open a journal.
+
+## Records
+
+A record is one immutable revision of a logical object:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Stable logical ID. |
+| `kind` | `run`, `step` or `model_call`: lowercase letters, digits and underscores. |
+| `revision` | Counts up from 1. |
+| `revision_id` | Globally unique name of this exact revision, `<id>@<revision>`. |
+| `schema_version` | Record schema version, currently 1. |
+| `created_at` | When the represented event began. UTC, nanosecond precision. |
+| `recorded_at` | When the journal stored it. |
+| `supersedes_revision_id` | Required for revisions after the first, forbidden on the first. |
+| `payload` | The JSON body. |
+
+Re-delivering an identical record is a no-op. A record that contradicts a stored
+one (same identity with different content, a reused revision ID, or a
+`supersedes_revision_id` that is not the stored predecessor) is a
+`journal conflict` error, and a revision with no stored predecessor is an
+error. A correction is a new
+revision, and old revisions are never rewritten.
+
+## Kinds
+
+- `run`, ID `<run id>`: revision 1 `running` when the run starts, and revision 2
+  with the final status. A run whose process died stays at revision 1, so
+  interrupted runs remain visible. The payload is the engine's `Run`: `id`,
+  `workflow`, `objective`, `mode`, `status`, `started_at`, `finished_at`,
+  `results`, and `error` or `stop_reason` when present.
+- `step`, ID `<run id>/<agent id>`: one per agent step, including failures and
+  stops. The payload has `run_id`, `agent_id`, `role`, `status` (`succeeded`,
+  `stopped`, `failed` or `canceled`), `output`, `error`, the start and finish
+  times, and `skills`: each skill's `id` and the `sha256` of the instructions
+  the agent was given.
+- `model_call`, ID `<run id>/<agent id>/call-<n>`: one per provider attempt,
+  written by the model runtime. The payload has the provider, model, call and
+  attempt numbers, `status` (`ok` or `error`), `error`, token counts and
+  `cost_usd`.
+
+## Files
+
+```text
+<dir>/journal.json                        {"journal_schema_version":1}
+<dir>/records/<kind>/<id>/<revision>.json one file per revision (id is path-escaped)
+<dir>/revisions/<revision_id>.json        hard link to the same file
+<dir>/.tmp/                               scratch space for writes
+```
+
+A revision is written to a synced temporary file and hard-linked into place,
+which fails rather than overwriting. The `revisions/` link makes revision IDs
+globally unique. Files are indented JSON, safe to read and diff but not to edit.
+`Open` refuses a `journal.json` whose version it does not understand.
+
+## Limitations
+
+- One writer process per directory. Concurrent writers are only protected by
+  the no-overwrite guarantee on each revision.
+- The filesystem must support hard links.
+- There is no backup, retention or export tooling.
+
+## Compatibility
+
+`internal/journal/testdata/old-engine` is a journal frozen from a dry run of the
+engine before it was moved into this repository. `compat_test.go` opens a copy
+and reads every run and step record, so a change that breaks reading existing
+journals fails the tests.
