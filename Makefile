@@ -22,7 +22,7 @@ fmt-check:
 # The launcher tests, as documented in README.md. The plugin HTTP adapter tests
 # need the fastapi package and are skipped, with a message, when it is missing.
 test-python:
-	python3 -m unittest discover -s bin -p 'test_sdlc*.py'
+	python3 -m unittest discover -s bin -p 'test_*.py'
 	@if python3 -c 'import fastapi' 2>/dev/null; then \
 		python3 -m unittest discover -s plugins/sdlc-launcher; \
 	else echo "skipping plugins/sdlc-launcher Python tests: fastapi is not installed"; fi

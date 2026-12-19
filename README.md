@@ -50,9 +50,7 @@ Running the example with its configured journal writes into
 make check
 ```
 
-runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the SDLC launcher Python
-tests and the plugin's Node test. Each part also has its own target: `fmt-check`,
+runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the `bin/` Python tests
+(SDLC launcher and `gh-pr-merge`) and the plugin's Node test. Each part also has its own target: `fmt-check`,
 `vet`, `test`, `test-python`, `test-node`. The plugin's HTTP adapter Python tests
 need `fastapi` and are skipped with a message when it is not installed.
-`bin/test_gh_pr_merge.py` is not part of `make check`; one of its tests failed
-before the Go module was added.
