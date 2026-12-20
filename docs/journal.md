@@ -59,8 +59,9 @@ revision, and old revisions are never rewritten.
   `cost_usd` are then omitted, meaning unknown, not zero. `cost_usd` is also
   omitted when the role's `input_usd_per_mtok` and `output_usd_per_mtok` do not
   cover the tokens used. A successful response with no usage still fails
-  (`status: error`, `usage_reported: false`). When usage is reported, a count of
-  0 is a real 0.
+  (`status: error`, `usage_reported: false`). Usage counts
+  as reported when there is at least one token; if the provider gave only one of
+  the two counts, the other reads as 0.
 
   Records written before `usage_reported` existed have no such field and
   always carry `input_tokens`, `output_tokens` and `cost_usd`. Read their zeros

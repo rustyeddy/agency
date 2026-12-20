@@ -77,7 +77,8 @@ model, and while the response asks for tools it runs each call through
 validated as an artifact exactly as before.
 
 - Every model call, including each of the loop, counts toward the run's call,
-  token and cost limits (a retried attempt counts too, and so does the usage of a response that was refused).
+  token and cost limits. A retried attempt counts too, and so does the usage of
+  a response that was refused.
 - Every requested tool call counts toward `limits.max_tool_calls_per_run`
   (default 20, negative is rejected), refused ones included, so a model cannot
   loop on refusals. A response that asks for more calls than remain runs none
