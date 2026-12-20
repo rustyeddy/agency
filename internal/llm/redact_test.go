@@ -22,3 +22,37 @@ func TestRedactRemovesLikelySecrets(t *testing.T) {
 		t.Errorf("plain text changed: %q", got)
 	}
 }
+
+// Overlapping formats: no fragment of the secret may survive any of them.
+func TestRedactOverlappingFormats(t *testing.T) {
+	const secret = "EXAMPLE123456"
+	for _, in := range []string{
+		"Authorization: Bearer " + secret,
+		"access_token: Bearer " + secret,
+		"access_token=Bearer " + secret,
+		"Authorization: Basic " + secret,
+		`token="sk-` + secret + `"`,
+		"token='sk-" + secret + "'",
+		"api_key=sk-" + secret,
+		"API_KEY: " + secret,
+		`{"apiKey":"` + secret + `","other":1}`,
+		`{"access_token": "Bearer ` + secret + `"}`,
+		"GET /v1/models?key=" + secret + "&token=" + secret + "&x=1",
+		"url https://example.com/?token=" + secret + " failed",
+		"password: " + secret + ", retrying",
+		"OPENAI_API_KEY=" + secret + " Authorization: Bearer " + secret,
+	} {
+		out := Redact(in)
+		for _, frag := range []string{secret, "EXAMPLE", "123456"} {
+			if strings.Contains(out, frag) {
+				t.Errorf("Redact(%q) = %q keeps %q", in, out, frag)
+			}
+		}
+		if !strings.Contains(out, "[redacted]") {
+			t.Errorf("Redact(%q) = %q shows no redaction", in, out)
+		}
+	}
+	if got := Redact("GET /v1/models?key=abc&x=1"); !strings.Contains(got, "x=1") {
+		t.Errorf("unrelated query parameters are kept: %q", got)
+	}
+}

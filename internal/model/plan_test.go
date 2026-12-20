@@ -271,8 +271,8 @@ func TestRefusedCallIsNotJournaledAsPlanAndErrorsAreRedacted(t *testing.T) {
 		t.Fatal("want an error")
 	}
 	c := readCall(t, j, 1)
-	if c["billing"] != nil {
-		t.Errorf("billing = %v, want absent for a refused call", c["billing"])
+	if c["billing"] != "unknown" {
+		t.Errorf("billing = %v, want unknown for a refused plan-provider call", c["billing"])
 	}
 	if b, _ := json.Marshal(c); strings.Contains(string(b), "abcdef") {
 		t.Errorf("secret journaled: %s", b)
@@ -292,7 +292,7 @@ func toolsRT(t *testing.T, plan *planAgent) (*Runtime, *fakeAgent, journal.Journ
 		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}, nil
 	}}
 	r, j := planRT(t, plan, fb)
-	r.tools = map[string]llm.ToolDef{"reader": {Name: "reader", Description: "reads", Schema: json.RawMessage(`{"type":"object"}`)}}
+	r.tools = map[string]llm.ToolDef{"reader": {Name: "reader", Description: "reads", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}}
 	return r, fb, j
 }
 
@@ -441,5 +441,89 @@ func TestNoLogOrJournalCarriesRawQuotaErrorText(t *testing.T) {
 	_, _ = r2.Execute(context.Background(), task("R"), nil)
 	if strings.Contains(buf.String(), "abcdef") {
 		t.Fatalf("retry log = %s", buf.String())
+	}
+}
+
+func TestPlanProviderGetsPinnedEvidenceReadByAgency(t *testing.T) {
+	plan := newPlan(goodJSON, used_(10))
+	r, j := planRT(t, plan, reply(goodJSON))
+	r.tools = map[string]llm.ToolDef{
+		"pr-view":    {Name: "pr-view", Schema: json.RawMessage(`{"type":"object"}`)},
+		"pr-diff":    {Name: "pr-diff", Schema: json.RawMessage(`{"type":"object","properties":{}}`)},
+		"issue-view": {Name: "issue-view", Schema: json.RawMessage(`{"type":"object","properties":{"number":{"type":"integer"}}}`)},
+		"repo-file":  {Name: "repo-file", Schema: json.RawMessage(`{"type":"object","properties":{"object":{"type":"string"}}}`)},
+	}
+	var calls []string
+	callTool := func(_ context.Context, name string, in json.RawMessage) (json.RawMessage, error) {
+		calls = append(calls, name+string(in))
+		switch name {
+		case "pr-view":
+			return json.RawMessage(`{"exit_code":0,"stdout":"{\"body\":\"Closes #7 and fixes #8\"}"}`), nil
+		case "pr-diff":
+			return json.RawMessage(`{"exit_code":0,"stdout":"+added line\n","stdout_truncated":true}`), nil
+		}
+		return json.RawMessage(`{"exit_code":0,"stdout":"issue text for ` + string(in) + `"}`), nil
+	}
+	tk := task("R")
+	tk.Agent.Tools = []string{"pr-view", "pr-diff", "issue-view", "repo-file"}
+	if _, err := r.Execute(context.Background(), tk, callTool); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(calls, " ") != `pr-view{} pr-diff{} issue-view{"number":7} issue-view{"number":8}` {
+		t.Fatalf("calls = %v", calls)
+	}
+	q := plan.reqs[0]
+	for _, want := range []string{"Pinned evidence", "=== pr-diff", "+added line", "[TRUNCATED", "issue text for", "no agency tools"} {
+		if !strings.Contains(q.Prompt, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+	if len(q.Tools) != 0 {
+		t.Error("the CLI is offered no tools")
+	}
+	// The reads are journaled exactly like a model's tool calls.
+	rec, err := j.Latest("tool_call", "run1/analyst/tool-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tr map[string]any
+	if json.Unmarshal(rec.Payload, &tr) != nil || tr["tool"] != "pr-diff" || tr["truncated"] != true || tr["model_call"] != float64(0) {
+		t.Errorf("tool record = %s", rec.Payload)
+	}
+	if ids, _ := j.List("tool_call"); len(ids) != 4 {
+		t.Errorf("tool records = %v", ids)
+	}
+}
+
+func TestEvidenceIsNotReadWhenTheFallbackServes(t *testing.T) {
+	plan := newPlan(goodJSON, used_(95))
+	r, _ := planRT(t, plan, reply(goodJSON))
+	r.tools = map[string]llm.ToolDef{"pr-diff": {Name: "pr-diff", Schema: json.RawMessage(`{"type":"object"}`)}}
+	var calls int
+	callTool := func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		calls++
+		return json.RawMessage(`{}`), nil
+	}
+	tk := task("R")
+	tk.Agent.Tools = []string{"pr-diff"}
+	if _, err := r.Execute(context.Background(), tk, callTool); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Errorf("agency read evidence %d times for a call the fallback served", calls)
+	}
+}
+
+func TestUnconfirmedPlanCallThatHitsTheLimitSwitchesAndIsJournaledUnknown(t *testing.T) {
+	plan, fb := newPlan("", used(1, 1)), reply(goodJSON)
+	plan.run = func(context.Context, llm.Request) (llm.Response, error) {
+		return llm.Response{}, wrapQuota("hit your weekly limit")
+	}
+	r, j := planRT(t, plan, fb)
+	if _, err := r.Execute(context.Background(), task("R"), nil); err != nil || len(fb.reqs) != 1 {
+		t.Fatalf("err = %v, fallback calls %d", err, len(fb.reqs))
+	}
+	if c := readCall(t, j, 1); c["billing"] != "unknown" || c["status"] != "error" {
+		t.Fatalf("plan attempt = %v", c)
 	}
 }

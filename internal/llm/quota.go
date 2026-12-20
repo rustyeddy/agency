@@ -74,12 +74,15 @@ func QuotaMessage(text string) bool {
 	return false
 }
 
+// secretPatterns run in order. The scheme rules come first so that the
+// assignment rule, which then redacts the whole remaining value, never leaves
+// the token of "access_token: Bearer abc" behind.
 var secretPatterns = []struct {
 	re   *regexp.Regexp
 	repl string
 }{
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)`), "${1}${2}[redacted]"},
-	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`), "Bearer [redacted]"},
+	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}`), "${1} [redacted]"},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_.-]*)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|(?:bearer|basic)\s+[^\s&,;]+|[^\s&,;"']+)`), "${1}${2}[redacted]"},
 	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{6,}`), "[redacted]"},
 	{regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{8,}`), "[redacted]"},
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`), "[redacted]"},

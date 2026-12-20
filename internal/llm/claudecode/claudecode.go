@@ -160,19 +160,27 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 			"--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"}})
 	ev := parse(res.Stdout)
 	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage, Served: llm.Served{Model: ev.model}, Quota: ev.quota}
-	if ev.limited {
+	// Exhaustion is recognised on its own, whether or not billing was
+	// confirmed: the call is then not a plan call (its billing stays unknown),
+	// but the plan is out and the fallback may take over.
+	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource
+	limited := ev.limited || (ev.isError && llm.QuotaMessage(ev.errText))
+	if limited {
 		a.block(ev)
 	}
 	switch {
-	case !ev.initSeen || ev.apiKeySource != subscriptionKeySource:
+	case limited:
+		if !confirmed {
+			out.Billing = ""
+		}
+		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(ev.errText))
+	case !confirmed:
 		// No affirmative evidence of a subscription login: not a plan call.
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the session did not confirm a subscription login (apiKeySource %q, init seen %v): %w",
 			llm.Redact(ev.apiKeySource), ev.initSeen, ErrAPIBilling)
 	case !subset(ev.tools, Tools):
-		return out, fmt.Errorf("claude code: the session offered tools %v, not only %v", ev.tools, Tools)
-	case ev.limited:
-		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(ev.errText))
+		return out, fmt.Errorf("claude code: the session offered tools %v, not only %v", llm.Redact(strings.Join(ev.tools, ",")), Tools)
 	case runErr != nil && (errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil):
 		return out, runErr
 	case ev.isError:

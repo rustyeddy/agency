@@ -159,6 +159,20 @@ repository through agency's read-only tools with the usual guards. Configuration
 validation requires a `fallback` on a plan role that lists tools. A tool conversation that
 begins on the fallback stays on it.
 
+**Reviews on a plan provider.** The CLI cannot call agency's tools, so before a plan call
+agency reads the evidence itself, through the role's own tools and the same wrapper the
+verdict guard watches: every tool the agent lists that takes no parameters (for the
+shipped review workflow: the pull request view, its checks and its diff) and up to three
+issues named by `closes`, `fixes`, `resolves` or `refs #N` in the pull request's own text
+(tool `issue-view`). The output goes into the CLI's prompt under a "Pinned evidence"
+heading that says it is agency's record, with `[TRUNCATED]` or `[FAILED]` marks. The reads
+are journaled as `tool_call` records (`model_call: 0`) and count toward the tool-call cap,
+so a diff read in full, a failed read or a truncation affects the verdict exactly as it
+does for an API provider: `NO BLOCKERS` is still reachable, and a failed or cut-off read
+downgrades it. The CLI's own reading of the snapshot is extra context and is not part of
+that record. When the fallback serves the call instead, no pre-read happens; it reads
+through the tools itself.
+
 **Per-fallback dollar cap.** A fallback may set `max_cost_usd`, its own per-run cap
 summed over every agent of the role that names it (it needs prices). It is enforced
 before each fallback call alongside `limits.max_cost_usd_per_run`; when it is spent the

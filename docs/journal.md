@@ -115,8 +115,10 @@ revision, and old revisions are never rewritten.
   billed for it. The change is additive, so `schema_version` stays 1.
 
   **Plan billing and fallback.** A call on a subscription plan (providers `codex`
-  and `claude-code`) has `billing: "plan"` when the adapter confirmed it (a call it
-  refused, for example for lack of subscription evidence, has none); error text is
+  and `claude-code`) has `billing: "plan"` when the adapter confirmed it (a call by a plan provider that did not confirm it, for example for lack of
+  subscription evidence or because the limit was hit before the login was shown, has
+  `billing: "unknown"`; the field is absent only for metered API calls and older
+  records); error text is
   redacted of likely secrets; the field is absent for metered API
   calls and in every older record. A plan call has no `cost_usd`, no
   `reported_cost` and counts nothing against the run's dollar cap; its tokens are
@@ -191,7 +193,8 @@ values are left out, never added as 0. In records without `usage_reported`, a
 zero count or cost is read as unknown. The estimate (`cost_usd`, from the prices
 configured at the time) and the provider-reported cost (with its unit) stay in
 separate columns and are never mixed or repriced. `--by billing` separates `plan`
-attempts (tokens and time, no cost) from `api` ones, and the `PLAN` and `FALLBACK`
+attempts (tokens and time, no cost) from `api` ones and from `unknown` ones (plan-provider
+attempts whose plan billing was not confirmed), and the `PLAN` and `FALLBACK`
 columns count attempts billed to a plan and attempts that replaced a used-up plan. Model and tool time are sums
 of recorded call timestamps and can overlap; wall time is a finished run's start
 to finish, and an unfinished run is counted as such with no duration. Prompts,

@@ -23,6 +23,8 @@ import (
 const (
 	quotaTimeout = 20 * time.Second
 	logTail      = 4 << 20
+	logMaxAge    = 7 * 24 * time.Hour
+	logMaxFiles  = 50
 )
 
 // Quota reads the plan's usage windows from the Codex app server, and from the
@@ -166,11 +168,12 @@ func windows(m map[string]*window, now time.Time, skipStale bool) []llm.QuotaWin
 	return out
 }
 
-// logQuota reads the newest rate_limits object from the newest session log.
-// Only that object is decoded; no conversation content is read into memory
-// beyond the scanned line. Ephemeral runs (the ones agency starts) write no
-// log, so this reflects the operator's own interactive use, and a snapshot
-// whose windows have all reset is not used.
+// logQuota reads the most recent valid rate_limits snapshot from the recent
+// session logs: files modified within logMaxAge, newest first, at most
+// logMaxFiles of them; the first file that holds a snapshot with a window that
+// has not reset wins. Only the rate_limits object is decoded; no conversation
+// content is kept. Ephemeral runs (the ones agency starts) write no log, so
+// this reflects the operator's own interactive use.
 func (a *Agent) logQuota() (llm.Quota, error) {
 	root := ""
 	if h := a.Getenv("CODEX_HOME"); h != "" {
@@ -180,23 +183,71 @@ func (a *Agent) logQuota() (llm.Quota, error) {
 	} else {
 		return llm.Quota{}, errors.New("no session directory")
 	}
-	file, err := newestLog(root)
+	files, err := recentLogs(root, a.now().Add(-logMaxAge))
 	if err != nil {
 		return llm.Quota{}, err
 	}
+	for _, f := range files {
+		if q, ok := a.snapshotIn(f); ok {
+			return q, nil
+		}
+	}
+	return llm.Quota{}, errors.New("no current rate_limits snapshot in the recent session logs")
+}
+
+// recentLogs lists *.jsonl files under root modified since cutoff, newest
+// first, at most logMaxFiles.
+func recentLogs(root string, cutoff time.Time) ([]string, error) {
+	type logFile struct {
+		path string
+		mod  time.Time
+	}
+	var all []logFile
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == root {
+				return err
+			}
+			return nil
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() && info.ModTime().After(cutoff) {
+			all = append(all, logFile{p, info.ModTime()})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].mod.After(all[j].mod) })
+	if len(all) > logMaxFiles {
+		all = all[:logMaxFiles]
+	}
+	paths := make([]string, len(all))
+	for i, f := range all {
+		paths[i] = f.path
+	}
+	return paths, nil
+}
+
+// snapshotIn finds the last rate_limits object of a log's tail whose windows
+// have not all reset.
+func (a *Agent) snapshotIn(file string) (llm.Quota, bool) {
 	f, err := os.Open(file)
 	if err != nil {
-		return llm.Quota{}, err
+		return llm.Quota{}, false
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return llm.Quota{}, err
+		return llm.Quota{}, false
 	}
 	off := max(st.Size()-logTail, 0)
 	data, err := io.ReadAll(io.NewSectionReader(f, off, st.Size()-off))
 	if err != nil {
-		return llm.Quota{}, err
+		return llm.Quota{}, false
 	}
 	lines := bytes.Split(data, []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -220,60 +271,16 @@ func (a *Agent) logQuota() (llm.Quota, error) {
 				ws[name] = &window{UsedPercent: w.Used, Minutes: w.Minutes, ResetsAt: w.Resets}
 			}
 		}
-		q := llm.Quota{Source: "codex_session_log", Windows: windows(ws, a.now(), true), Reached: rl.Reached != nil}
-		if len(q.Windows) == 0 {
-			return llm.Quota{}, errors.New("session log snapshot is stale")
+		if q := (llm.Quota{Source: "codex_session_log", Windows: windows(ws, a.now(), true), Reached: rl.Reached != nil}); len(q.Windows) > 0 {
+			return q, true
 		}
-		return q, nil
+		return llm.Quota{}, false // The newest snapshot of this file is stale, so is the rest of it.
 	}
-	return llm.Quota{}, errors.New("no rate_limits snapshot in the newest session log")
+	return llm.Quota{}, false
 }
 
 type logWindow struct {
 	Used    *float64 `json:"used_percent"`
 	Minutes *int64   `json:"window_minutes"`
 	Resets  *int64   `json:"resets_at"`
-}
-
-// newestLog finds the last rollout file of the latest day directory
-// (root/YYYY/MM/DD/rollout-<time>-<id>.jsonl).
-func newestLog(root string) (string, error) {
-	dir := root
-	for range 3 {
-		ents, err := os.ReadDir(dir)
-		if err != nil {
-			return "", err
-		}
-		names := dirNames(ents)
-		if len(names) == 0 {
-			return "", errors.New("no session logs")
-		}
-		dir = filepath.Join(dir, names[len(names)-1])
-	}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return "", err
-	}
-	var logs []string
-	for _, e := range ents {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
-			logs = append(logs, e.Name())
-		}
-	}
-	if len(logs) == 0 {
-		return "", fs.ErrNotExist
-	}
-	sort.Strings(logs)
-	return filepath.Join(dir, logs[len(logs)-1]), nil
-}
-
-func dirNames(ents []fs.DirEntry) []string {
-	var n []string
-	for _, e := range ents {
-		if e.IsDir() {
-			n = append(n, e.Name())
-		}
-	}
-	sort.Strings(n)
-	return n
 }

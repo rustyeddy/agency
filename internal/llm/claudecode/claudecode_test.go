@@ -262,3 +262,25 @@ func TestAuthStatusMustSucceedInTimeNotJustPrintSubscriptionJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestLimitBeforeAnyInitStillSwitchesButIsNotAPlanCall(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	reset := time.Now().Add(time.Hour).Unix()
+	write(t, filepath.Join(data, "run.out"), `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":`+strconv.FormatInt(reset, 10)+`}}`+"\n")
+	write(t, filepath.Join(data, "run.code"), "1")
+	a := New(bin, "m", "", env(nil))
+	res, err := a.Run(context.Background(), llm.Request{})
+	if !errors.Is(err, llm.ErrQuota) || errors.Is(err, ErrAPIBilling) || res.Billing == llm.BillingPlan {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	if q, qerr := a.Quota(context.Background()); qerr != nil || !q.Reached {
+		t.Errorf("the limit is remembered: %+v %v", q, qerr)
+	}
+	// A limit message in the result, with an unconfirmed login, is the same.
+	write(t, filepath.Join(data, "run.out"), strings.Replace(initPlan, `"oauth"`, `"none"`, 1)+
+		`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your weekly limit"}`+"\n")
+	res, err = New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
+	if !errors.Is(err, llm.ErrQuota) || res.Billing == llm.BillingPlan {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+}

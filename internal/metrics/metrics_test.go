@@ -368,6 +368,8 @@ func TestBillingKeepsPlanCallsApartFromMeteredOnes(t *testing.T) {
 		"cost_usd": 0.01, "fallback_from": "codex/m"})
 	putCall(t, j, "r1", "b", 3, 1, t0, s, map[string]any{"billing": "plan", "provider": "codex", "usage_reported": true, "input_tokens": 1000, "output_tokens": 500,
 		"notional_cost_usd": 7})
+	// A plan provider's call that did not confirm plan billing, and an old record.
+	putCall(t, j, "r1", "c", 4, 1, t0, s, map[string]any{"billing": "unknown", "provider": "claude-code", "status": "error", "usage_reported": false})
 	rep, err := Collect(j, Filter{By: ByBilling})
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +379,7 @@ func TestBillingKeepsPlanCallsApartFromMeteredOnes(t *testing.T) {
 		rows[g.Group] = g
 	}
 	plan, api := rows["plan"], rows["api"]
-	if len(rows) != 2 || plan.Attempts != 2 || plan.PlanAttempts != 2 || api.Attempts != 1 || api.PlanAttempts != 0 || api.FallbackAttempts != 1 {
+	if len(rows) != 3 || rows["unknown"].Attempts != 1 || rows["unknown"].PlanAttempts != 0 || plan.Attempts != 2 || plan.PlanAttempts != 2 || api.Attempts != 1 || api.PlanAttempts != 0 || api.FallbackAttempts != 1 {
 		t.Fatalf("rows = %+v", rows)
 	}
 	if plan.EstimatedUSD != nil || len(plan.Reported) != 0 || *plan.InputTokens != 1000 {

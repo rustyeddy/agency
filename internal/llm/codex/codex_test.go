@@ -329,3 +329,40 @@ func TestAppServerErrorTextIsRedactedAtTheSource(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestSessionLogScanSpansRecentFilesNewestFirstAndIgnoresOldOnes(t *testing.T) {
+	bin, _ := fakeCodex(t)
+	home := t.TempDir()
+	root := filepath.Join(home, ".codex", "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour).Unix()
+	snap := func(used string) string {
+		return `{"payload":{"rate_limits":{"primary":{"used_percent":` + used + `,"window_minutes":300,"resets_at":` + itoa(future) + `}}}}` + "\n"
+	}
+	put := func(name, content string, age time.Duration) {
+		p := filepath.Join(root, name)
+		write(t, p, content)
+		at := time.Now().Add(-age)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Newest file: a session with no snapshot, which must not hide the one before.
+	put("rollout-c.jsonl", `{"payload":{"type":"user_message","message":"CONFIDENTIAL"}}`+"\n", time.Minute)
+	put("rollout-b.jsonl", snap("12.0")+snap("77.0"), time.Hour) // Its last snapshot wins.
+	put("rollout-a.jsonl", snap("5.0"), 2*time.Hour)
+	put("rollout-old.jsonl", snap("99.0"), 30*24*time.Hour) // Too old to be considered.
+	q, err := New(bin, "m", "", env(map[string]string{"HOME": home})).Quota(context.Background())
+	if err != nil || q.Source != "codex_session_log" || q.Windows[0].UsedPercent != 77 {
+		t.Fatalf("q = %+v err = %v", q, err)
+	}
+	// Only the old file left: unknown.
+	for _, n := range []string{"rollout-a.jsonl", "rollout-b.jsonl", "rollout-c.jsonl"} {
+		_ = os.Remove(filepath.Join(root, n))
+	}
+	if _, err := New(bin, "m", "", env(map[string]string{"HOME": home})).Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
+		t.Fatalf("err = %v", err)
+	}
+}

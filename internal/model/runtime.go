@@ -291,10 +291,11 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 		req.Tools = append(req.Tools, def)
 	}
 	var res llm.Response
+	evidence := r.evidenceReader(task, req.Tools, callTool)
 	for {
 		var n int
 		var err error
-		if res, n, err = r.call(ctx, task, e, req); err != nil {
+		if res, n, err = r.call(ctx, task, e, req, evidence); err != nil {
 			return "", err
 		}
 		if len(res.Calls) == 0 {
@@ -328,7 +329,7 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 // limits. A plan entry first reads its quota and, when the plan is used up or
 // reports its limit reached (before or during the call), the call is served by
 // the entry's fallback, if it has one. The plan is never retried after that.
-func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm.Request) (llm.Response, int, error) {
+func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm.Request, evidence func(context.Context) (string, error)) (llm.Response, int, error) {
 	cur, note, tries := &e, switchNote{}, 0
 	var qs quotaState
 	switch {
@@ -348,6 +349,15 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		}
 	}
 	for attempt := 0; ; attempt++ {
+		// A plan provider has no agency tools: agency reads the pinned evidence
+		// itself, through those tools, and hands it over with the prompt.
+		extra := ""
+		if cur.plan && evidence != nil {
+			var eerr error
+			if extra, eerr = evidence(ctx); eerr != nil {
+				return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, eerr)
+			}
+		}
 		n, err := r.reserve(task.RunID, cur.plan)
 		if err != nil {
 			return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, err)
@@ -361,7 +371,9 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 			}
 			return llm.Response{}, n, capped
 		}
-		res, err := r.attempt(ctx, *cur, r.requestFor(task, *cur, req))
+		rq := r.requestFor(task, *cur, req)
+		rq.Prompt += extra
+		res, err := r.attempt(ctx, *cur, rq)
 		// What the provider reported is billed whether or not the response was
 		// accepted, so it counts once here and the error stays as is. A charge
 		// counts even without token counts, which are still required.
@@ -601,8 +613,11 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 		StartedAt: started, FinishedAt: time.Now().UTC(), switchNote: sw}
 	// What the adapter classified, not what the entry hoped for: a call it
 	// refused (an API login, an unconfirmed subscription) is not a plan call.
-	if res.Billing == llm.BillingPlan {
+	switch {
+	case res.Billing == llm.BillingPlan:
 		p.Billing, p.NotionalCostUSD = llm.BillingPlan, u.NotionalCost
+	case e.plan:
+		p.Billing = "unknown" // A plan provider that did not confirm plan billing.
 	}
 	if e.plan {
 		p.QuotaReported = res.Quota

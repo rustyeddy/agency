@@ -22,7 +22,8 @@ const (
 	ByModel    = "model"  // Requested provider and model.
 	ByServed   = "served" // Served provider and model.
 	// ByBilling separates calls on a subscription plan ("plan") from metered
-	// API calls ("api", which includes every call written before plans).
+	// API calls ("api", which includes every call written before plans) and from
+	// plan-provider calls whose plan billing was not confirmed ("unknown").
 	ByBilling = "billing"
 )
 
