@@ -12,8 +12,11 @@ import (
 )
 
 const (
-	provider   = "claude"
-	defaultURL = "https://api.anthropic.com/v1/messages"
+	provider      = "claude"
+	defaultURL    = "https://api.anthropic.com/v1/messages"
+	gatewayName   = "openrouter"
+	gatewayURL    = "https://openrouter.ai/api/v1/messages"
+	anthropicVers = "2023-06-01"
 )
 
 type Agent struct {
@@ -22,19 +25,35 @@ type Agent struct {
 	Client    *http.Client
 	Endpoint  string // For local tests and compatible gateways.
 	MaxTokens int
+	// Gateway selects OpenRouter's Anthropic-format endpoint: bearer
+	// authentication, and the served provider, cost and BYOK facts it adds to
+	// the response. A direct Claude agent ignores those fields.
+	Gateway bool
 }
 
 var _ llm.Agent = (*Agent)(nil)
 
 func New(key, model string) *Agent { return &Agent{Key: key, Model: model, MaxTokens: 1024} }
 
+// NewOpenRouter returns an agent for OpenRouter's Anthropic-compatible
+// Messages endpoint. Model names are OpenRouter slugs, such as
+// "anthropic/claude-sonnet-5.5".
+func NewOpenRouter(key, model string) *Agent {
+	return &Agent{Key: key, Model: model, MaxTokens: 1024, Gateway: true}
+}
+
 func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error) {
-	if a.Key == "" || a.Model == "" {
-		return llm.Response{}, errors.New("claude: key and model required")
+	provider, endpoint := provider, defaultURL
+	headers := map[string]string{"x-api-key": a.Key, "anthropic-version": anthropicVers}
+	if a.Gateway {
+		provider, endpoint = gatewayName, gatewayURL
+		headers = map[string]string{"Authorization": "Bearer " + a.Key}
 	}
-	endpoint := a.Endpoint
-	if endpoint == "" {
-		endpoint = defaultURL
+	if a.Key == "" || a.Model == "" {
+		return llm.Response{}, errors.New(provider + ": key and model required")
+	}
+	if a.Endpoint != "" {
+		endpoint = a.Endpoint
 	}
 	maxTokens := a.MaxTokens
 	if maxTokens <= 0 {
@@ -79,12 +98,14 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 		Usage      wireUsage       `json:"usage"`
 		Content    json.RawMessage `json:"content"`
 	}
-	headers := map[string]string{"x-api-key": a.Key, "anthropic-version": "2023-06-01"}
 	if err := llm.PostJSON(ctx, a.Client, provider, endpoint, headers, payload, &decoded); err != nil {
 		return llm.Response{}, err
 	}
-	usage := decoded.Usage.normalize()
-	served := llm.Served{Model: decoded.Model, Provider: decoded.Provider, ID: decoded.ID}
+	usage := decoded.Usage.normalize(a.Gateway)
+	served := llm.Served{Model: decoded.Model, ID: decoded.ID}
+	if a.Gateway {
+		served.Provider = decoded.Provider
+	}
 	if err := decoded.Err(provider); err != nil {
 		return llm.Refused(usage, served, err)
 	}
@@ -97,7 +118,7 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	}
 	if len(decoded.Content) > 0 {
 		if err := json.Unmarshal(decoded.Content, &blocks); err != nil {
-			return llm.Refused(usage, served, fmt.Errorf("claude: decode content: %w", err))
+			return llm.Refused(usage, served, fmt.Errorf("%s: decode content: %w", provider, err))
 		}
 	}
 	var parts []string
@@ -116,27 +137,28 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	switch decoded.StopReason {
 	case "end_turn", "stop_sequence":
 		if len(calls) > 0 {
-			return llm.Refused(usage, served, errors.New("claude: tool_use block in a response that did not stop for tool use"))
+			return llm.Refused(usage, served, errors.New(provider+": tool_use block in a response that did not stop for tool use"))
 		}
 	case "tool_use":
 		if len(calls) == 0 {
-			return llm.Refused(usage, served, errors.New("claude: stop_reason tool_use without a tool_use block"))
+			return llm.Refused(usage, served, errors.New(provider+": stop_reason tool_use without a tool_use block"))
 		}
 		if err := llm.CheckCalls(provider, calls); err != nil {
 			return llm.Refused(usage, served, err)
 		}
 		return llm.Response{Calls: calls, State: decoded.Content, Usage: usage, Served: served}, nil
 	case "":
-		return llm.Refused(usage, served, errors.New("claude: response missing stop_reason"))
+		return llm.Refused(usage, served, errors.New(provider+": response missing stop_reason"))
 	default:
-		return llm.Refused(usage, served, fmt.Errorf("claude: incomplete response: stop_reason %q", decoded.StopReason))
+		return llm.Refused(usage, served, fmt.Errorf("%s: incomplete response: stop_reason %q", provider, decoded.StopReason))
 	}
 	return llm.TextResponse(provider, "text", parts, usage, served)
 }
 
 // wireUsage is Anthropic's usage object. Its input_tokens EXCLUDES cache reads
 // and writes, which are reported separately. The cost and is_byok fields are
-// OpenRouter extensions (its Messages endpoint); Anthropic's API omits them.
+// OpenRouter extensions (its Messages endpoint); Anthropic's API omits them,
+// and they are read only when the agent is a gateway.
 type wireUsage struct {
 	InputTokens   int      `json:"input_tokens"`
 	OutputTokens  int      `json:"output_tokens"`
@@ -148,17 +170,18 @@ type wireUsage struct {
 
 // normalize converts to llm.Usage, whose InputTokens includes cache reads and
 // writes, so the token limit does not understate what was processed.
-func (w wireUsage) normalize() llm.Usage {
+func (w wireUsage) normalize(gateway bool) llm.Usage {
 	u := llm.Usage{
 		InputTokens:      w.InputTokens + max(deref(w.CacheCreation), 0) + max(deref(w.CacheRead), 0),
 		OutputTokens:     w.OutputTokens,
 		CacheReadTokens:  w.CacheRead,
 		CacheWriteTokens: w.CacheCreation,
-		ReportedCost:     w.Cost,
-		BYOK:             w.IsBYOK,
 	}
-	if w.Cost != nil {
-		u.CostUnit = llm.CostUnitCredits
+	if gateway {
+		u.ReportedCost, u.BYOK = w.Cost, w.IsBYOK
+		if w.Cost != nil {
+			u.CostUnit = llm.CostUnitCredits // Set by provider, not inferred from the endpoint.
+		}
 	}
 	return u
 }

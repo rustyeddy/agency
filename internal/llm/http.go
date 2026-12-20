@@ -47,11 +47,19 @@ func PostJSON(ctx context.Context, client *http.Client, provider, url string, he
 	if client == nil {
 		client = http.DefaultClient
 	}
-	res, err := client.Do(req)
+	// Never follow a redirect: the request carries an API key, and Go would
+	// forward it (x-api-key to any host, Authorization to subdomains and over
+	// plain HTTP). A provider endpoint does not redirect a POST.
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := c.Do(req)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		return fmt.Errorf("%s: HTTP %d redirect to %q refused; redirects are never followed", provider, res.StatusCode, res.Header.Get("Location"))
+	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		excerpt, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 		return &StatusError{Provider: provider, Status: res.StatusCode, Body: strings.TrimSpace(string(excerpt))}

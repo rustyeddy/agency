@@ -38,12 +38,12 @@ type Workflow struct {
 
 // LLM selects the model provider and model a role runs on. Credentials are
 // never stored in configuration: APIKeyEnv names the environment variable that
-// holds the key (default OPENAI_API_KEY or ANTHROPIC_API_KEY).
+// holds the key (default OPENAI_API_KEY, ANTHROPIC_API_KEY or OPENROUTER_API_KEY).
 type LLM struct {
 	Provider       string `json:"provider"`
 	Model          string `json:"model"`
 	APIKeyEnv      string `json:"api_key_env,omitempty"`
-	MaxTokens      int    `json:"max_tokens,omitempty"`      // Claude only.
+	MaxTokens      int    `json:"max_tokens,omitempty"`      // Claude and OpenRouter.
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // Per model call attempt; default 60.
 	// MaxRetries bounds retries of transient provider errors (rate limits,
 	// 5xx, connection failures); default 2, at most MaxRetriesLimit. Invalid
@@ -79,11 +79,20 @@ type Limits struct {
 const DefaultMaxToolCalls = 20
 
 // Providers are the model providers roles can run on.
-var Providers = []string{"claude", "openai"}
+var Providers = []string{"claude", "openai", "openrouter"}
+
+// KeyEnvs are the default API-key environment variables by provider.
+var KeyEnvs = map[string]string{"openai": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 
 func (l LLM) validate(where string) error {
 	if !slices.Contains(Providers, l.Provider) {
 		return fmt.Errorf("%s: unknown llm provider %q (want one of %v)", where, l.Provider, Providers)
+	}
+	// A key goes only to its own provider's host.
+	for p, env := range KeyEnvs {
+		if l.APIKeyEnv == env && l.Provider != p {
+			return fmt.Errorf("%s: api_key_env %s belongs to provider %q, not %q", where, env, p, l.Provider)
+		}
 	}
 	if strings.TrimSpace(l.Model) == "" {
 		return fmt.Errorf("%s: llm model is required", where)

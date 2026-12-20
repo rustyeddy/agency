@@ -10,6 +10,8 @@ func TestLLMConfigValidation(t *testing.T) {
 	for name, tc := range map[string]struct{ extra, want string }{
 		"valid default":    {`"llm":{"provider":"claude","model":"m"},`, ""},
 		"valid role":       {`"roles":{"Analyst":{"provider":"openai","model":"m","api_key_env":"K"}},`, ""},
+		"valid openrouter": {`"llm":{"provider":"openrouter","model":"anthropic/claude-sonnet-5.5"},`, ""},
+		"foreign key env":  {`"llm":{"provider":"openrouter","model":"m","api_key_env":"ANTHROPIC_API_KEY"},`, "belongs to provider"},
 		"unknown provider": {`"llm":{"provider":"acme","model":"m"},`, "unknown llm provider"},
 		"missing model":    {`"llm":{"provider":"claude"},`, "model is required"},
 		"negative timeout": {`"llm":{"provider":"claude","model":"m","timeout_seconds":-1},`, "must not be negative"},

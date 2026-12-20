@@ -29,7 +29,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/transport` | HTTP handler over the service. Transports must not bypass the service. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/tool` | The command tool: executable resolution, environment, process handling and output limits. |
-| `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. |
+| `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. Provider `openrouter` reuses `llm/claude` against OpenRouter's Anthropic-format endpoint, with bearer authentication and its provider, cost and BYOK response fields; the direct Claude provider ignores those fields. |
 | `internal/journal` | Append-only journal behind a narrow `Journal` interface, currently immutable JSON files. See [journal.md](journal.md). |
 | `internal/version` | The `version` command and `--version` flag. |
 
@@ -190,9 +190,13 @@ responsibility. Process-group handling is not available on Windows.
   best-effort caps on usage the providers have reported, not hard ceilings.
   Exceeding one fails the run (`failed`, not `stopped`).
 - Provider adapters fail closed: truncated or incomplete output is an error.
+- Provider calls never follow redirects: a 3xx response is an error, so an API
+  key is never sent anywhere but the configured endpoint.
   Credentials come from environment variables (`ANTHROPIC_API_KEY`,
-  `OPENAI_API_KEY`, or the variable named by `api_key_env`), never from the
-  configuration. A missing key fails before any model call.
+  `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or the variable named by
+  `api_key_env`), never from the configuration. Each provider sends only its
+  own key to its own host; configuration naming another provider's default
+  variable is rejected. A missing key fails before any model call.
 - It refuses to run without a journal (`journal_dir` or `--journal`).
 
 ## HTTP API

@@ -14,7 +14,7 @@ const gatewayBody = `{"id":"gen-1","model":"vendor/other-model","provider":"Upst
 "content":[{"type":"text","text":"ok"}]}`
 
 func TestServedFactsAndGatewayUsage(t *testing.T) {
-	got, err := serve(t, 200, gatewayBody, nil).Run(context.Background(), llm.Request{Prompt: "p"})
+	got, err := serveGateway(t, 200, gatewayBody, nil).Run(context.Background(), llm.Request{Prompt: "p"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestDirectClaudeResponseHasNoProviderOrCost(t *testing.T) {
 
 func TestNullCostIsUnknownAndRefusedResponsesKeepFacts(t *testing.T) {
 	body := `{"id":"gen-2","model":"vendor/m","provider":"UpstreamCo","stop_reason":"max_tokens","usage":{"input_tokens":9,"output_tokens":8,"cost":null,"is_byok":null},"content":[{"type":"text","text":"cut"}]}`
-	got, err := serve(t, 200, body, nil).Run(context.Background(), llm.Request{Prompt: "p"})
+	got, err := serveGateway(t, 200, body, nil).Run(context.Background(), llm.Request{Prompt: "p"})
 	if err == nil {
 		t.Fatal("want refusal")
 	}
@@ -53,5 +53,17 @@ func TestNullCostIsUnknownAndRefusedResponsesKeepFacts(t *testing.T) {
 	}
 	if got.Usage.ReportedCost != nil || got.Usage.CostUnit != "" {
 		t.Fatalf("null cost must stay unknown: %+v", got.Usage)
+	}
+}
+
+// A direct Claude agent ignores gateway-only fields, even from a compatible
+// endpoint that sends them.
+func TestDirectClaudeIgnoresCostAndProvider(t *testing.T) {
+	got, err := serve(t, 200, gatewayBody, nil).Run(context.Background(), llm.Request{Prompt: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Served.Provider != "" || got.Usage.ReportedCost != nil || got.Usage.BYOK != nil || got.Usage.CostUnit != "" {
+		t.Fatalf("got %+v", got)
 	}
 }
