@@ -47,6 +47,9 @@ type Session struct {
 	gh   string // Path of gh; empty in a dry run.
 	mu   sync.Mutex
 	seen map[string]*reads
+	// unresolved holds reads (tool and arguments) that failed and have not
+	// since succeeded with the same arguments.
+	unresolved map[string]bool
 }
 
 type reads struct{ ok, failed, truncated int }
@@ -182,13 +185,22 @@ func (s *Session) Observe(id string, fn workflow.ToolFunc) workflow.ToolFunc {
 		}
 		var res workflow.CommandResult
 		_ = json.Unmarshal(out, &res)
+		key := id + " " + string(in)
 		switch {
 		case res.StdoutTruncated || res.StderrTruncated:
 			n.truncated++
+		case err != nil && errors.Is(err, workflow.ErrToolRefused):
+			// Refused before running (invalid arguments): no evidence was asked for.
+			n.failed++
 		case err != nil:
 			n.failed++
+			if s.unresolved == nil {
+				s.unresolved = map[string]bool{}
+			}
+			s.unresolved[key] = true
 		default:
 			n.ok++
+			delete(s.unresolved, key)
 		}
 		return out, err
 	}
@@ -212,6 +224,7 @@ type Report struct {
 // Finish judges a finished run. The model's artifact status maps to the
 // verdict (ready = NO BLOCKERS, blocked = BLOCKED, rejected = INCOMPLETE),
 // but a "ready" review is downgraded to INCOMPLETE when any read was cut off,
+// when a read failed and was not repeated successfully,
 // when the diff was never read, or when the head could not be checked again.
 // If the head moved, the report is marked stale. The report is recorded in the
 // journal (kind repo_check) when there is one.
@@ -222,6 +235,7 @@ func (s *Session) Finish(ctx context.Context, run workflow.Run, j journal.Journa
 		trunc += n.truncated
 	}
 	diff := s.seen[DiffTool]
+	failed := len(s.unresolved)
 	s.mu.Unlock()
 	rep := Report{Repository: s.Repo.Remote, Branch: s.Branch, BaseCommit: s.Base, PR: s.PR, HeadCommit: s.Head,
 		TruncatedReads: trunc, Settings: map[bool]string{true: "file", false: "defaults"}[s.FromFile]}
@@ -230,6 +244,9 @@ func (s *Session) Finish(ctx context.Context, run workflow.Run, j journal.Journa
 		if rep.Verdict == "NO BLOCKERS" {
 			if trunc > 0 {
 				rep.Incomplete = append(rep.Incomplete, fmt.Sprintf("%d read(s) were truncated", trunc))
+			}
+			if failed > 0 {
+				rep.Incomplete = append(rep.Incomplete, fmt.Sprintf("%d read(s) failed and were not read again successfully", failed))
 			}
 			if diff == nil || diff.ok == 0 {
 				rep.Incomplete = append(rep.Incomplete, "the diff was never read in full")

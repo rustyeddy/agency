@@ -408,6 +408,13 @@ func TestTruncatedOrMissingEvidenceIsIncompleteNeverNoBlockers(t *testing.T) {
 			}
 			return readyArtifact, nil
 		}, "truncated"},
+		"failed read": {fixtureOpts{lang: "go"}, func(ctx context.Context, c workflow.CallTool) (string, error) {
+			call(t, c, "pr-diff", `{}`)
+			if _, err := c(ctx, "repo-file", json.RawMessage(`{"object":"`+strings.Repeat("0", 40)+`:missing.go"}`)); err == nil {
+				t.Error("reading a missing object succeeded")
+			}
+			return readyArtifact, nil
+		}, "failed"},
 		"diff never read": {fixtureOpts{lang: "go"}, func(ctx context.Context, c workflow.CallTool) (string, error) {
 			call(t, c, "pr-view", `{}`)
 			return readyArtifact, nil
@@ -421,6 +428,43 @@ func TestTruncatedOrMissingEvidenceIsIncompleteNeverNoBlockers(t *testing.T) {
 			}
 			if rep.Verdict != "INCOMPLETE" || !strings.Contains(strings.Join(rep.Incomplete, ";"), tc.reason) {
 				t.Fatalf("report = %+v", rep)
+			}
+		})
+	}
+}
+
+// A read that failed and then succeeded with the same arguments is resolved;
+// one that only failed is not.
+func TestObserveResolvesARepeatedRead(t *testing.T) {
+	s := &Session{seen: map[string]*reads{}}
+	fail := true
+	fn := s.Observe("repo-file", func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		if fail {
+			return nil, errors.New("boom")
+		}
+		return json.RawMessage(`{"exit_code":0}`), nil
+	})
+	_, _ = fn(context.Background(), json.RawMessage(`{"object":"a"}`))
+	_, _ = fn(context.Background(), json.RawMessage(`{"object":"b"}`))
+	fail = false
+	_, _ = fn(context.Background(), json.RawMessage(`{"object":"a"}`))
+	if len(s.unresolved) != 1 || !s.unresolved[`repo-file {"object":"b"}`] {
+		t.Fatalf("unresolved = %v", s.unresolved)
+	}
+}
+
+// A partial clone could fetch missing objects, so it is refused.
+func TestOpenRefusesPartialClones(t *testing.T) {
+	for name, cfg := range map[string][2]string{
+		"extension": {"extensions.partialClone", "origin"},
+		"promisor":  {"remote.origin.promisor", "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, fixtureOpts{lang: "go"})
+			git(t, f.Dir, "config", "core.repositoryformatversion", "1")
+			git(t, f.Dir, "config", cfg[0], cfg[1])
+			if _, err := Open(context.Background(), f.Dir); err == nil || !strings.Contains(err.Error(), "partial clones are not supported") {
+				t.Fatalf("err = %v", err)
 			}
 		})
 	}

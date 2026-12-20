@@ -29,6 +29,10 @@ instructions and prints the pinned task, and calls no model and no GitHub.
 - The program never fetches. The base branch must exist as `origin/<branch>` and
   a pull request's head must be in the checkout, for example
   `git fetch origin pull/34/head`; otherwise the run stops with that message.
+- A partial clone (`extensions.partialClone`, or a remote with `promisor`
+  set) is refused: git would fetch a missing object on demand, writing to the
+  checkout. Use a full clone. Every git process also gets `GIT_NO_LAZY_FETCH=1`,
+  which git 2.44 and later honour.
 
 ## Settings: `.agency.json`
 
@@ -127,8 +131,10 @@ is needed first). After the run the program judges it again, and records the
 - A `ready` review is downgraded to `INCOMPLETE` (reasons in
   `incomplete_because`) if any read was truncated (the tool results say
   `stdout_truncated`, and the skill tells the model a truncated diff or file is
-  incomplete), if the diff was never read, or if the head could not be checked
-  again. Missing evidence is never `NO BLOCKERS`.
+  incomplete), if a read ran and failed and was not later repeated successfully
+  with the same arguments, if the diff was never read, or if the head could not
+  be checked again. A call refused for invalid arguments asked for nothing and
+  does not count. Missing evidence is never `NO BLOCKERS`.
 - The journal's run record holds the task: repository, base branch and commit,
   pinned head, settings and instructions.
 

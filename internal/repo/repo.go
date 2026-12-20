@@ -61,7 +61,26 @@ func Open(ctx context.Context, path string) (*Repo, error) {
 	if r.Remote, err = NormalizeRemote(raw); err != nil {
 		return nil, fmt.Errorf("--repo %s: %w", path, err)
 	}
+	if err := r.refusePartialClone(ctx); err != nil {
+		return nil, fmt.Errorf("--repo %s: %w", path, err)
+	}
 	return r, nil
+}
+
+// refusePartialClone fails for a partial clone. There a missing object makes
+// git fetch it from the promisor remote, writing to the checkout and running
+// transport programs; GIT_NO_LAZY_FETCH stops that only from git 2.44 on.
+func (r *Repo) refusePartialClone(ctx context.Context) error {
+	if v, _ := r.git(ctx, "config", "--get", "extensions.partialClone"); v != "" {
+		return errors.New("partial clones are not supported (extensions.partialClone is set): a missing object would be fetched; use a full clone")
+	}
+	out, _ := r.git(ctx, "config", "--get-regexp", `^remote\..*\.promisor$`)
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) == 2 && strings.EqualFold(f[1], "true") {
+			return fmt.Errorf("partial clones are not supported (%s is true): a missing object would be fetched; use a full clone", f[0])
+		}
+	}
+	return nil
 }
 
 var scpLike = regexp.MustCompile(`^(?:[^@/\s]+@)?([^:/\s]+):(.+)$`)
@@ -94,6 +113,7 @@ func gitEnv() []string {
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
 		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=core.fsmonitor", "GIT_CONFIG_VALUE_0=false",
 		"GIT_CONFIG_KEY_1=core.pager", "GIT_CONFIG_VALUE_1=cat",
+		"GIT_NO_LAZY_FETCH=1", // Never fetch a missing object (git 2.44+; Open also refuses partial clones).
 	}
 }
 
