@@ -66,7 +66,6 @@ type Agent struct {
 	authTimeout time.Duration
 
 	mu           sync.Mutex
-	authChecked  bool
 	blockedUntil time.Time // The plan reported its limit reached until then.
 	blockedQuota *llm.Quota
 }
@@ -105,15 +104,10 @@ func (a *Agent) Quota(context.Context) (llm.Quota, error) {
 	return llm.Quota{}, fmt.Errorf("%w: Claude Code offers no way to read plan usage before a call", llm.ErrQuotaUnknown)
 }
 
-// checkAuth asks the CLI, with the minimal environment, how it would
-// authenticate: a subscription login, or something that bills an API. It makes
+// checkAuth asks the CLI, with the minimal environment and before every call,
+// how it would authenticate: a subscription login, or something that bills an API. It makes
 // no model call and reads only three fields of the answer.
 func (a *Agent) checkAuth(ctx context.Context, dir string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.authChecked {
-		return nil
-	}
 	res, rerr := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}})
 	var s struct {
@@ -134,7 +128,6 @@ func (a *Agent) checkAuth(ctx context.Context, dir string) error {
 		return fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, provider %q); refusing to run: %w",
 			s.AuthMethod, s.Provider, ErrAPIBilling)
 	}
-	a.authChecked = true
 	return nil
 }
 
@@ -289,10 +282,14 @@ func parse(out []byte) events {
 		case e.Type == "system" && e.Subtype == "init":
 			ev.initSeen, ev.apiKeySource, ev.model, ev.tools = true, e.APIKeySource, e.Model, e.Tools
 		case e.Type == "rate_limit_event" && e.Info != nil:
-			ev.quota = &llm.Quota{Source: "claude_code_rate_limit_event", Status: e.Info.Status, Utilization: e.Info.Utilization}
-			ev.resetsAt = e.Info.ResetsAt
+			q := &llm.Quota{Source: "claude_code_rate_limit_event", Status: e.Info.Status, Utilization: e.Info.Utilization}
 			if e.Info.Status == "rejected" {
-				ev.quota.Reached, ev.limited = true, true
+				// A rejected window and its reset time are kept: a later,
+				// allowed event (another window) must not overwrite them.
+				q.Reached, ev.limited, ev.resetsAt = true, true, e.Info.ResetsAt
+				ev.quota = q
+			} else if !ev.limited {
+				ev.quota = q
 			}
 		case e.Type == "result":
 			ev.resultSeen, ev.isError = true, e.IsError || e.Subtype != "success"

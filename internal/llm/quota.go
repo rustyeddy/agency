@@ -60,19 +60,28 @@ type QuotaReader interface {
 	Quota(context.Context) (Quota, error)
 }
 
+// exhausted matches wording that says a usage limit is used up: the CLIs' own
+// limit messages, an HTTP 429, "too many requests", or an exceeded or reached
+// quota. A diagnostic that merely mentions a quota or a rate limit ("failed to
+// read quota", "usage credits required for 1M context") does not match: an
+// error that is not exhaustion must not move a call to a paid fallback.
+var exhausted = regexp.MustCompile(`(?i)` + strings.Join([]string{
+	`hit your [a-z ]*limit`,
+	`\b(?:usage|rate|session|weekly|monthly|credit|spend|quota)s? limit (?:has been |was |is )?(?:reached|exceeded|hit)`,
+	`\blimit (?:has been |was |is )?(?:reached|exceeded)`,
+	`\bquota (?:has been |was |is )?(?:reached|exceeded|exhausted)`,
+	`exceeded your (?:current )?(?:usage |plan )?(?:quota|limit)`,
+	`insufficient[_ ]quota`,
+	`too many requests`,
+	`(?:http|status|code|error)\D{0,3}429|\(429\)`,
+	`credits ran out`,
+	`out of credits`,
+}, "|"))
+
 // QuotaMessage reports whether a provider's error text says the plan's usage
 // limit is reached. The CLIs print prose, not codes, so this is a heuristic
-// over documented and observed phrases.
-func QuotaMessage(text string) bool {
-	t := strings.ToLower(text)
-	for _, p := range []string{"usage limit", "hit your session limit", "hit your weekly limit", "hit your opus limit",
-		"hit your sonnet limit", "limit reached", "rate limit", "quota", "out of credits", "usage credits"} {
-		if strings.Contains(t, p) {
-			return true
-		}
-	}
-	return false
-}
+// over documented and observed phrases, narrowed to exhaustion wording.
+func QuotaMessage(text string) bool { return exhausted.MatchString(text) }
 
 // secretPatterns run in order. The scheme rules come first so that the
 // assignment rule, which then redacts the whole remaining value, never leaves

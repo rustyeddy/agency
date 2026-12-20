@@ -148,3 +148,25 @@ func TestPlanRoleMayListToolsForItsFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEvidenceDeclarationsAreValidated(t *testing.T) {
+	tool := Tool{ID: "t", Description: "d", Command: &CommandSpec{ReadOnly: true, Executable: "echo", WorkDir: ".",
+		Params: []Param{{Name: "number", Type: "integer", Description: "n", Required: true}}}}
+	mk := func(ev Evidence) Config {
+		c := planConfig(func(c *Config) { c.Tools = []Tool{tool}; c.Agents[0].Tools = []string{"t"} })
+		c.Agents[0].Evidence = []Evidence{ev}
+		return c
+	}
+	if err := mk(Evidence{Tool: "t", Args: map[string]string{"number": "{issue}"}}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, ev := range map[string]Evidence{
+		"not the agent's tool": {Tool: "other"},
+		"unknown parameter":    {Tool: "t", Args: map[string]string{"nope": "1"}},
+		"unknown variable":     {Tool: "t", Args: map[string]string{"number": "{secret}"}},
+	} {
+		if err := mk(ev).Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

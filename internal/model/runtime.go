@@ -115,6 +115,9 @@ type Runtime struct {
 	// request (see workflow.Config).
 	authority, team, context string
 	tools                    map[string]llm.ToolDef // Command tools, by tool ID.
+	// Vars are the run variables ({pr}, {issue}, {base}, {head}) an agent's
+	// evidence arguments may use; set from the --repo session.
+	Vars map[string]string
 	// Journal, if set, receives a record of every model call attempt, including
 	// failures. A failed journal write fails the call.
 	Journal journal.Journal
@@ -291,7 +294,7 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 		req.Tools = append(req.Tools, def)
 	}
 	var res llm.Response
-	evidence := r.evidenceReader(task, req.Tools, callTool)
+	evidence := r.evidenceReader(task, e, req.Tools, callTool)
 	for {
 		var n int
 		var err error
@@ -301,7 +304,7 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 		if len(res.Calls) == 0 {
 			break
 		}
-		results, err := r.runTools(ctx, task, n, res.Calls, callTool)
+		results, err := r.runTools(ctx, task, n, res.Calls, callTool, nil)
 		if err != nil {
 			return "", err
 		}

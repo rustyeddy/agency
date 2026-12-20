@@ -217,12 +217,12 @@ type outcome struct {
 // git, a fake gh and a real journal.
 func runShipped(t *testing.T, f fixture, o Options, wf string, script scripted) outcome {
 	t.Helper()
-	return runShippedWith(t, f, o, wf, func(workflow.Config, journal.Journal) workflow.Runtime { return script })
+	return runShippedWith(t, f, o, wf, func(workflow.Config, journal.Journal, *Session) workflow.Runtime { return script })
 }
 
 // runShippedWith is runShipped with the runtime built by mk (given the loaded
 // configuration and the journal).
-func runShippedWith(t *testing.T, f fixture, o Options, wf string, mk func(workflow.Config, journal.Journal) workflow.Runtime) outcome {
+func runShippedWith(t *testing.T, f fixture, o Options, wf string, mk func(workflow.Config, journal.Journal, *Session) workflow.Runtime) outcome {
 	t.Helper()
 	t.Setenv("GITHUB_TOKEN", "ghp_SECRETTOKENVALUE")
 	t.Setenv("GH_TOKEN", "ghp_SECRETTOKENVALUE")
@@ -251,7 +251,7 @@ func runShippedWith(t *testing.T, f fixture, o Options, wf string, mk func(workf
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := workflow.New(c, mk(c, j), tools, "research")
+	e, err := workflow.New(c, mk(c, j, s), tools, "research")
 	if err != nil {
 		t.Fatal(err)
 	}

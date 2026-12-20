@@ -4,6 +4,7 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,7 @@ esac
 func planReview(t *testing.T, f fixture) (rep Report, prompt string) {
 	t.Helper()
 	cli, stdin := fakeCodexCLI(t)
-	out := runShippedWith(t, f, Options{PR: 3}, "review", func(c workflow.Config, j journal.Journal) workflow.Runtime {
+	out := runShippedWith(t, f, Options{PR: 3}, "review", func(c workflow.Config, j journal.Journal, s *Session) workflow.Runtime {
 		l := workflow.LLM{Provider: "codex", Model: "m", Fallback: &workflow.LLM{Provider: "openrouter", Model: "fb", InputUSDPerMTok: 1, OutputUSDPerMTok: 1}}
 		c.LLM, c.Roles = &l, nil
 		rt, err := model.NewIn(c, func(k string) string {
@@ -46,7 +47,7 @@ func planReview(t *testing.T, f fixture) (rep Report, prompt string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rt.Journal = j
+		rt.Journal, rt.Vars = j, s.ToolRepo().Vars
 		return rt
 	})
 	rep, err := out.session.Finish(context.Background(), out.run, out.journal)
@@ -83,5 +84,65 @@ func TestPlanProviderReviewIsDowngradedWhenAReadFailsOrIsCutOff(t *testing.T) {
 	rep, prompt = planReview(t, f)
 	if rep.Verdict != "INCOMPLETE" || rep.TruncatedReads == 0 || !strings.Contains(prompt, "[TRUNCATED") {
 		t.Fatalf("truncated read: report = %+v", rep)
+	}
+}
+
+// planIssue runs the shipped plan workflow on a plan provider.
+func planIssue(t *testing.T, f fixture) (rep Report, prompt, jdir string, j journal.Journal) {
+	t.Helper()
+	cli, stdin := fakeCodexCLI(t)
+	out := runShippedWith(t, f, Options{Issue: 7}, "plan", func(c workflow.Config, j journal.Journal, s *Session) workflow.Runtime {
+		l := workflow.LLM{Provider: "codex", Model: "m", Fallback: &workflow.LLM{Provider: "openrouter", Model: "fb", InputUSDPerMTok: 1, OutputUSDPerMTok: 1}}
+		c.LLM, c.Roles = &l, nil
+		rt, err := model.NewIn(c, func(k string) string {
+			return map[string]string{"PATH": cli + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME": t.TempDir(), "OPENROUTER_API_KEY": "k"}[k]
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt.Journal, rt.Vars = j, s.ToolRepo().Vars
+		return rt
+	})
+	rep, err := out.session.Finish(context.Background(), out.run, out.journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rep, mustRead(t, stdin), out.jdir, out.journal
+}
+
+// The shipped Planner has only parameterized tools: its declared evidence
+// fills issue-view with the session's issue number.
+func TestPlanProviderPlanReceivesTheIssueAndItsComments(t *testing.T) {
+	f := newFixture(t, fixtureOpts{lang: "go"})
+	rep, prompt, _, j := planIssue(t, f)
+	for _, want := range []string{"Pinned evidence", "=== issue-view", "Do X.", "A COMMENT FROM THE THREAD"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("the CLI's input lacks %q", want)
+		}
+	}
+	if rep.Verdict == "INCOMPLETE" || len(rep.Incomplete) != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	ids, err := j.List("tool_call")
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("tool records = %v %v", ids, err)
+	}
+	rec, _ := j.Latest("tool_call", ids[0])
+	var tr struct {
+		Tool, Billing, Provider string
+		ModelCall               int `json:"model_call"`
+		Evidence                bool
+		Arguments               struct{ Number int }
+	}
+	if err := json.Unmarshal(rec.Payload, &tr); err != nil || tr.Tool != "issue-view" || tr.Arguments.Number != 7 || tr.ModelCall != 0 ||
+		!tr.Evidence || tr.Billing != "plan" || tr.Provider != "codex" {
+		t.Errorf("record = %s (%v)", rec.Payload, err)
+	}
+
+	f = newFixture(t, fixtureOpts{lang: "go"})
+	write(t, f.FailIssue, "x")
+	rep, prompt, _, _ = planIssue(t, f)
+	if rep.Verdict != "INCOMPLETE" || !strings.Contains(strings.Join(rep.Incomplete, ";"), "failed") || !strings.Contains(prompt, "[FAILED") {
+		t.Fatalf("failed pre-read: report = %+v", rep)
 	}
 }

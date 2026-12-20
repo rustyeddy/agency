@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/llm"
@@ -43,9 +42,6 @@ type Agent struct {
 	// Getenv reads the calling environment, only to find the session logs.
 	Getenv func(string) string
 	Now    func() time.Time
-
-	mu       sync.Mutex
-	loggedIn bool // `codex login status` confirmed a ChatGPT login.
 }
 
 // chatGPTLogin is what `codex login status` prints for a ChatGPT (plan) login;
@@ -56,14 +52,11 @@ const chatGPTLogin = "Logged in using ChatGPT"
 // affirmatively signed in with a ChatGPT plan, so it might bill an API account.
 var ErrAPIBilling = errors.New("codex is not confirmed to be signed in with a ChatGPT plan")
 
-// checkLogin asks the CLI how it is signed in, with the minimal environment.
+// checkLogin asks the CLI how it is signed in, with the minimal environment,
+// before every call: a login can change between calls, and each call is only
+// billed to the plan if this one says so.
 // It makes no model call, and never reads a credential file.
 func (a *Agent) checkLogin(ctx context.Context, dir string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.loggedIn {
-		return nil
-	}
 	res, err := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: 1 << 16, Timeout: 20 * time.Second,
 		Args: []string{"login", "status"}})
 	if ctx.Err() != nil {
@@ -71,7 +64,6 @@ func (a *Agent) checkLogin(ctx context.Context, dir string) error {
 	}
 	for _, line := range strings.Split(string(res.Stdout)+"\n"+string(res.Stderr), "\n") {
 		if err == nil && strings.TrimSpace(line) == chatGPTLogin {
-			a.loggedIn = true
 			return nil
 		}
 	}

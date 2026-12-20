@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -15,7 +16,22 @@ type Agent struct {
 	Role   string   `json:"role"`
 	Skills []string `json:"skills"`
 	Tools  []string `json:"tools"`
+	// Evidence names the tool reads agency makes itself, before a plan
+	// provider's call, to hand the CLI the pinned evidence (the CLI cannot call
+	// agency's tools). Without it, every parameterless tool of the agent is read.
+	// Used only when a plan provider serves the call.
+	Evidence []Evidence `json:"evidence,omitempty"`
 }
+
+// Evidence is one pre-read: a tool of the agent, and its arguments. A value may
+// be a run variable in braces: {pr}, {issue}, {base} or {head}.
+type Evidence struct {
+	Tool string            `json:"tool"`
+	Args map[string]string `json:"args,omitempty"`
+}
+
+// EvidenceVars are the run variables an Evidence argument may use.
+var EvidenceVars = []string{"pr", "issue", "base", "head"}
 
 type Skill struct {
 	ID           string `json:"id"`
@@ -192,6 +208,29 @@ type Config struct {
 	Workflows []Workflow `json:"workflows"`
 }
 
+func (c Config) validateEvidence(a Agent, ev Evidence) error {
+	if !slices.Contains(a.Tools, ev.Tool) {
+		return fmt.Errorf("agent %q: evidence tool %q is not one of its tools", a.ID, ev.Tool)
+	}
+	i := slices.IndexFunc(c.Tools, func(t Tool) bool { return t.ID == ev.Tool })
+	if c.Tools[i].Command == nil {
+		return fmt.Errorf("agent %q: evidence tool %q has no command", a.ID, ev.Tool)
+	}
+	for name, v := range ev.Args {
+		if !slices.ContainsFunc(c.Tools[i].Command.Params, func(p Param) bool { return p.Name == name }) {
+			return fmt.Errorf("agent %q: evidence tool %q has no parameter %q", a.ID, ev.Tool, name)
+		}
+		for _, m := range evidenceVar.FindAllString(v, -1) {
+			if !slices.Contains(EvidenceVars, m[1:len(m)-1]) {
+				return fmt.Errorf("agent %q: evidence argument %q uses unknown variable %s (want one of %v)", a.ID, name, m, EvidenceVars)
+			}
+		}
+	}
+	return nil
+}
+
+var evidenceVar = regexp.MustCompile(`\{[a-z]+\}`)
+
 // UsesPlanProvider reports whether any agent's role runs on a plan provider.
 func (c Config) UsesPlanProvider() bool {
 	return slices.ContainsFunc(c.Agents, func(a Agent) bool { l, ok := c.llmFor(a.Role); return ok && l.IsPlan() })
@@ -280,6 +319,11 @@ func (c Config) Validate() error {
 		for _, id := range a.Tools {
 			if !tools[id] {
 				return fmt.Errorf("agent %q references unknown tool %q", a.ID, id)
+			}
+		}
+		for _, ev := range a.Evidence {
+			if err := c.validateEvidence(a, ev); err != nil {
+				return err
 			}
 		}
 	}

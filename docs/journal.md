@@ -145,6 +145,11 @@ revision, and old revisions are never rewritten.
   recorded. A refused call has no output. A call is recorded after it
   finishes, so a process that dies mid-call leaves no record of it.
 
+  A read agency makes itself, before a plan provider's call, as evidence for the
+  CLI has `evidence: true` and `model_call: 0`, plus `billing`, `provider`, `model`
+  and `role` of the plan call it served, so `agency metrics` attributes it to that
+  call and not to metered API use.
+
 Records of other kinds are unchanged, and journals written before `tool_call`
 existed remain readable.
 

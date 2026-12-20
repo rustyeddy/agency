@@ -135,6 +135,12 @@ type tool struct {
 	ModelCall  int       `json:"model_call"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
+	// A read agency made itself for a plan provider's call (model_call 0) says
+	// which plan call it served.
+	Billing  string `json:"billing"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Role     string `json:"role"`
 }
 
 // Collect reads j and summarizes it. It uses the latest revision of each
@@ -191,6 +197,9 @@ func Collect(j journal.Journal, f Filter) (Report, error) {
 		}
 		c := byID[fmt.Sprintf("%s/%s/call-%d", t.RunID, t.AgentID, t.ModelCall)] // Zero call if unknown.
 		c.RunID, c.AgentID = t.RunID, t.AgentID
+		if c.Provider == "" && t.Provider != "" { // Not matched to a model call: use what it says it served.
+			c.Billing, c.Provider, c.Model, c.Role = t.Billing, t.Provider, t.Model, t.Role
+		}
 		b.addTool(c, t)
 	}
 	return b.report(), nil

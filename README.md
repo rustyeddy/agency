@@ -132,7 +132,7 @@ reaches the journal; this is a safety net over free text.
   --ignore-user-config --ignore-rules --json -`. The read-only sandbox stops shell
   commands from writing, web search is disabled and sandbox network access is switched
   off explicitly (keys from Codex's configuration reference), even though the user
-  configuration is ignored. Before the first call agency runs `codex login status`
+  configuration is ignored. Before every call agency runs `codex login status`
   (no model call) and requires the line `Logged in using ChatGPT`; an API-key login,
   a failed command or any other output refuses the run. The real output was checked
   on a ChatGPT login only; the API-key wording was not observed, and any text other than
@@ -151,8 +151,10 @@ CLI read only the pinned commit.
 
 **Tools and guarantees.** These CLIs run their own tools, not agency's. agency's
 guarantees about its own tools (pinned reads, failed-read evidence, the review verdict
-guard) cover only calls made through agency's tools, so a verdict from a plan provider
-carries no failed-read evidence and rests on the CLI's own reading. A plan role may still
+guard) cover only calls made through agency's tools. For a plan provider that means only
+the evidence agency pre-reads for it (below); what the CLI reads from its snapshot with its
+own tools is not recorded or guarded, so a verdict rests on the pre-read evidence plus
+whatever else the CLI looked at. A plan role may still
 list `tools`: they are never given to the CLI (and its instructions do not mention them),
 but its API fallback receives them, so a review served by the fallback inspects the pinned
 repository through agency's read-only tools with the usual guards. Configuration
@@ -161,15 +163,19 @@ begins on the fallback stays on it.
 
 **Reviews on a plan provider.** The CLI cannot call agency's tools, so before a plan call
 agency reads the evidence itself, through the role's own tools and the same wrapper the
-verdict guard watches: every tool the agent lists that takes no parameters (for the
-shipped review workflow: the pull request view, its checks and its diff) and up to three
-issues named by `closes`, `fixes`, `resolves` or `refs #N` in the pull request's own text
-(tool `issue-view`). The output goes into the CLI's prompt under a "Pinned evidence"
+verdict guard watches: the reads the agent declares under `evidence` (a tool and its
+arguments, which may use `{pr}`, `{issue}`, `{base}` and `{head}`; the shipped Planner
+reads `issue-view` with `{issue}`, the shipped Reviewer `pr-view`, `pr-checks` and
+`pr-diff`), or, with no `evidence`, every tool of the agent that takes no parameters.
+After the pull request's own text is read, up to three
+issues named there by `closes`, `fixes`, `resolves` or `refs #N` are read too (tool
+`issue-view`). The output goes into the CLI's prompt under a "Pinned evidence"
 heading that says it is agency's record, with `[TRUNCATED]` or `[FAILED]` marks. The reads
 are journaled as `tool_call` records (`model_call: 0`) and count toward the tool-call cap,
 so a diff read in full, a failed read or a truncation affects the verdict exactly as it
 does for an API provider: `NO BLOCKERS` is still reachable, and a failed or cut-off read
-downgrades it. The CLI's own reading of the snapshot is extra context and is not part of
+downgrades it. A ready plan is likewise reported `INCOMPLETE` when its issue was never
+read, or a read failed or was cut off. The CLI's own reading of the snapshot is extra context and is not part of
 that record. When the fallback serves the call instead, no pre-read happens; it reads
 through the tools itself.
 
@@ -179,7 +185,7 @@ before each fallback call alongside `limits.max_cost_usd_per_run`; when it is sp
 call fails with a journaled `max_cost_usd` reason, and other roles' fallbacks are
 unaffected.
 
-**Plan billing is checked, not assumed.** Before the first Claude Code call agency
+**Plan billing is checked, not assumed.** Before every Claude Code call agency
 asks `claude auth status --json` (no model call; it keeps only `loggedIn`,
 `authMethod` and `apiProvider`; a nonzero exit or a timeout refuses the run) and refuses
 anything but a claude.ai subscription login, and it requires affirmative evidence in the run itself: the init message's

@@ -56,3 +56,24 @@ func TestRedactOverlappingFormats(t *testing.T) {
 		t.Errorf("unrelated query parameters are kept: %q", got)
 	}
 }
+
+func TestQuotaMessageMatchesExhaustionOnly(t *testing.T) {
+	for _, yes := range []string{
+		"You've hit your usage limit. Try again later.", "You've hit your session limit · resets 3:45pm", "You've hit your weekly limit",
+		"You've hit your Sonnet limit", "Usage limit reached · wrapping up", "rate limit exceeded", "HTTP 429: too many requests",
+		"Request rejected (429)", "You exceeded your current quota", "insufficient_quota", "Usage credits ran out before the response was finished.",
+		"your quota has been exceeded",
+	} {
+		if !QuotaMessage(yes) {
+			t.Errorf("%q should be exhaustion", yes)
+		}
+	}
+	for _, no := range []string{
+		"failed to read quota", "could not parse rate limit headers", "quota file is unreadable", "usage credits required for 1M context",
+		"model not found", "checking usage limits failed to start", "rate limiting is enabled on the proxy", "wrote 4290 bytes", "connection reset",
+	} {
+		if QuotaMessage(no) {
+			t.Errorf("%q must not switch to a paid fallback", no)
+		}
+	}
+}

@@ -297,17 +297,28 @@ func TestRefusesAnythingButAChatGPTLogin(t *testing.T) {
 	}
 }
 
-func TestLoginIsCheckedOncePerAgentWithoutCredentials(t *testing.T) {
+// The login is checked before every call: after a change from a ChatGPT login
+// the next call is refused and is not a plan call.
+func TestLoginIsCheckedBeforeEveryCall(t *testing.T) {
 	bin, data := fakeCodex(t)
 	write(t, filepath.Join(data, "exec.out"), okOut)
 	a := New(bin, "m", "", env(map[string]string{"OPENAI_API_KEY": "sk-secret"}))
-	for range 2 {
-		if _, err := a.Run(context.Background(), llm.Request{}); err != nil {
-			t.Fatal(err)
-		}
+	if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan {
+		t.Fatalf("first call: %+v %v", res, err)
 	}
-	if n := strings.Count(read(t, filepath.Join(data, "login_calls")), "login status"); n != 1 {
-		t.Errorf("login status ran %d times", n)
+	write(t, filepath.Join(data, "login.out"), "Logged in using an API key - sk-abc\n")
+	if err := os.Remove(filepath.Join(data, "argv")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Run(context.Background(), llm.Request{})
+	if !errors.Is(err, ErrAPIBilling) || res.Billing == llm.BillingPlan {
+		t.Fatalf("second call: %+v %v", res, err)
+	}
+	if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+		t.Error("the second model call must not run")
+	}
+	if n := strings.Count(read(t, filepath.Join(data, "login_calls")), "login status"); n != 2 {
+		t.Errorf("login status ran %d times, want 2", n)
 	}
 }
 

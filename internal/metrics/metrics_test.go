@@ -396,3 +396,41 @@ func TestBillingKeepsPlanCallsApartFromMeteredOnes(t *testing.T) {
 		t.Errorf("table = %s", b.String())
 	}
 }
+
+// A plan-backed review: agency's own evidence reads (model_call 0) belong to
+// the plan call they served, not to metered API use.
+func TestEvidenceReadsAreAttributedToThePlanCallTheyServed(t *testing.T) {
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := time.Second
+	putRun(t, j, "r1", t0, 10*s)
+	putCall(t, j, "r1", "a", 1, 1, t0, s, map[string]any{"billing": "plan", "provider": "codex", "model": "m", "role": "Reviewer",
+		"usage_reported": true, "input_tokens": 10, "output_tokens": 5})
+	put(t, j, "tool_call", "r1/a/tool-1", 1, t0, map[string]any{"run_id": "r1", "agent_id": "a", "tool": "pr-diff", "model_call": 0,
+		"started_at": t0, "finished_at": t0.Add(s), "evidence": true, "billing": "plan", "provider": "codex", "model": "m", "role": "Reviewer"})
+	// A tool call a metered model asked for keeps its own call's attribution.
+	putCall(t, j, "r1", "b", 2, 1, t0, s, map[string]any{"provider": "openrouter", "usage_reported": true, "input_tokens": 1, "output_tokens": 1})
+	put(t, j, "tool_call", "r1/b/tool-2", 1, t0, map[string]any{"run_id": "r1", "agent_id": "b", "tool": "pr-diff", "model_call": 2,
+		"started_at": t0, "finished_at": t0.Add(s)})
+	rep, err := Collect(j, Filter{By: ByBilling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]Row{}
+	for _, g := range rep.Groups {
+		rows[g.Group] = g
+	}
+	if len(rows) != 2 || rows["plan"].ToolCalls != 1 || rows["api"].ToolCalls != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	rep, _ = Collect(j, Filter{By: ByModel})
+	got := map[string]int{}
+	for _, g := range rep.Groups {
+		got[g.Group] = g.ToolCalls
+	}
+	if got["codex / m"] != 1 {
+		t.Errorf("by model = %v", got)
+	}
+}

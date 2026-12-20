@@ -141,6 +141,9 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		}
 		if m != nil {
 			m.Journal = j
+			if sess != nil {
+				m.Vars = sess.ToolRepo().Vars
+			}
 		}
 		e, err := workflow.New(c, rt, tools, mode)
 		if err != nil {

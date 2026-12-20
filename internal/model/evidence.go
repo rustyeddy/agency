@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/rustyeddy/agency/internal/llm"
@@ -31,23 +32,36 @@ Pinned evidence. This role has no agency tools. Before calling you, agency read 
 // session's verdict guard (diff read in full, failed reads, truncation). It
 // returns text for the plan provider's prompt. It is nil when the agent has no
 // such tools or no tool caller exists.
-func (r *Runtime) evidenceReader(task workflow.Task, tools []llm.ToolDef, callTool workflow.CallTool) func(context.Context) (string, error) {
+func (r *Runtime) evidenceReader(task workflow.Task, e entry, tools []llm.ToolDef, callTool workflow.CallTool) func(context.Context) (string, error) {
 	if callTool == nil {
 		return nil
 	}
-	var fixed []llm.ToolDef
+	if !e.plan {
+		return nil
+	}
+	// The reads: the agent's declared evidence, else every parameterless tool.
+	var fixed []evidenceRead
 	hasIssue := false
 	for _, t := range tools {
-		switch {
-		case paramNames(t) == nil:
-			fixed = append(fixed, t)
-		case t.Name == issueTool && len(paramNames(t)) == 1 && paramNames(t)[0] == "number":
+		if t.Name == issueTool && len(paramNames(t)) == 1 && paramNames(t)[0] == "number" {
 			hasIssue = true
+		}
+	}
+	if len(task.Agent.Evidence) > 0 {
+		for _, ev := range task.Agent.Evidence {
+			fixed = append(fixed, evidenceRead{ev.Tool, ev.Args})
+		}
+	} else {
+		for _, t := range tools {
+			if paramNames(t) == nil {
+				fixed = append(fixed, evidenceRead{t.Name, nil})
+			}
 		}
 	}
 	if len(fixed) == 0 {
 		return nil
 	}
+	serves := &servedBy{billing: llm.BillingPlan, provider: e.llm.Provider, model: e.llm.Model}
 	var done bool
 	var text string
 	return func(ctx context.Context) (string, error) {
@@ -57,12 +71,16 @@ func (r *Runtime) evidenceReader(task workflow.Task, tools []llm.ToolDef, callTo
 		var b strings.Builder
 		b.WriteString(evidenceIntro)
 		var calls []llm.ToolCall
-		for _, t := range fixed {
-			calls = append(calls, llm.ToolCall{ID: "agency-evidence-" + t.Name, Name: t.Name, Input: json.RawMessage(`{}`)})
+		for i, t := range fixed {
+			in, err := r.evidenceInput(t.args)
+			if err != nil {
+				return "", fmt.Errorf("evidence %s: %w", t.tool, err)
+			}
+			calls = append(calls, llm.ToolCall{ID: fmt.Sprintf("agency-evidence-%d-%s", i+1, t.tool), Name: t.tool, Input: in})
 		}
 		var prText strings.Builder // Only the pull request's own text names linked issues.
 		read := func(calls []llm.ToolCall) (string, error) {
-			results, err := r.runTools(ctx, task, 0, calls, callTool)
+			results, err := r.runTools(ctx, task, 0, calls, callTool, serves)
 			if err != nil {
 				return "", err
 			}
@@ -99,6 +117,39 @@ func (r *Runtime) evidenceReader(task workflow.Task, tools []llm.ToolDef, callTo
 		done, text = true, b.String()
 		return text, nil
 	}
+}
+
+type evidenceRead struct {
+	tool string
+	args map[string]string
+}
+
+var digits = regexp.MustCompile(`^[0-9]+$`)
+
+// evidenceInput builds a read's JSON arguments, filling {pr}, {issue}, {base}
+// and {head} from the run's variables. A value that is all digits is a number.
+func (r *Runtime) evidenceInput(args map[string]string) (json.RawMessage, error) {
+	out := map[string]any{}
+	for k, v := range args {
+		var missing string
+		v = regexp.MustCompile(`\{[a-z]+\}`).ReplaceAllStringFunc(v, func(m string) string {
+			val := r.Vars[m[1:len(m)-1]]
+			if val == "" {
+				missing = m
+			}
+			return val
+		})
+		if missing != "" {
+			return nil, fmt.Errorf("this run has no value for %s", missing)
+		}
+		if digits.MatchString(v) {
+			n, _ := strconv.ParseInt(v, 10, 64)
+			out[k] = n
+		} else {
+			out[k] = v
+		}
+	}
+	return json.Marshal(out)
 }
 
 func hasCall(calls []llm.ToolCall, num string) bool {

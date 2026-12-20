@@ -527,3 +527,33 @@ func TestUnconfirmedPlanCallThatHitsTheLimitSwitchesAndIsJournaledUnknown(t *tes
 		t.Fatalf("plan attempt = %v", c)
 	}
 }
+
+func TestDeclaredEvidenceFillsRunVariablesAndReadsOnlyWhatIsDeclared(t *testing.T) {
+	plan := newPlan(goodJSON, used_(10))
+	r, _ := planRT(t, plan, reply(goodJSON))
+	r.Vars = map[string]string{"issue": "42"}
+	r.tools = map[string]llm.ToolDef{
+		"issue-view": {Name: "issue-view", Schema: json.RawMessage(`{"type":"object","properties":{"number":{"type":"integer"}}}`)},
+		"pr-diff":    {Name: "pr-diff", Schema: json.RawMessage(`{"type":"object"}`)}, // Parameterless but not declared.
+	}
+	var calls []string
+	callTool := func(_ context.Context, name string, in json.RawMessage) (json.RawMessage, error) {
+		calls = append(calls, name+string(in))
+		return json.RawMessage(`{"exit_code":0,"stdout":"the issue"}`), nil
+	}
+	tk := task("R")
+	tk.Agent.Tools = []string{"issue-view", "pr-diff"}
+	tk.Agent.Evidence = []workflow.Evidence{{Tool: "issue-view", Args: map[string]string{"number": "{issue}"}}}
+	if _, err := r.Execute(context.Background(), tk, callTool); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(calls, " ") != `issue-view{"number":42}` || !strings.Contains(plan.reqs[0].Prompt, "the issue") {
+		t.Fatalf("calls = %v", calls)
+	}
+	// A variable the run does not have fails the call before any read.
+	r.Vars = nil
+	calls = nil
+	if _, err := r.Execute(context.Background(), tk, callTool); err == nil || !strings.Contains(err.Error(), "{issue}") || len(calls) != 0 {
+		t.Fatalf("err = %v calls = %v", err, calls)
+	}
+}

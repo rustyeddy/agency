@@ -178,17 +178,51 @@ func TestRefusesUnexpectedTools(t *testing.T) {
 	}
 }
 
-func TestAuthIsCheckedOncePerAgent(t *testing.T) {
+// The login can change between calls: it is checked before every call, and a
+// call after the change is refused, not treated as plan billing.
+func TestAuthIsCheckedBeforeEveryCall(t *testing.T) {
 	bin, data := fakeClaude(t, planAuth)
 	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
 	a := New(bin, "m", "", env(nil))
-	for range 2 {
-		if _, err := a.Run(context.Background(), llm.Request{}); err != nil {
-			t.Fatal(err)
-		}
+	if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan {
+		t.Fatalf("first call: %+v %v", res, err)
 	}
-	if n := strings.Count(read(t, filepath.Join(data, "calls")), "auth status"); n != 1 {
-		t.Errorf("auth status ran %d times", n)
+	write(t, filepath.Join(data, "auth.json"), `{"loggedIn":true,"authMethod":"console","apiProvider":"firstParty"}`)
+	if err := os.Remove(filepath.Join(data, "argv")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Run(context.Background(), llm.Request{})
+	if !errors.Is(err, ErrAPIBilling) || res.Billing == llm.BillingPlan {
+		t.Fatalf("second call: %+v %v", res, err)
+	}
+	if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+		t.Error("the second model call must not run")
+	}
+	if n := strings.Count(read(t, filepath.Join(data, "calls")), "auth status"); n != 2 {
+		t.Errorf("auth status ran %d times, want 2", n)
+	}
+}
+
+func TestLaterAllowedRateLimitEventDoesNotOverwriteTheRejectedWindow(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Unix()
+	out := initPlan +
+		`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","utilization":0.5}}` + "\n" +
+		`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":` + strconv.FormatInt(reset, 10) + `,"utilization":1}}` + "\n" +
+		`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":5,"utilization":0.1}}` + "\n" +
+		`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit"}` + "\n"
+	ev := parse([]byte(out))
+	if !ev.limited || ev.resetsAt != reset || ev.quota == nil || !ev.quota.Reached || ev.quota.Status != "rejected" {
+		t.Fatalf("events = %+v quota %+v", ev, ev.quota)
+	}
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), out)
+	write(t, filepath.Join(data, "run.code"), "1")
+	a := New(bin, "m", "", env(nil))
+	if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, llm.ErrQuota) {
+		t.Fatal(err)
+	}
+	if q, err := a.Quota(context.Background()); err != nil || !q.Reached {
+		t.Fatalf("the plan stays skipped until the rejected window resets: %+v %v", q, err)
 	}
 }
 
