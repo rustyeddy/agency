@@ -1,0 +1,154 @@
+# Plan and review workflows
+
+Two shared workflows, in `workflows/sdlc/workflow.json`, work on any local git
+checkout with a GitHub `origin`: **plan** turns an issue into a scope,
+acceptance checks, risks and steps; **review** reviews a pull request at one
+pinned head commit and returns findings and a verdict. They are read-only. They
+write no file, post nothing to GitHub and run none of the repository's code;
+the result goes to the terminal and the journal, and a person decides what to do
+with it.
+
+```sh
+agency validate --config workflows/sdlc/workflow.json
+agency plan --repo ~/src/project --workflow review --config workflows/sdlc/workflow.json   # no model, no GitHub
+agency run --runtime model --journal ~/agency-journal --config workflows/sdlc/workflow.json \
+  --workflow plan --repo ~/src/project --issue 12
+agency run --runtime model --journal ~/agency-journal --config workflows/sdlc/workflow.json \
+  --workflow review --repo ~/src/project --pr 34 --objective "Focus on error handling"
+```
+
+`--runtime model` needs `ANTHROPIC_API_KEY` and a `gh` login (`gh auth login`).
+Without `--runtime model` the run is a dry run: it reads the settings and
+instructions and prints the pinned task, and calls no model and no GitHub.
+
+- `--repo PATH` must be the top of an existing git checkout with an `origin`
+  remote. `--pr N` (review) or `--issue N` (plan) is required for model runs.
+  `--base BRANCH` picks the branch to read settings from for a plan (default:
+  what `origin/HEAD` names, else `main`). The target is never defaulted.
+- The journal must be outside the checkout (`--journal` is refused inside it).
+- The program never fetches. The base branch must exist as `origin/<branch>` and
+  a pull request's head must be in the checkout, for example
+  `git fetch origin pull/34/head`; otherwise the run stops with that message.
+- A partial clone (`extensions.partialClone`, or a remote with `promisor`
+  set) is refused: git would fetch a missing object on demand, writing to the
+  checkout. Use a full clone. Every git process also gets `GIT_NO_LAZY_FETCH=1`,
+  which git 2.44 and later honour.
+
+## Settings: `.agency.json`
+
+A file at the repository root, read from the **base commit** with
+`git show`-style object reads, never from the working tree. For a review the
+base is the tip of `origin/<the pull request's base branch>`, so the pull request
+cannot change the rules it is reviewed under.
+
+```json
+{
+  "version": 1,
+  "default_branch": "main",
+  "instructions": ["AGENTS.md", "docs/contributing.md"],
+  "checks": ["make test"]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Required, `1`. |
+| `default_branch` | Required. A plan stops if it differs from `origin/HEAD` unless `--base` says so. |
+| `instructions` | Up to 16 repository-relative regular files (at most 64 KiB each), given to the agents as trusted rules. A missing file, a symlink or an oversized file is an error. |
+| `checks` | Up to 16 commands the repository runs. Recorded in the task for context; this step never runs them. |
+
+Unknown fields, trailing data and any other version are errors. With **no**
+file at the base commit the defaults apply: `default_branch` is the branch read,
+no instruction files and no checks, and the task says so.
+
+## Tools
+
+Tools declare `"in_repo": true` and run with the checkout as working directory
+(exclusive with `workdir`). Only they use `--repo`; other tools, and
+configurations without `in_repo`, behave as before. A configuration that opts
+in cannot run without `--repo`, and `--repo` is refused when nothing opts in,
+both before any model call. Their fixed `args` may use `{base}`, `{head}` and
+`{pr}`: values the run pins, which the model cannot change. A tool whose
+placeholder has no value (the diff tool in a plan) refuses every call.
+
+| Tool | Runs | The model supplies |
+| --- | --- | --- |
+| `pr-diff` | `git diff --no-ext-diff --no-textconv {base}...{head}` | nothing |
+| `repo-file` | `git cat-file blob` | `<full SHA>:<path>` |
+| `repo-tree` | `git ls-tree -l [-r]` | `<full SHA>[:<dir>]`, `recursive` |
+| `pr-view`, `pr-checks` | `gh pr view` / `gh pr checks {pr}` | nothing |
+| `issue-view` | `gh issue view` | an issue number |
+
+Why they stay read-only and inside the repository:
+
+- Object reads at full commit SHAs (a pattern rejects `HEAD`, ranges, `..`,
+  absolute paths and anything else) do not touch the working tree or index,
+  so uncommitted edits are never read and the checkout is unchanged (tests
+  compare `git status --porcelain`). A symlink is a blob holding its target
+  text; it is printed, never followed, so it cannot reach outside the
+  repository. Settings and instruction files that are symlinks are refused.
+- Git runs without a shell, with `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL=/dev/null`, `core.fsmonitor=false`, `core.pager=cat`,
+  `GIT_OPTIONAL_LOCKS=0` and no terminal prompts, and the diff uses
+  `--no-ext-diff --no-textconv`, so a repository's `diff.external`, textconv
+  or pager programs never run (tests plant them and check that they do not).
+  No tool runs make, tests, scripts or hooks.
+- `gh` is pinned to the target with `GH_REPO` (so it reads no repository
+  configuration to choose one) and runs the same fixed environment.
+
+## What reaches `gh`
+
+Only the operator's existing `gh` login is used. Every `gh` process (the tools,
+and the program's own pull request reads) gets exactly: `LC_ALL=C`; the fixed
+git and gh settings above (`GH_REPO`, `GH_PROMPT_DISABLED`,
+`GH_NO_UPDATE_NOTIFIER`, `GH_PAGER`, `NO_COLOR`); and `PATH`, `HOME`,
+`GH_CONFIG_DIR` and `XDG_CONFIG_HOME` from the operator's environment, so `gh`
+finds its login file. `GITHUB_TOKEN`, `GH_TOKEN`, provider API keys and every
+other variable are not passed; a login that exists only in `GITHUB_TOKEN` will
+not work (use `gh auth login`). The model never sees credentials, and the
+journal records tool arguments and an output digest, not environments. The
+remote URL is recorded as `host/owner/repo`, with any user, password or port
+removed.
+
+## Result, verdict and staleness
+
+The run prints `{"run": ..., "repo": ...}`. The artifact is the usual
+`status`, `reason` and `findings`; the review maps its verdict onto it:
+
+| Verdict | Artifact status |
+| --- | --- |
+| `BLOCKED` | `blocked` |
+| `INCOMPLETE` | `rejected` |
+| `NO BLOCKERS` | `ready` |
+
+A plan returns `ready`, `rejected` (evidence missing) or `blocked` (a decision
+is needed first). After the run the program judges it again, and records the
+`repo` report in the journal as a `repo_check` record (`<run id>/repo-check`):
+
+- It pins the head at the start (`head_commit`). It reads the pull request once
+  more at the end; if the head differs the report has `"stale": true` and
+  `current_head`. The verdict then describes the pinned commit only.
+- A `ready` review is downgraded to `INCOMPLETE` (reasons in
+  `incomplete_because`) if any read was truncated (the tool results say
+  `stdout_truncated`, and the skill tells the model a truncated diff or file is
+  incomplete), if a read ran and failed and was not later repeated successfully
+  with the same arguments, if the diff was never read, or if the head could not
+  be checked again. A call refused for invalid arguments asked for nothing and
+  does not count. Missing evidence is never `NO BLOCKERS`.
+- The journal's run record holds the task: repository, base branch and commit,
+  pinned head, settings and instructions.
+
+## Limits and models
+
+The shipped limits are $2 per run (with the prices in the file, which you
+should check against your provider), 30 model calls, 600,000 tokens and 40 tool
+calls. Both roles use the default `llm`. A reviewer on a different model than
+the author of the change is recommended, not required: override it with
+`roles` (`{"roles": {"Reviewer": {...}}}`). Every role in a configuration needs
+its credential, even one you do not run.
+
+## Not in this step
+
+Writing code, branches or worktrees, running the repository's checks,
+publishing a PR, posting the result to GitHub, fix rounds, and a head
+re-pinning loop. The Python SDLC launcher is unchanged.

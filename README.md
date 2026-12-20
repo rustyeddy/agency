@@ -23,7 +23,8 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
 | `internal/{model,llm,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
-| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md) and [journal format](docs/journal.md). |
+| `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
+| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md) and [plan and review](docs/sdlc.md). |
 | `agents/`, `skills/`, `plugins/`, `bin/` | Hermes profiles, their skills, the SDLC launcher plugin and its Python scripts. Not part of the Go module. |
 
 ## Build and run

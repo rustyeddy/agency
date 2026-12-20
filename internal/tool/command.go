@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/workflow"
@@ -29,18 +31,73 @@ const waitDelay = 2 * time.Second
 // os.LookupEnv), and checks the working directory. It fails before any tool
 // can run if something is missing.
 func Build(c workflow.Config, lookup func(string) (string, bool)) (map[string]workflow.ToolFunc, error) {
+	return BuildIn(c, lookup, nil)
+}
+
+// Repo is the target checkout for tools that declare in_repo: their working
+// directory, the extra environment they run with (set by the operator's
+// program, never by the model, and applied last), and the values of the
+// placeholders in their fixed args ({base}, {head}, {pr}).
+type Repo struct {
+	Dir  string
+	Env  []string
+	Vars map[string]string
+}
+
+// BuildIn is Build with a target repository. A tool that declares in_repo
+// needs repo and fails the build without it, before any model call. A tool
+// that names a placeholder the run has no value for (a review tool in a run
+// without a pull request) is built but refuses every call.
+func BuildIn(c workflow.Config, lookup func(string) (string, bool), repo *Repo) (map[string]workflow.ToolFunc, error) {
 	tools := map[string]workflow.ToolFunc{}
 	for _, t := range c.Tools {
 		if t.Command == nil || !slices.ContainsFunc(c.Agents, func(a workflow.Agent) bool { return slices.Contains(a.Tools, t.ID) }) {
 			continue
 		}
-		cmd, err := newCommand(t.Command, lookup)
+		spec, extra := t.Command, []string(nil)
+		if spec.InRepo {
+			if repo == nil {
+				return nil, fmt.Errorf("tool %q runs in the target repository: pass --repo", t.ID)
+			}
+			s := *spec
+			s.WorkDir, extra = repo.Dir, repo.Env
+			var missing []string
+			if s.Args, missing = substitute(s.Args, repo.Vars); len(missing) > 0 {
+				tools[t.ID] = refuse(fmt.Sprintf("this run has no %s", strings.Join(missing, ", ")))
+				continue
+			}
+			spec = &s
+		}
+		cmd, err := newCommand(spec, lookup, extra)
 		if err != nil {
 			return nil, fmt.Errorf("tool %q: %w", t.ID, err)
 		}
 		tools[t.ID] = cmd.run
 	}
 	return tools, nil
+}
+
+// substitute replaces {name} in args, and lists the names that have no value.
+func substitute(args []string, vars map[string]string) (out, missing []string) {
+	out = make([]string, len(args))
+	for i, a := range args {
+		out[i] = placeholderRE.ReplaceAllStringFunc(a, func(m string) string {
+			v, ok := vars[m[1:len(m)-1]]
+			if !ok || v == "" {
+				missing = append(missing, m[1:len(m)-1])
+			}
+			return v
+		})
+	}
+	return out, missing
+}
+
+var placeholderRE = regexp.MustCompile(`\{[a-z]+\}`)
+
+func refuse(why string) workflow.ToolFunc {
+	return func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		return nil, fmt.Errorf("%w: %s", workflow.ErrToolRefused, why)
+	}
 }
 
 type command struct {
@@ -51,7 +108,7 @@ type command struct {
 	limit   int
 }
 
-func newCommand(spec *workflow.CommandSpec, lookup func(string) (string, bool)) (*command, error) {
+func newCommand(spec *workflow.CommandSpec, lookup func(string) (string, bool), extraEnv []string) (*command, error) {
 	c := &command{spec: *spec, timeout: workflow.DefaultCommandTimeoutSeconds * time.Second, limit: workflow.DefaultMaxOutputBytes,
 		env: []string{"LC_ALL=C"}}
 	if spec.TimeoutSeconds > 0 {
@@ -75,6 +132,7 @@ func newCommand(spec *workflow.CommandSpec, lookup func(string) (string, bool)) 
 			c.env = append(c.env, n+"="+v)
 		}
 	}
+	c.env = append(c.env, extraEnv...) // Last, so these win over a listed variable.
 	return c, nil
 }
 

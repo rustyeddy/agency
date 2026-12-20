@@ -18,7 +18,7 @@ A record is one immutable revision of a logical object:
 | Field | Meaning |
 | --- | --- |
 | `id` | Stable logical ID. |
-| `kind` | `run`, `step`, `model_call` or `tool_call`: lowercase letters, digits and underscores. |
+| `kind` | `run`, `step`, `model_call`, `tool_call` or `repo_check`: lowercase letters, digits and underscores. |
 | `revision` | Counts up from 1. |
 | `revision_id` | Globally unique name of this exact revision, `<id>@<revision>`. |
 | `schema_version` | Record schema version, currently 1. |
@@ -46,6 +46,10 @@ revision, and old revisions are never rewritten.
   `stopped`, `failed` or `canceled`), `output`, `error`, the start and finish
   times, and `skills`: each skill's `id` and the `sha256` of the instructions
   the agent was given.
+- `repo_check`, ID `<run id>/repo-check`: written by `agency run --repo` after
+  the run: the repository (`host/owner/repo`), base branch and commit, pinned
+  and current head, `stale`, the review `verdict`, why it is incomplete, and the
+  number of truncated reads. See [sdlc.md](sdlc.md).
 - `model_call`, ID `<run id>/<agent id>/call-<n>`: one per provider attempt,
   written by the model runtime. The payload has the provider, model, call and
   attempt numbers, `status` (`ok` or `error`), `error`, `usage_reported`, and
