@@ -190,6 +190,8 @@ responsibility. Process-group handling is not available on Windows.
   best-effort caps on usage the providers have reported, not hard ceilings.
   Exceeding one fails the run (`failed`, not `stopped`).
 - Provider adapters fail closed: truncated or incomplete output is an error.
+- Provider calls never follow redirects: a 3xx response is an error, so an API
+  key is never sent anywhere but the configured endpoint.
   Credentials come from environment variables (`ANTHROPIC_API_KEY`,
   `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or the variable named by
   `api_key_env`), never from the configuration. Each provider sends only its

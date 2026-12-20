@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -93,5 +94,49 @@ func TestTrustedCost(t *testing.T) {
 		if got, ok := tc.u.TrustedCost(); got != tc.want || ok != tc.ok {
 			t.Errorf("%s: = %v, %v", name, got, ok)
 		}
+	}
+}
+
+// A redirect is refused, so the API key never reaches the redirect target,
+// whatever the status, host or scheme.
+func TestPostJSONRefusesRedirects(t *testing.T) {
+	var leaked atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" {
+			leaked.Add(1)
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer target.Close()
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/v1/messages", status)
+		}))
+		var out map[string]any
+		err := PostJSON(context.Background(), src.Client(), "p", src.URL, map[string]string{"Authorization": "Bearer k", "x-api-key": "k"}, map[string]string{}, &out)
+		src.Close()
+		if err == nil || !strings.Contains(err.Error(), "redirect") {
+			t.Errorf("status %d: err = %v, want a refused redirect", status, err)
+		}
+		if Retryable(err) {
+			t.Errorf("status %d: a redirect must not be retried", status)
+		}
+	}
+	if n := leaked.Load(); n != 0 {
+		t.Errorf("credentials reached the redirect target %d times", n)
+	}
+}
+
+// The caller's client is not modified.
+func TestPostJSONLeavesCallerClientAlone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) }))
+	defer srv.Close()
+	c := srv.Client()
+	var out map[string]any
+	if err := PostJSON(context.Background(), c, "p", srv.URL, nil, map[string]string{}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if c.CheckRedirect != nil {
+		t.Error("PostJSON changed the caller's client")
 	}
 }
