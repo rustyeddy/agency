@@ -65,6 +65,24 @@ func Open(dir string) (*Files, error) {
 	return &Files{dir: dir}, nil
 }
 
+// OpenReadOnly opens an existing journal in dir for reading. It creates and
+// writes nothing: a missing directory or journal marker is an error. Do not
+// call Append on the result.
+func OpenReadOnly(dir string) (*Files, error) {
+	data, err := os.ReadFile(filepath.Join(dir, formatFile))
+	if err != nil {
+		return nil, fmt.Errorf("open journal: %w", err)
+	}
+	var f format
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("open journal: invalid %s: %w", formatFile, err)
+	}
+	if f.JournalSchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf("open journal: unsupported journal schema version %d (this build supports %d)", f.JournalSchemaVersion, SchemaVersion)
+	}
+	return &Files{dir: dir}, nil
+}
+
 // escape makes an ID safe as one path element.
 func escape(s string) (string, error) {
 	e := url.PathEscape(s)
