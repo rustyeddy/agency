@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,10 +40,10 @@ func TestPostJSONStatus(t *testing.T) {
 }
 
 func TestTextResponse(t *testing.T) {
-	if got, err := TextResponse("p", "text", []string{"a", "b"}, Usage{InputTokens: 2, OutputTokens: 3}); err != nil || got.Text != "a\nb" || got.Usage.Total() != 5 {
+	if got, err := TextResponse("p", "text", []string{"a", "b"}, Usage{InputTokens: 2, OutputTokens: 3}, Served{}); err != nil || got.Text != "a\nb" || got.Usage.Total() != 5 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
-	if _, err := TextResponse("p", "text", nil, Usage{}); err == nil {
+	if _, err := TextResponse("p", "text", nil, Usage{}, Served{}); err == nil {
 		t.Fatal("expected error for no parts")
 	}
 }
@@ -66,6 +67,31 @@ func TestRetryable(t *testing.T) {
 	} {
 		if got := Retryable(tc.err); got != tc.want {
 			t.Errorf("Retryable(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestTrustedCost(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	yes, no := true, false
+	for name, tc := range map[string]struct {
+		u    Usage
+		want float64
+		ok   bool
+	}{
+		"credits":        {Usage{ReportedCost: f(0.25), CostUnit: CostUnitCredits}, 0.25, true},
+		"zero is a cost": {Usage{ReportedCost: f(0), CostUnit: CostUnitCredits}, 0, true},
+		"byok false":     {Usage{ReportedCost: f(1), CostUnit: CostUnitCredits, BYOK: &no}, 1, true},
+		"absent":         {Usage{CostUnit: CostUnitCredits}, 0, false},
+		"byok":           {Usage{ReportedCost: f(1), CostUnit: CostUnitCredits, BYOK: &yes}, 0, false},
+		"negative":       {Usage{ReportedCost: f(-1), CostUnit: CostUnitCredits}, 0, false},
+		"nan":            {Usage{ReportedCost: f(math.NaN()), CostUnit: CostUnitCredits}, 0, false},
+		"absurd":         {Usage{ReportedCost: f(1e9), CostUnit: CostUnitCredits}, 0, false},
+		"unknown unit":   {Usage{ReportedCost: f(1), CostUnit: "points"}, 0, false},
+		"no unit":        {Usage{ReportedCost: f(1)}, 0, false},
+	} {
+		if got, ok := tc.u.TrustedCost(); got != tc.want || ok != tc.ok {
+			t.Errorf("%s: = %v, %v", name, got, ok)
 		}
 	}
 }

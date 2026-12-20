@@ -72,16 +72,21 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	}{a.Model, input.Instructions, maxTokens, messages, tools}
 	var decoded struct {
 		llm.Envelope
+		ID         string          `json:"id"`
+		Model      string          `json:"model"`
+		Provider   string          `json:"provider"` // OpenRouter extension; absent from Anthropic's API.
 		StopReason string          `json:"stop_reason"`
-		Usage      llm.Usage       `json:"usage"`
+		Usage      wireUsage       `json:"usage"`
 		Content    json.RawMessage `json:"content"`
 	}
 	headers := map[string]string{"x-api-key": a.Key, "anthropic-version": "2023-06-01"}
 	if err := llm.PostJSON(ctx, a.Client, provider, endpoint, headers, payload, &decoded); err != nil {
 		return llm.Response{}, err
 	}
+	usage := decoded.Usage.normalize()
+	served := llm.Served{Model: decoded.Model, Provider: decoded.Provider, ID: decoded.ID}
 	if err := decoded.Err(provider); err != nil {
-		return llm.Refused(decoded.Usage, err)
+		return llm.Refused(usage, served, err)
 	}
 	var blocks []struct {
 		Type  string          `json:"type"`
@@ -92,7 +97,7 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	}
 	if len(decoded.Content) > 0 {
 		if err := json.Unmarshal(decoded.Content, &blocks); err != nil {
-			return llm.Refused(decoded.Usage, fmt.Errorf("claude: decode content: %w", err))
+			return llm.Refused(usage, served, fmt.Errorf("claude: decode content: %w", err))
 		}
 	}
 	var parts []string
@@ -111,20 +116,56 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	switch decoded.StopReason {
 	case "end_turn", "stop_sequence":
 		if len(calls) > 0 {
-			return llm.Refused(decoded.Usage, errors.New("claude: tool_use block in a response that did not stop for tool use"))
+			return llm.Refused(usage, served, errors.New("claude: tool_use block in a response that did not stop for tool use"))
 		}
 	case "tool_use":
 		if len(calls) == 0 {
-			return llm.Refused(decoded.Usage, errors.New("claude: stop_reason tool_use without a tool_use block"))
+			return llm.Refused(usage, served, errors.New("claude: stop_reason tool_use without a tool_use block"))
 		}
 		if err := llm.CheckCalls(provider, calls); err != nil {
-			return llm.Refused(decoded.Usage, err)
+			return llm.Refused(usage, served, err)
 		}
-		return llm.Response{Calls: calls, State: decoded.Content, Usage: decoded.Usage}, nil
+		return llm.Response{Calls: calls, State: decoded.Content, Usage: usage, Served: served}, nil
 	case "":
-		return llm.Refused(decoded.Usage, errors.New("claude: response missing stop_reason"))
+		return llm.Refused(usage, served, errors.New("claude: response missing stop_reason"))
 	default:
-		return llm.Refused(decoded.Usage, fmt.Errorf("claude: incomplete response: stop_reason %q", decoded.StopReason))
+		return llm.Refused(usage, served, fmt.Errorf("claude: incomplete response: stop_reason %q", decoded.StopReason))
 	}
-	return llm.TextResponse(provider, "text", parts, decoded.Usage)
+	return llm.TextResponse(provider, "text", parts, usage, served)
+}
+
+// wireUsage is Anthropic's usage object. Its input_tokens EXCLUDES cache reads
+// and writes, which are reported separately. The cost and is_byok fields are
+// OpenRouter extensions (its Messages endpoint); Anthropic's API omits them.
+type wireUsage struct {
+	InputTokens   int      `json:"input_tokens"`
+	OutputTokens  int      `json:"output_tokens"`
+	CacheCreation *int     `json:"cache_creation_input_tokens"`
+	CacheRead     *int     `json:"cache_read_input_tokens"`
+	Cost          *float64 `json:"cost"`
+	IsBYOK        *bool    `json:"is_byok"`
+}
+
+// normalize converts to llm.Usage, whose InputTokens includes cache reads and
+// writes, so the token limit does not understate what was processed.
+func (w wireUsage) normalize() llm.Usage {
+	u := llm.Usage{
+		InputTokens:      w.InputTokens + max(deref(w.CacheCreation), 0) + max(deref(w.CacheRead), 0),
+		OutputTokens:     w.OutputTokens,
+		CacheReadTokens:  w.CacheRead,
+		CacheWriteTokens: w.CacheCreation,
+		ReportedCost:     w.Cost,
+		BYOK:             w.IsBYOK,
+	}
+	if w.Cost != nil {
+		u.CostUnit = llm.CostUnitCredits
+	}
+	return u
+}
+
+func deref(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
 }

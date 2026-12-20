@@ -262,15 +262,18 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		}
 		started := time.Now().UTC()
 		res, err := r.attempt(ctx, e, req)
-		// Usage the provider reported is billed whether or not the response
-		// was accepted, so it counts once here and the error stays as is.
+		// What the provider reported is billed whether or not the response was
+		// accepted, so it counts once here and the error stays as is. A charge
+		// counts even without token counts, which are still required.
 		var cost *float64
-		if res.Usage.Reported() {
-			cost = r.record(task, e, res.Usage, attempt)
-		} else if err == nil {
+		_, charged := res.Usage.TrustedCost()
+		if res.Usage.Reported() || charged {
+			cost = r.record(task, e, res, attempt)
+		}
+		if err == nil && !res.Usage.Reported() {
 			err = ErrNoUsage
 		}
-		if jerr := r.journalCall(task, e, n, attempt, started, res.Usage, cost, err); jerr != nil {
+		if jerr := r.journalCall(task, e, n, attempt, started, res, cost, err); jerr != nil {
 			return llm.Response{}, n, errors.Join(err, jerr)
 		}
 		if err == nil {
@@ -326,18 +329,25 @@ func (r *Runtime) reserve(runID string) (call int, err error) {
 }
 
 // record adds a call's reported usage to the run and logs it. It returns the
-// call's cost, or nil when the role's prices do not cover the tokens used.
-func (r *Runtime) record(task workflow.Task, e entry, u llm.Usage, attempt int) *float64 {
+// call's estimated cost, or nil when the role's prices do not cover the tokens
+// used. The run's cost limit counts the provider's trusted reported cost when
+// there is one (see llm.Usage.TrustedCost), otherwise the estimate.
+func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt int) *float64 {
+	u := res.Usage
 	var cost *float64
-	if (u.InputTokens == 0 || e.llm.InputUSDPerMTok > 0) && (u.OutputTokens == 0 || e.llm.OutputUSDPerMTok > 0) {
+	if u.Reported() && (u.InputTokens == 0 || e.llm.InputUSDPerMTok > 0) && (u.OutputTokens == 0 || e.llm.OutputUSDPerMTok > 0) {
 		c := (float64(u.InputTokens)*e.llm.InputUSDPerMTok + float64(u.OutputTokens)*e.llm.OutputUSDPerMTok) / tokensPerMillion
 		cost = &c
+	}
+	counted := cost
+	if c, ok := u.TrustedCost(); ok {
+		counted = &c
 	}
 	r.mu.Lock()
 	l := r.ledgerLocked(task.RunID)
 	l.tokens += u.Total()
-	if cost != nil {
-		l.costUSD += *cost
+	if counted != nil {
+		l.costUSD += *counted
 	}
 	calls, tokens, total := l.calls, l.tokens, l.costUSD
 	r.mu.Unlock()
@@ -345,37 +355,74 @@ func (r *Runtime) record(task workflow.Task, e entry, u llm.Usage, attempt int) 
 	if cost != nil {
 		logged = *cost
 	}
-	slog.Info("model call", "run", task.RunID, "agent", task.Agent.ID, "attempt", attempt+1,
-		"input_tokens", u.InputTokens, "output_tokens", u.OutputTokens, "cost_usd", logged,
-		"run_calls", calls, "run_tokens", tokens, "run_cost_usd", total)
+	args := []any{"run", task.RunID, "agent", task.Agent.ID, "attempt", attempt + 1,
+		"usage_reported", u.Reported(), "input_tokens", u.InputTokens, "output_tokens", u.OutputTokens, "cost_usd", logged}
+	// Served facts and the reported cost appear only when the provider said them.
+	for _, kv := range []struct {
+		k string
+		v string
+	}{{"served_model", res.Served.Model}, {"served_provider", res.Served.Provider}, {"response_id", res.Served.ID}, {"reported_cost_unit", u.CostUnit}} {
+		if kv.v != "" {
+			args = append(args, kv.k, kv.v)
+		}
+	}
+	if u.ReportedCost != nil {
+		args = append(args, "reported_cost", *u.ReportedCost)
+	}
+	args = append(args, "run_calls", calls, "run_tokens", tokens, "run_cost_usd", total)
+	slog.Info("model call", args...)
 	return cost
 }
 
 // journalCall records one model call attempt, whether it succeeded or not.
-func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, started time.Time, u llm.Usage, cost *float64, callErr error) error {
+func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, started time.Time, res llm.Response, cost *float64, callErr error) error {
+	u := res.Usage
 	if r.Journal == nil {
 		return nil
 	}
 	p := struct {
-		RunID         string    `json:"run_id"`
-		AgentID       string    `json:"agent_id"`
-		Role          string    `json:"role"`
-		Provider      string    `json:"provider"`
-		Model         string    `json:"model"`
-		Call          int       `json:"call"`    // Nth call of the run.
-		Attempt       int       `json:"attempt"` // 1-based attempt within the logical call.
-		Status        string    `json:"status"`  // ok or error.
-		Error         string    `json:"error,omitempty"`
-		UsageReported bool      `json:"usage_reported"`
-		InputTokens   *int      `json:"input_tokens,omitempty"`
-		OutputTokens  *int      `json:"output_tokens,omitempty"`
-		CostUSD       *float64  `json:"cost_usd,omitempty"`
-		StartedAt     time.Time `json:"started_at"`
-		FinishedAt    time.Time `json:"finished_at"`
+		RunID         string   `json:"run_id"`
+		AgentID       string   `json:"agent_id"`
+		Role          string   `json:"role"`
+		Provider      string   `json:"provider"`
+		Model         string   `json:"model"`
+		Call          int      `json:"call"`    // Nth call of the run.
+		Attempt       int      `json:"attempt"` // 1-based attempt within the logical call.
+		Status        string   `json:"status"`  // ok or error.
+		Error         string   `json:"error,omitempty"`
+		UsageReported bool     `json:"usage_reported"`
+		InputTokens   *int     `json:"input_tokens,omitempty"`
+		OutputTokens  *int     `json:"output_tokens,omitempty"`
+		CostUSD       *float64 `json:"cost_usd,omitempty"` // The estimate from the prices below.
+		// The prices behind cost_usd, per million tokens, when configured.
+		InputUSDPerMTok  *float64 `json:"estimate_input_usd_per_mtok,omitempty"`
+		OutputUSDPerMTok *float64 `json:"estimate_output_usd_per_mtok,omitempty"`
+		// What answered, when the provider said; distinct from provider and
+		// model above, which are what was asked for.
+		ServedModel    string `json:"served_model,omitempty"`
+		ServedProvider string `json:"served_provider,omitempty"`
+		ResponseID     string `json:"response_id,omitempty"`
+		// Token details are parts of input_tokens and output_tokens.
+		CacheReadTokens  *int `json:"cache_read_tokens,omitempty"`
+		CacheWriteTokens *int `json:"cache_write_tokens,omitempty"`
+		ReasoningTokens  *int `json:"reasoning_tokens,omitempty"`
+		// The provider's stated charge, in its own unit; never a guess.
+		ReportedCost     *float64  `json:"reported_cost,omitempty"`
+		ReportedCostUnit string    `json:"reported_cost_unit,omitempty"`
+		BYOK             *bool     `json:"byok,omitempty"`
+		StartedAt        time.Time `json:"started_at"`
+		FinishedAt       time.Time `json:"finished_at"`
 	}{task.RunID, task.Agent.ID, task.Agent.Role, e.llm.Provider, e.llm.Model, call, attempt + 1, "ok", "",
-		u.Reported(), nil, nil, cost, started, time.Now().UTC()}
+		u.Reported(), nil, nil, cost, nil, nil, "", "", "", nil, nil, nil, nil, "", nil, started, time.Now().UTC()}
+	p.ServedModel, p.ServedProvider, p.ResponseID = res.Served.Model, res.Served.Provider, res.Served.ID
+	// A charge is recorded with or without token counts; nil is unknown, 0 is 0.
+	p.ReportedCost, p.ReportedCostUnit, p.BYOK = u.ReportedCost, u.CostUnit, u.BYOK
 	if p.UsageReported {
 		p.InputTokens, p.OutputTokens = &u.InputTokens, &u.OutputTokens
+		p.CacheReadTokens, p.CacheWriteTokens, p.ReasoningTokens = u.CacheReadTokens, u.CacheWriteTokens, u.ReasoningTokens
+		if in, out := e.llm.InputUSDPerMTok, e.llm.OutputUSDPerMTok; in > 0 || out > 0 {
+			p.InputUSDPerMTok, p.OutputUSDPerMTok = &in, &out
+		}
 	}
 	if callErr != nil {
 		p.Status, p.Error = "error", callErr.Error()

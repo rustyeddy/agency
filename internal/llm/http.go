@@ -99,14 +99,16 @@ func Retryable(err error) bool {
 
 // Refused returns err with the usage of a response that was decoded but not
 // accepted, so the caller can still count what the provider billed.
-func Refused(u Usage, err error) (Response, error) { return Response{Usage: u}, err }
+func Refused(u Usage, s Served, err error) (Response, error) {
+	return Response{Usage: u, Served: s}, err
+}
 
 // TextResponse joins text parts into a Response, or fails if there are none.
-func TextResponse(provider, kind string, parts []string, usage Usage) (Response, error) {
+func TextResponse(provider, kind string, parts []string, usage Usage, served Served) (Response, error) {
 	if len(parts) == 0 {
-		return Response{Usage: usage}, errors.New(provider + ": response has no " + kind)
+		return Refused(usage, served, errors.New(provider+": response has no "+kind))
 	}
-	return Response{Text: strings.Join(parts, "\n"), Usage: usage}, nil
+	return Response{Text: strings.Join(parts, "\n"), Usage: usage, Served: served}, nil
 }
 
 // CheckCalls fails closed on tool calls a provider returned: each needs an ID
