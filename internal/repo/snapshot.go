@@ -1,7 +1,7 @@
 package repo
 
 import (
-	"archive/tar"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 )
 
 // maxSnapshotBytes bounds what a snapshot may write to disk.
@@ -18,10 +21,11 @@ const maxSnapshotBytes = 512 << 20
 // into a fresh temporary directory outside the checkout and returns it with a
 // function that removes it. A program run there sees only that commit's files:
 // not the checkout's branch, uncommitted or untracked files, or its .git.
-// It uses git archive on the local object store with git's network-free
-// environment (a partial clone is refused when the repository is opened), and
-// extracts regular files and directories only: symbolic links and submodules
-// are left out, so nothing in it points outside the directory.
+// It reads blobs from the local object store with git's network-free
+// environment (a partial clone is refused when the repository is opened), keeps
+// regular files and their executable bit, and leaves out symbolic links and
+// submodules, so nothing in it points outside the directory. File content is
+// exactly the committed bytes: no .gitattributes, filter or eol conversion.
 func (s *Session) Snapshot(ctx context.Context) (dir string, cleanup func(), err error) {
 	commit := s.Head
 	if commit == "" {
@@ -42,9 +46,44 @@ func (s *Session) Snapshot(ctx context.Context) (dir string, cleanup func(), err
 	return dir, cleanup, nil
 }
 
+// extract writes the commit's regular files into dir straight from its blobs.
+// It does not use git archive or checkout: both apply repository-controlled
+// attributes (export-ignore, export-subst, eol and filter conversions), which a
+// pull request could use to hide or alter files in its own review. ls-tree
+// lists the tree and cat-file --batch prints each blob's raw bytes.
 func (r *Repo) extract(ctx context.Context, commit, dir string) error {
-	cmd := exec.CommandContext(ctx, "git", "archive", "--format=tar", commit)
+	listing, err := r.gitRaw(ctx, "ls-tree", "-r", "-z", "--full-tree", commit)
+	if err != nil {
+		return err
+	}
+	type file struct {
+		path, sha string
+		exec      bool
+	}
+	var files []file
+	for _, ent := range strings.Split(listing, "\x00") {
+		if ent == "" {
+			continue
+		}
+		meta, path, ok := strings.Cut(ent, "\t")
+		f := strings.Fields(meta) // mode type sha
+		if !ok || len(f) != 3 {
+			return fmt.Errorf("unreadable tree entry %q", ent)
+		}
+		if f[1] != "blob" || (f[0] != "100644" && f[0] != "100755") {
+			continue // Symbolic links (120000) and submodules (160000) are left out.
+		}
+		if !filepath.IsLocal(path) || slices.ContainsFunc(strings.Split(path, "/"), func(c string) bool { return strings.EqualFold(c, ".git") }) {
+			return fmt.Errorf("unsafe path %q in tree", path)
+		}
+		files = append(files, file{path, f[2], f[0] == "100755"})
+	}
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch")
 	cmd.Dir, cmd.Env = r.Root, gitEnv()
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -52,55 +91,61 @@ func (r *Repo) extract(ctx context.Context, commit, dir string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	xerr := untar(out, dir)
+	go func() {
+		w := bufio.NewWriter(in)
+		for _, f := range files {
+			fmt.Fprintln(w, f.sha)
+		}
+		_ = w.Flush()
+		_ = in.Close()
+	}()
+	rd := bufio.NewReader(out)
+	var total int64
+	xerr := func() error {
+		for _, f := range files {
+			head, err := rd.ReadString('\n')
+			if err != nil {
+				return fmt.Errorf("git cat-file: %w", err)
+			}
+			h := strings.Fields(head) // sha type size
+			if len(h) != 3 || h[1] != "blob" {
+				return fmt.Errorf("git cat-file: unexpected answer %q for %s", strings.TrimSpace(head), f.path)
+			}
+			size, err := strconv.ParseInt(h[2], 10, 64)
+			if err != nil || size < 0 {
+				return fmt.Errorf("git cat-file: bad size in %q", strings.TrimSpace(head))
+			}
+			if total += size; total > maxSnapshotBytes {
+				return errors.New("commit is too large to snapshot")
+			}
+			if err := writeBlob(filepath.Join(dir, f.path), f.exec, io.LimitReader(rd, size)); err != nil {
+				return err
+			}
+			if _, err := rd.Discard(1); err != nil { // The newline after the content.
+				return err
+			}
+		}
+		return nil
+	}()
 	_, _ = io.Copy(io.Discard, out)
 	if werr := cmd.Wait(); werr != nil && xerr == nil {
-		xerr = fmt.Errorf("git archive: %w", werr)
+		xerr = fmt.Errorf("git cat-file: %w", werr)
 	}
 	return xerr
 }
 
-func untar(r io.Reader, dir string) error {
-	tr := tar.NewReader(r)
-	var total int64
-	for {
-		h, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if h.Typeflag == tar.TypeXGlobalHeader || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir) {
-			continue
-		}
-		if !filepath.IsLocal(h.Name) {
-			return fmt.Errorf("unsafe path %q in archive", h.Name)
-		}
-		p := filepath.Join(dir, h.Name)
-		if h.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(p, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if total += h.Size; total > maxSnapshotBytes {
-			return errors.New("commit is too large to snapshot")
-		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return err
-		}
-		mode := os.FileMode(0o644)
-		if h.Mode&0o111 != 0 {
-			mode = 0o755
-		}
-		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-		if err != nil {
-			return err
-		}
-		_, cerr := io.Copy(f, tr)
-		if err := errors.Join(cerr, f.Close()); err != nil {
-			return err
-		}
+func writeBlob(path string, exe bool, r io.Reader) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
 	}
+	mode := os.FileMode(0o644)
+	if exe {
+		mode = 0o755
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, cerr := io.Copy(f, r)
+	return errors.Join(cerr, f.Close())
 }

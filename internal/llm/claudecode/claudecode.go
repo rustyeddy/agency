@@ -62,7 +62,8 @@ type Agent struct {
 	Dir   string // Working directory; empty means a fresh temporary directory per call.
 	Env   []string
 
-	now func() time.Time
+	now         func() time.Time
+	authTimeout time.Duration
 
 	mu           sync.Mutex
 	authChecked  bool
@@ -77,7 +78,7 @@ var (
 
 // New returns an agent for the executable at path.
 func New(path, model, dir string, getenv func(string) string) *Agent {
-	return &Agent{Path: path, Model: model, Dir: dir, Env: proc.Env(getenv, EnvNames), now: time.Now}
+	return &Agent{Path: path, Model: model, Dir: dir, Env: proc.Env(getenv, EnvNames), now: time.Now, authTimeout: authTimeout}
 }
 
 func (a *Agent) workdir() (string, func(), error) {
@@ -113,7 +114,7 @@ func (a *Agent) checkAuth(ctx context.Context, dir string) error {
 	if a.authChecked {
 		return nil
 	}
-	res, _ := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: 1 << 20, Timeout: authTimeout,
+	res, rerr := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}})
 	var s struct {
 		LoggedIn   bool   `json:"loggedIn"`
@@ -122,6 +123,9 @@ func (a *Agent) checkAuth(ctx context.Context, dir string) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if rerr != nil { // A nonzero exit or a timeout is no confirmation, whatever it printed.
+		return fmt.Errorf("claude code: `auth status` failed (%s); cannot confirm the login, refusing to run: %w", llm.Redact(rerr.Error()), ErrAPIBilling)
 	}
 	if jerr := json.Unmarshal(res.Stdout, &s); jerr != nil {
 		return fmt.Errorf("claude code: cannot confirm the login (auth status unreadable); refusing to run: %w", ErrAPIBilling)

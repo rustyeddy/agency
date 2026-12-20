@@ -103,13 +103,23 @@ func TestPlanProvidersAndFallbackValidation(t *testing.T) {
 			c.LLM = &LLM{Provider: "claude", Model: "m", Fallback: &LLM{Provider: "openrouter", Model: "x"}}
 		},
 		"switch on api": func(c *Config) { c.LLM = &LLM{Provider: "claude", Model: "m", QuotaSwitchPercent: 80} },
-		"tools on plan": func(c *Config) { c.Tools = []Tool{{ID: "t"}}; c.Agents[0].Tools = []string{"t"} },
-		"tools on plan role": func(c *Config) {
+		"tools on plan without fallback": func(c *Config) {
+			c.LLM.Fallback = nil
+			c.Tools = []Tool{{ID: "t"}}
+			c.Agents[0].Tools = []string{"t"}
+		},
+		"tools on plan role without fallback": func(c *Config) {
 			c.LLM = &LLM{Provider: "claude", Model: "m"}
 			c.Roles = map[string]LLM{"R": {Provider: "codex", Model: "m"}}
 			c.Tools = []Tool{{ID: "t"}}
 			c.Agents[0].Tools = []string{"t"}
 		},
+		"fallback cap negative": func(c *Config) { c.LLM.Fallback.MaxCostUSD = -1 },
+		"fallback cap no prices": func(c *Config) {
+			c.LLM.Fallback.MaxCostUSD = 2
+			c.LLM.Fallback.InputUSDPerMTok = 0
+		},
+		"cap on a primary": func(c *Config) { c.LLM = &LLM{Provider: "claude", Model: "m", MaxCostUSD: 2} },
 	} {
 		if err := planConfig(mod).Validate(); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -125,5 +135,16 @@ func TestPlanFieldsAreStrictlyDecoded(t *testing.T) {
 	}
 	if _, err := Decode(strings.NewReader(strings.Replace(ok, `"quota_switch_percent"`, `"quota_percent"`, 1))); err == nil {
 		t.Error("an unknown field must be refused")
+	}
+}
+
+func TestPlanRoleMayListToolsForItsFallback(t *testing.T) {
+	c := planConfig(func(c *Config) {
+		c.Tools = []Tool{{ID: "t"}}
+		c.Agents[0].Tools = []string{"t"}
+		c.LLM.Fallback.MaxCostUSD = 2
+	})
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

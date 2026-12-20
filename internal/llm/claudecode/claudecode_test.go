@@ -24,8 +24,9 @@ func fakeClaude(t *testing.T, auth string) (bin, data string) {
 D=` + data + `
 echo "$@" >> $D/calls
 if [ "$1" = auth ]; then
+  [ -f $D/auth.sleep ] && sleep 30
   cat $D/auth.json
-  exit 0
+  exit $(cat $D/auth.code 2>/dev/null || echo 0)
 fi
 echo "$@" > $D/argv
 env | sort > $D/env
@@ -238,5 +239,26 @@ func TestErrorTextIsRedacted(t *testing.T) {
 	_, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
 	if err == nil || strings.Contains(err.Error(), "abcdef") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAuthStatusMustSucceedInTimeNotJustPrintSubscriptionJSON(t *testing.T) {
+	for name, setup := range map[string]func(string){
+		"nonzero exit": func(d string) { write(t, filepath.Join(d, "auth.code"), "1") },
+		"timeout":      func(d string) { write(t, filepath.Join(d, "auth.sleep"), "") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth) // Valid subscription JSON.
+			write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+			setup(data)
+			a := New(bin, "m", "", env(nil))
+			a.authTimeout = 200 * time.Millisecond
+			if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, ErrAPIBilling) {
+				t.Fatalf("err = %v", err)
+			}
+			if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+				t.Error("the model call must not run")
+			}
+		})
 	}
 }

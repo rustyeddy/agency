@@ -60,6 +60,10 @@ type LLM struct {
 	// QuotaSwitchPercent is the usage of any plan window at which the fallback
 	// takes over, in (0, 100]; default DefaultQuotaSwitchPercent.
 	QuotaSwitchPercent float64 `json:"quota_switch_percent,omitempty"`
+	// MaxCostUSD caps what this fallback may spend per run, summed over every
+	// agent of the role that names it. Fallback only; the run-wide
+	// limits.max_cost_usd_per_run still applies on top. Needs prices.
+	MaxCostUSD float64 `json:"max_cost_usd,omitempty"`
 }
 
 // DefaultQuotaSwitchPercent is the plan usage at which a fallback takes over.
@@ -101,7 +105,7 @@ func (l LLM) IsPlan() bool { return slices.Contains(PlanProviders, l.Provider) }
 // KeyEnvs are the default API-key environment variables by provider.
 var KeyEnvs = map[string]string{"openai": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 
-func (l LLM) validate(where string) error {
+func (l LLM) validate(where string, fallback bool) error {
 	if !slices.Contains(Providers, l.Provider) {
 		return fmt.Errorf("%s: unknown llm provider %q (want one of %v)", where, l.Provider, Providers)
 	}
@@ -119,6 +123,12 @@ func (l LLM) validate(where string) error {
 	}
 	if l.MaxRetries != nil && (*l.MaxRetries < 0 || *l.MaxRetries > MaxRetriesLimit) {
 		return fmt.Errorf("%s: llm max_retries must be between 0 and %d", where, MaxRetriesLimit)
+	}
+	if l.MaxCostUSD < 0 || (l.MaxCostUSD != 0 && !fallback) {
+		return fmt.Errorf("%s: max_cost_usd must not be negative, and applies only to a fallback", where)
+	}
+	if l.MaxCostUSD > 0 && (l.InputUSDPerMTok <= 0 || l.OutputUSDPerMTok <= 0) {
+		return fmt.Errorf("%s: max_cost_usd needs positive input_usd_per_mtok and output_usd_per_mtok", where)
 	}
 	return l.validatePlan(where)
 }
@@ -145,7 +155,7 @@ func (l LLM) validatePlan(where string) error {
 	if f.IsPlan() || f.Fallback != nil || f.QuotaSwitchPercent != 0 {
 		return fmt.Errorf("%s: a fallback must be an API provider (claude, openai or openrouter) with no fallback of its own", where)
 	}
-	return f.validate(where + ".fallback")
+	return f.validate(where+".fallback", true)
 }
 
 // SwitchPercent is the plan usage at which the fallback takes over.
@@ -277,7 +287,7 @@ func (c Config) Validate() error {
 		return fmt.Errorf("limits must not be negative")
 	}
 	if c.LLM != nil {
-		if err := c.LLM.validate("llm"); err != nil {
+		if err := c.LLM.validate("llm", false); err != nil {
 			return err
 		}
 	}
@@ -285,15 +295,15 @@ func (c Config) Validate() error {
 		if !slices.ContainsFunc(c.Agents, func(a Agent) bool { return a.Role == role }) {
 			return fmt.Errorf("roles: no agent has role %q", role)
 		}
-		if err := l.validate(fmt.Sprintf("roles[%q]", role)); err != nil {
+		if err := l.validate(fmt.Sprintf("roles[%q]", role), false); err != nil {
 			return err
 		}
 	}
-	// A plan provider's CLI has its own tools, not agency's: an agent that
-	// declares tools needs an API provider.
+	// A plan provider's CLI has its own tools, not agency's: tools a plan role
+	// lists go to its API fallback only, so the role needs one.
 	for _, a := range c.Agents {
-		if l, ok := c.llmFor(a.Role); ok && l.IsPlan() && len(a.Tools) > 0 {
-			return fmt.Errorf("agent %q declares tools, but its role %q runs on plan provider %q, which cannot call agency tools", a.ID, a.Role, l.Provider)
+		if l, ok := c.llmFor(a.Role); ok && l.IsPlan() && len(a.Tools) > 0 && l.Fallback == nil {
+			return fmt.Errorf("agent %q declares tools, but its role %q runs on plan provider %q, which cannot call agency tools: add a fallback, which receives them", a.ID, a.Role, l.Provider)
 		}
 	}
 	if len(c.Workflows) == 0 {

@@ -320,3 +320,12 @@ func TestErrorTextIsRedacted(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestAppServerErrorTextIsRedactedAtTheSource(t *testing.T) {
+	bin, data := fakeCodex(t)
+	write(t, filepath.Join(data, "rl.json"), `{"id":2,"error":{"message":"denied OPENAI_API_KEY=sk-live-abcdef123456 Bearer abcdef123456789"}}`+"\n")
+	_, err := New(bin, "m", "", env(nil)).Quota(context.Background())
+	if !errors.Is(err, llm.ErrQuotaUnknown) || strings.Contains(err.Error(), "abcdef") || strings.Contains(err.Error(), "sk-live") {
+		t.Fatalf("err = %v", err)
+	}
+}

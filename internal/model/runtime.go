@@ -89,6 +89,7 @@ type entry struct {
 	plan     bool
 	quota    llm.QuotaReader
 	fallback *entry
+	costCap  float64 // A fallback's own per-run, per-role dollar cap; zero means none.
 }
 
 // switchNote says why a call is served by the fallback instead of its plan.
@@ -101,6 +102,7 @@ type switchNote struct {
 type ledger struct {
 	calls, tokens, toolCalls int
 	costUSD                  float64
+	roleCostUSD              map[string]float64 // Metered spend by role, for a fallback's own cap.
 }
 
 // Runtime implements workflow.Runtime by sending each role's authority, complete
@@ -203,7 +205,7 @@ func newEntry(l workflow.LLM, limits workflow.Limits, getenv func(string) string
 	if limits.MaxCostUSDPerRun > 0 && !l.IsPlan() && (l.InputUSDPerMTok <= 0 || l.OutputUSDPerMTok <= 0) {
 		return entry{}, errors.New("limits.max_cost_usd_per_run is set, so its llm needs positive input_usd_per_mtok and output_usd_per_mtok")
 	}
-	e := entry{timeout: timeout, retries: retries, llm: l, plan: l.IsPlan()}
+	e := entry{timeout: timeout, retries: retries, llm: l, plan: l.IsPlan(), costCap: l.MaxCostUSD}
 	var err error
 	if e.plan {
 		if e.agent, err = newPlanAgent(l, getenv, workDir); err != nil {
@@ -329,7 +331,14 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm.Request) (llm.Response, int, error) {
 	cur, note, tries := &e, switchNote{}, 0
 	var qs quotaState
-	if e.plan {
+	switch {
+	case e.plan && len(req.History) > 0 && e.fallback == nil:
+		return llm.Response{}, 0, errors.New("a plan provider cannot continue a tool conversation without a fallback")
+	case e.plan && len(req.History) > 0:
+		// A tool conversation begun on the fallback stays there: the plan's CLI
+		// has its own tools and cannot replay agency's tool rounds.
+		cur, note = e.fallback, e.switchNote("continuing a tool conversation on the fallback")
+	case e.plan:
 		var reason string
 		if qs, reason = r.checkQuota(ctx, e); reason != "" {
 			if e.fallback == nil {
@@ -344,7 +353,15 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 			return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, err)
 		}
 		started := time.Now().UTC()
-		res, err := r.attempt(ctx, *cur, req)
+		if capped := r.fallbackCapped(task, *cur); capped != nil {
+			// The fallback's own dollar cap is spent: record why, fail the call.
+			res := llm.Response{}
+			if jerr := r.journalCall(task, *cur, n, attempt, started, res, nil, capped, note, qs); jerr != nil {
+				return llm.Response{}, n, errors.Join(capped, jerr)
+			}
+			return llm.Response{}, n, capped
+		}
+		res, err := r.attempt(ctx, *cur, r.requestFor(task, *cur, req))
 		// What the provider reported is billed whether or not the response was
 		// accepted, so it counts once here and the error stays as is. A charge
 		// counts even without token counts, which are still required.
@@ -371,7 +388,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		if tries >= cur.retries || ctx.Err() != nil || !llm.Retryable(err) {
 			return llm.Response{}, n, err
 		}
-		slog.Warn("model call failed; retrying", "run", task.RunID, "agent", task.Agent.ID, "attempt", attempt+1, "of", cur.retries+1, "error", err)
+		slog.Warn("model call failed; retrying", "run", task.RunID, "agent", task.Agent.ID, "attempt", attempt+1, "of", cur.retries+1, "error", llm.Redact(err.Error()))
 		if err := sleep(ctx, min(r.backoff<<tries, maxBackoff)); err != nil {
 			return llm.Response{}, n, err
 		}
@@ -387,7 +404,7 @@ type quotaState struct {
 }
 
 func (e entry) switchNote(reason string) switchNote {
-	return switchNote{From: e.llm.Provider + "/" + e.llm.Model, Reason: reason}
+	return switchNote{From: e.llm.Provider + "/" + e.llm.Model, Reason: llm.Redact(reason)}
 }
 
 // checkQuota reads the plan's usage before a call. It returns a non-empty
@@ -398,8 +415,8 @@ func (e entry) switchNote(reason string) switchNote {
 func (r *Runtime) checkQuota(ctx context.Context, e entry) (quotaState, string) {
 	q, err := e.quota.Quota(ctx)
 	if err != nil {
-		slog.Warn("plan quota unknown; proceeding on the plan", "provider", e.llm.Provider, "error", err)
-		return quotaState{Err: err.Error()}, ""
+		slog.Warn("plan quota unknown; proceeding on the plan", "provider", e.llm.Provider, "error", llm.Redact(err.Error()))
+		return quotaState{Err: llm.Redact(err.Error())}, ""
 	}
 	qs := quotaState{Quota: &q}
 	if reason, over := q.Over(e.llm.SwitchPercent()); over && (q.Reached || e.fallback != nil) {
@@ -408,10 +425,38 @@ func (r *Runtime) checkQuota(ctx context.Context, e entry) (quotaState, string) 
 	return qs, ""
 }
 
+// requestFor is the request a given entry is sent. A plan entry's CLI uses its
+// own tools, so it gets neither agency's tool definitions nor the instructions
+// about them; the API fallback gets both.
+func (r *Runtime) requestFor(task workflow.Task, e entry, req llm.Request) llm.Request {
+	if !e.plan {
+		return req
+	}
+	req.Tools, req.History = nil, nil
+	req.Instructions = r.instructionsFor(task, false)
+	return req
+}
+
+// fallbackCapped fails when e is a fallback whose own per-run cap for this role
+// is already spent.
+func (r *Runtime) fallbackCapped(task workflow.Task, e entry) error {
+	if e.plan || e.costCap <= 0 {
+		return nil
+	}
+	r.mu.Lock()
+	spent := r.ledgerLocked(task.RunID).roleCostUSD[task.Agent.Role]
+	r.mu.Unlock()
+	if spent < e.costCap {
+		return nil
+	}
+	return fmt.Errorf("%w: fallback max_cost_usd $%.4f reached for role %s ($%.4f spent)", ErrBudgetExceeded, e.costCap, task.Agent.Role, spent)
+}
+
 func (r *Runtime) attempt(ctx context.Context, e entry, req llm.Request) (llm.Response, error) {
 	callCtx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 	res, err := e.agent.Run(callCtx, req)
+
 	if err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		return res, fmt.Errorf("model call timed out after %s: %w", e.timeout, err)
 	}
@@ -468,6 +513,10 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 	l.tokens += u.Total()
 	if counted != nil {
 		l.costUSD += *counted
+		if l.roleCostUSD == nil {
+			l.roleCostUSD = map[string]float64{}
+		}
+		l.roleCostUSD[task.Agent.Role] += *counted
 	}
 	calls, tokens, total := l.calls, l.tokens, l.costUSD
 	r.mu.Unlock()
@@ -600,6 +649,12 @@ func (r *Runtime) FinishRun(runID string) {
 }
 
 func (r *Runtime) instructions(task workflow.Task) string {
+	return r.instructionsFor(task, len(task.Agent.Tools) > 0)
+}
+
+// instructionsFor builds the instructions, with the tool paragraph only for a
+// provider that is actually offered the tools.
+func (r *Runtime) instructionsFor(task workflow.Task, tools bool) string {
 	var b strings.Builder
 	if r.team != "" {
 		fmt.Fprintf(&b, "You are the %s on %s.\n\n%s\n\n", task.Agent.Role, r.team, r.authority)
@@ -609,7 +664,7 @@ func (r *Runtime) instructions(task workflow.Task) string {
 	for _, s := range task.Skills {
 		fmt.Fprintf(&b, "## Skill: %s\n\n%s\n\n", s.ID, s.Instructions)
 	}
-	if len(task.Agent.Tools) > 0 {
+	if tools {
 		b.WriteString(toolInstructions)
 	}
 	b.WriteString(outputSchema)

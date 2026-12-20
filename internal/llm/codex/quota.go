@@ -39,7 +39,7 @@ func (a *Agent) Quota(ctx context.Context) (llm.Quota, error) {
 	if lq, lerr := a.logQuota(); lerr == nil {
 		return lq, nil
 	}
-	return llm.Quota{}, fmt.Errorf("%w: app server: %v", llm.ErrQuotaUnknown, err)
+	return llm.Quota{}, fmt.Errorf("%w: app server: %s", llm.ErrQuotaUnknown, llm.Redact(err.Error()))
 }
 
 type window struct {
@@ -95,7 +95,7 @@ func (a *Agent) appServerQuota(ctx context.Context) (llm.Quota, error) {
 				continue // A notification or another message.
 			}
 			if m.Error != nil {
-				return nil, errors.New("app server: " + m.Error.Message)
+				return nil, errors.New("app server: " + llm.Redact(m.Error.Message))
 			}
 			return m.Result, nil
 		}

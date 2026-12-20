@@ -117,9 +117,12 @@ else. API credentials (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`,
 never passed on, so a CLI can only use the plan login it holds itself. An empty
 allowlist result is an empty environment, never the parent's. The working directory is
 an empty temporary directory, or with `--repo` a clean snapshot of the pinned commit (the
-pull request head, else the base commit) extracted with `git archive` into a temporary
-directory outside the checkout: the CLI never sees the live checkout's branch, uncommitted
-or untracked files, `.git`, or symbolic links. The snapshot is removed after the run. agency
+pull request head, else the base commit) written into a temporary directory outside the
+checkout straight from the commit's blobs (`git ls-tree` and `git cat-file --batch`, not
+`git archive` or a checkout, so repository-controlled `.gitattributes` such as
+`export-ignore`, `export-subst`, eol or filters cannot hide or alter files). It holds
+regular files and their executable bit; symbolic links, submodules and `.git` are left
+out. The snapshot is removed after the run. agency
 never reads a credential file. Error text from a CLI or the app server is passed through a
 redactor (sk- keys, bearer tokens, JWTs, GitHub tokens, `*KEY/TOKEN/SECRET=value`) before it
 reaches the journal; this is a safety net over free text.
@@ -140,13 +143,32 @@ reaches the journal; this is a safety net over free text.
   search tools only, no Bash, edits, web or MCP, and user settings ignored. A run whose
   init message lists any other tool is refused.
 
-These CLIs run their own tools, not agency's: a role with `tools` cannot use a plan
-provider, and configuration validation refuses it.
+**What the CLIs can reach.** The snapshot is a working directory, not a sandbox
+boundary. Claude Code is confined to its working directories by `--restricted`, which is
+the CLI's own control; Codex's read-only sandbox forbids writes but can still read files
+outside the snapshot that the operator's account can read. Neither is a promise that the
+CLI read only the pinned commit.
+
+**Tools and guarantees.** These CLIs run their own tools, not agency's. agency's
+guarantees about its own tools (pinned reads, failed-read evidence, the review verdict
+guard) cover only calls made through agency's tools, so a verdict from a plan provider
+carries no failed-read evidence and rests on the CLI's own reading. A plan role may still
+list `tools`: they are never given to the CLI (and its instructions do not mention them),
+but its API fallback receives them, so a review served by the fallback inspects the pinned
+repository through agency's read-only tools with the usual guards. Configuration
+validation requires a `fallback` on a plan role that lists tools. A tool conversation that
+begins on the fallback stays on it.
+
+**Per-fallback dollar cap.** A fallback may set `max_cost_usd`, its own per-run cap
+summed over every agent of the role that names it (it needs prices). It is enforced
+before each fallback call alongside `limits.max_cost_usd_per_run`; when it is spent the
+call fails with a journaled `max_cost_usd` reason, and other roles' fallbacks are
+unaffected.
 
 **Plan billing is checked, not assumed.** Before the first Claude Code call agency
 asks `claude auth status --json` (no model call; it keeps only `loggedIn`,
-`authMethod` and `apiProvider`) and refuses anything but a claude.ai subscription
-login, and it requires affirmative evidence in the run itself: the init message's
+`authMethod` and `apiProvider`; a nonzero exit or a timeout refuses the run) and refuses
+anything but a claude.ai subscription login, and it requires affirmative evidence in the run itself: the init message's
 `apiKeySource` must be exactly `oauth`, the documented value for an OAuth login. A
 missing, malformed or unrecognised init message, or any other value (`none`, an API key,
 a helper), refuses the result and the call is not journaled as a plan call. The

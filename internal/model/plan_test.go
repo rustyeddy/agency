@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,5 +276,170 @@ func TestRefusedCallIsNotJournaledAsPlanAndErrorsAreRedacted(t *testing.T) {
 	}
 	if b, _ := json.Marshal(c); strings.Contains(string(b), "abcdef") {
 		t.Errorf("secret journaled: %s", b)
+	}
+}
+
+// toolsRT is planRT for an agent that lists a tool, with a fallback that asks
+// for it once and then answers.
+func toolsRT(t *testing.T, plan *planAgent) (*Runtime, *fakeAgent, journal.Journal) {
+	t.Helper()
+	n := 0
+	fb := &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
+		if n++; n == 1 {
+			return llm.Response{Calls: []llm.ToolCall{{ID: "c1", Name: "reader", Input: json.RawMessage(`{}`)}}, State: json.RawMessage(`{}`),
+				Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}, nil
+		}
+		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}, nil
+	}}
+	r, j := planRT(t, plan, fb)
+	r.tools = map[string]llm.ToolDef{"reader": {Name: "reader", Description: "reads", Schema: json.RawMessage(`{"type":"object"}`)}}
+	return r, fb, j
+}
+
+func planToolTask() workflow.Task {
+	tk := task("R")
+	tk.Agent.Tools = []string{"reader"}
+	return tk
+}
+
+func TestOnlyTheFallbackIsOfferedAgencyTools(t *testing.T) {
+	var used []string
+	callTool := func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
+		used = append(used, name)
+		return json.RawMessage(`{"ok":true}`), nil
+	}
+	// The plan has room: its CLI gets no tools and no tool instructions.
+	plan := newPlan(goodJSON, used_(10))
+	r, fb, _ := toolsRT(t, plan)
+	if _, err := r.Execute(context.Background(), planToolTask(), callTool); err != nil {
+		t.Fatal(err)
+	}
+	if q := plan.reqs[0]; len(q.Tools) != 0 || len(q.History) != 0 || strings.Contains(q.Instructions, "provided tools") {
+		t.Fatalf("plan request = %+v", q)
+	}
+	if len(fb.reqs) != 0 || len(used) != 0 {
+		t.Fatalf("fallback calls %d, tool calls %v", len(fb.reqs), used)
+	}
+	// The plan is used up: the fallback gets the tools, uses them, and the
+	// tool conversation stays on it even if the quota reads fine again.
+	plan = newPlan(goodJSON, used_(95))
+	r, fb, j := toolsRT(t, plan)
+	if _, err := r.Execute(context.Background(), planToolTask(), callTool); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.reqs) != 0 || len(fb.reqs) != 2 || len(fb.reqs[0].Tools) != 1 || !strings.Contains(fb.reqs[0].Instructions, "provided tools") {
+		t.Fatalf("plan %d, fallback requests %+v", len(plan.reqs), fb.reqs)
+	}
+	if len(fb.reqs[1].History) != 1 || len(used) != 1 || used[0] != "reader" {
+		t.Fatalf("history %d, tools used %v", len(fb.reqs[1].History), used)
+	}
+	if c := readCall(t, j, 2); c["provider"] != "openrouter" || c["fallback_from"] != "codex/plan-model" {
+		t.Fatalf("second call = %v", c)
+	}
+	// A plan that fails with its limit mid-call hands the tools to the fallback.
+	plan = newPlan("", used_(10))
+	plan.run = func(context.Context, llm.Request) (llm.Response, error) {
+		return llm.Response{}, wrapQuota("usage limit")
+	}
+	r, fb, _ = toolsRT(t, plan)
+	used = nil
+	if _, err := r.Execute(context.Background(), planToolTask(), callTool); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.reqs) != 1 || len(plan.reqs[0].Tools) != 0 || len(fb.reqs[0].Tools) != 1 || len(used) != 1 {
+		t.Fatalf("plan %+v fallback %+v", plan.reqs, fb.reqs)
+	}
+}
+
+func used_(p float64) llm.Quota { return used(p, 0) }
+
+func capRT(t *testing.T, runCap float64) (*Runtime, journal.Journal) {
+	t.Helper()
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := map[string]entry{}
+	for _, role := range []string{"R1", "R2"} {
+		plan := newPlan(goodJSON, used_(99))
+		fb := reply(goodJSON)
+		fb.run = func(context.Context, llm.Request) (llm.Response, error) {
+			return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: 1_000_000}}, nil // $3 at $3/MTok.
+		}
+		e := ent(plan)
+		e.plan, e.quota, e.llm = true, plan, workflow.LLM{Provider: "codex", Model: "plan-model"}
+		f := ent(fb)
+		f.llm = workflow.LLM{Provider: "openrouter", Model: "fb-model", InputUSDPerMTok: 3, OutputUSDPerMTok: 15}
+		f.costCap = 2
+		e.fallback = &f
+		entries[role] = e
+	}
+	r := newRT(entries)
+	r.Journal = j
+	r.limits.MaxCostUSDPerRun = runCap
+	r.limits.MaxTokensPerRun = 100_000_000
+	return r, j
+}
+
+func TestEachFallbackHasItsOwnDollarCapAndTheRunCapStillApplies(t *testing.T) {
+	r, j := capRT(t, 100)
+	ctx := context.Background()
+	if _, err := r.Execute(ctx, task("R1"), nil); err != nil { // $3: over R1's $2 cap.
+		t.Fatal(err)
+	}
+	_, err := r.Execute(ctx, task("R1"), nil)
+	if !errors.Is(err, ErrBudgetExceeded) || !strings.Contains(err.Error(), "max_cost_usd") {
+		t.Fatalf("R1 second call: %v", err)
+	}
+	if c := readCall(t, j, 2); c["status"] != "error" || !strings.Contains(c["error"].(string), "max_cost_usd") || c["fallback_from"] == nil {
+		t.Fatalf("the cap is journaled with its reason: %v", c)
+	}
+	if _, err := r.Execute(ctx, task("R2"), nil); err != nil {
+		t.Fatalf("R2 has its own cap: %v", err)
+	}
+	// The run-wide cap is kept on top of the per-fallback caps.
+	r, _ = capRT(t, 5)
+	for _, role := range []string{"R1", "R2"} {
+		if _, err := r.Execute(ctx, task(role), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Execute(ctx, task("R1"), nil); !errors.Is(err, ErrBudgetExceeded) || strings.Contains(err.Error(), "max_cost_usd") {
+		t.Fatalf("run-wide cap: %v", err)
+	}
+}
+
+type logBuf struct{ strings.Builder }
+
+func (l *logBuf) Write(p []byte) (int, error) { return l.Builder.Write(p) }
+
+func TestNoLogOrJournalCarriesRawQuotaErrorText(t *testing.T) {
+	var buf logBuf
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+	plan := newPlan(goodJSON, llm.Quota{})
+	plan.qerr = errors.Join(llm.ErrQuotaUnknown, errors.New("app server: OPENAI_API_KEY=sk-live-abcdef123456 Bearer abcdef123456789"))
+	r, j := planRT(t, plan, nil)
+	if _, err := r.Execute(context.Background(), task("R"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "plan quota unknown") || strings.Contains(buf.String(), "abcdef") || strings.Contains(buf.String(), "sk-live") {
+		t.Fatalf("log = %s", buf.String())
+	}
+	if b, _ := json.Marshal(readCall(t, j, 1)); strings.Contains(string(b), "abcdef") {
+		t.Fatalf("journal = %s", b)
+	}
+	// And the retry log of a failing call.
+	buf.Reset()
+	bad := &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
+		return llm.Response{}, &llm.StatusError{Provider: "p", Status: 503, Body: "key=sk-live-abcdef123456"}
+	}}
+	e := ent(bad)
+	e.retries = 1
+	r2 := newRT(map[string]entry{"R": e})
+	_, _ = r2.Execute(context.Background(), task("R"), nil)
+	if strings.Contains(buf.String(), "abcdef") {
+		t.Fatalf("retry log = %s", buf.String())
 	}
 }

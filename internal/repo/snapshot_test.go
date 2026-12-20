@@ -53,3 +53,45 @@ func TestSnapshotHoldsOnlyThePinnedCommit(t *testing.T) {
 		t.Error("no commit must fail")
 	}
 }
+
+// A pull request controls its own .gitattributes. The snapshot must hold the
+// committed bytes whatever they say: nothing hidden, substituted or converted.
+func TestSnapshotIgnoresRepositoryControlledAttributes(t *testing.T) {
+	f := newFixture(t, fixtureOpts{lang: "go"})
+	git(t, f.Dir, "checkout", "-q", "-b", "attrs", f.Head)
+	write(t, filepath.Join(f.Dir, ".gitattributes"),
+		"hidden.go export-ignore\nsubst.txt export-subst\ncrlf.txt text eol=crlf\nfiltered.txt filter=evil\n*.go diff=evil\n")
+	files := map[string]string{
+		"hidden.go":    "package main // hidden by export-ignore\n",
+		"subst.txt":    "$Format:%H$\n",
+		"crlf.txt":     "a\nb\n",
+		"filtered.txt": "raw\n",
+		"dir/deep.txt": "deep\n",
+	}
+	for p, c := range files {
+		write(t, filepath.Join(f.Dir, p), c)
+	}
+	git(t, f.Dir, "add", "-A")
+	git(t, f.Dir, "commit", "-q", "-m", "attrs")
+	head := git(t, f.Dir, "rev-parse", "HEAD")
+	git(t, f.Dir, "checkout", "-q", "main")
+	s, err := Prepare(context.Background(), Options{Path: f.Dir, Issue: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Head = head
+	dir, cleanup, err := s.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	for p, want := range files {
+		got, err := os.ReadFile(filepath.Join(dir, p))
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want the committed bytes %q", p, got, err, want)
+		}
+	}
+	if st, err := os.Stat(filepath.Join(dir, "main.go")); err != nil || st.Mode().Perm()&0o111 == 0 {
+		t.Errorf("executable mode lost: %v %v", st, err) // The fixture writes every file 0755.
+	}
+}
