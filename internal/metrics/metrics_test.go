@@ -305,3 +305,33 @@ func TestReadsOldEngineJournal(t *testing.T) {
 		t.Fatalf("table: %v\n%s", err, b.String())
 	}
 }
+
+// A cancelled run and a call with no configured prices: the run is finished
+// (its wall time counts), the call's tokens are known and its estimate unknown.
+func TestCancelledRunAndMissingPrice(t *testing.T) {
+	dir := t.TempDir()
+	j, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := time.Second
+	put(t, j, "run", "c1", 1, t0, map[string]any{"id": "c1", "workflow": "wf", "status": "running", "started_at": t0})
+	put(t, j, "run", "c1", 2, t0.Add(4*s), map[string]any{"id": "c1", "workflow": "wf", "status": "canceled", "started_at": t0, "finished_at": t0.Add(4 * s)})
+	putCall(t, j, "c1", "a", 1, 1, t0, s, map[string]any{"usage_reported": true, "input_tokens": 7, "output_tokens": 3})
+	putCall(t, j, "c1", "a", 2, 1, t0.Add(2*s), s, map[string]any{"status": "error", "error": "context canceled", "usage_reported": false})
+
+	rep, err := Collect(j, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tot := rep.Totals
+	if tot.Runs != 1 || tot.UnfinishedRuns != 0 || tot.WallMS == nil || *tot.WallMS != 4000 || tot.WallCoverage != (Coverage{1, 1}) {
+		t.Errorf("cancelled run: %+v", tot)
+	}
+	if tot.Calls != 2 || tot.Failures != 1 || tot.TokenCoverage != (Coverage{1, 2}) || *tot.InputTokens != 7 || *tot.OutputTokens != 3 {
+		t.Errorf("calls: %+v", tot)
+	}
+	if tot.EstimatedUSD != nil || tot.EstimateCoverage != (Coverage{0, 2}) {
+		t.Errorf("a call without prices must leave the estimate unknown: %v %+v", tot.EstimatedUSD, tot.EstimateCoverage)
+	}
+}
