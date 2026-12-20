@@ -89,7 +89,9 @@ revision, and old revisions are never rewritten.
   understates, for Claude by 25% on 5-minute writes), and reasoning tokens are
   billed as output, as estimated. `reported_cost` is the provider's own stated
   charge for the call, in `reported_cost_unit`, and is omitted unless stated:
-  null or absent is unknown, not 0. Today it comes from OpenRouter's
+  null or absent is unknown, not 0. It is recorded, and counts toward the cost
+  limit, even when the provider gave no token counts (`usage_reported: false`);
+  the call itself still fails then. Today it comes from OpenRouter's
   `usage.cost`, whose unit is `credits`; OpenRouter says its base currency is
   US dollars, and the cost limit treats a credit as one dollar. `byok` records
   OpenRouter's `usage.is_byok`.

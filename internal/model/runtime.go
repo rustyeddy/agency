@@ -262,12 +262,15 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		}
 		started := time.Now().UTC()
 		res, err := r.attempt(ctx, e, req)
-		// Usage the provider reported is billed whether or not the response
-		// was accepted, so it counts once here and the error stays as is.
+		// What the provider reported is billed whether or not the response was
+		// accepted, so it counts once here and the error stays as is. A charge
+		// counts even without token counts, which are still required.
 		var cost *float64
-		if res.Usage.Reported() {
+		_, charged := res.Usage.TrustedCost()
+		if res.Usage.Reported() || charged {
 			cost = r.record(task, e, res, attempt)
-		} else if err == nil {
+		}
+		if err == nil && !res.Usage.Reported() {
 			err = ErrNoUsage
 		}
 		if jerr := r.journalCall(task, e, n, attempt, started, res, cost, err); jerr != nil {
@@ -332,7 +335,7 @@ func (r *Runtime) reserve(runID string) (call int, err error) {
 func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt int) *float64 {
 	u := res.Usage
 	var cost *float64
-	if (u.InputTokens == 0 || e.llm.InputUSDPerMTok > 0) && (u.OutputTokens == 0 || e.llm.OutputUSDPerMTok > 0) {
+	if u.Reported() && (u.InputTokens == 0 || e.llm.InputUSDPerMTok > 0) && (u.OutputTokens == 0 || e.llm.OutputUSDPerMTok > 0) {
 		c := (float64(u.InputTokens)*e.llm.InputUSDPerMTok + float64(u.OutputTokens)*e.llm.OutputUSDPerMTok) / tokensPerMillion
 		cost = &c
 	}
@@ -353,7 +356,7 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 		logged = *cost
 	}
 	args := []any{"run", task.RunID, "agent", task.Agent.ID, "attempt", attempt + 1,
-		"input_tokens", u.InputTokens, "output_tokens", u.OutputTokens, "cost_usd", logged}
+		"usage_reported", u.Reported(), "input_tokens", u.InputTokens, "output_tokens", u.OutputTokens, "cost_usd", logged}
 	// Served facts and the reported cost appear only when the provider said them.
 	for _, kv := range []struct {
 		k string
@@ -412,12 +415,11 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 	}{task.RunID, task.Agent.ID, task.Agent.Role, e.llm.Provider, e.llm.Model, call, attempt + 1, "ok", "",
 		u.Reported(), nil, nil, cost, nil, nil, "", "", "", nil, nil, nil, nil, "", nil, started, time.Now().UTC()}
 	p.ServedModel, p.ServedProvider, p.ResponseID = res.Served.Model, res.Served.Provider, res.Served.ID
+	// A charge is recorded with or without token counts; nil is unknown, 0 is 0.
+	p.ReportedCost, p.ReportedCostUnit, p.BYOK = u.ReportedCost, u.CostUnit, u.BYOK
 	if p.UsageReported {
 		p.InputTokens, p.OutputTokens = &u.InputTokens, &u.OutputTokens
 		p.CacheReadTokens, p.CacheWriteTokens, p.ReasoningTokens = u.CacheReadTokens, u.CacheWriteTokens, u.ReasoningTokens
-		if u.ReportedCost != nil {
-			p.ReportedCost, p.ReportedCostUnit, p.BYOK = u.ReportedCost, u.CostUnit, u.BYOK
-		}
 		if in, out := e.llm.InputUSDPerMTok, e.llm.OutputUSDPerMTok; in > 0 || out > 0 {
 			p.InputUSDPerMTok, p.OutputUSDPerMTok = &in, &out
 		}

@@ -788,6 +788,64 @@ func TestRunCostLimitUsesTrustedReportedCost(t *testing.T) {
 	}
 }
 
+// A charge without token counts is journaled and stops the next call, while the
+// missing token counts still fail the call.
+func TestReportedCostCountsWithoutTokens(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	refused := errors.New("refused")
+	yes := true
+	for name, tc := range map[string]struct {
+		u         llm.Usage
+		err       error // From the provider; nil means the call fails for want of usage.
+		cost      any   // Journaled reported_cost; nil means omitted.
+		spent     float64
+		wantLimit bool
+	}{
+		"charge only":          {llm.Usage{ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits}, nil, 0.02, 0.02, true},
+		"charge only, refused": {llm.Usage{ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits}, refused, 0.02, 0.02, true},
+		"explicit zero":        {llm.Usage{ReportedCost: f(0), CostUnit: llm.CostUnitCredits}, nil, 0.0, 0, false},
+		"byok not counted":     {llm.Usage{ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits, BYOK: &yes}, nil, 0.02, 0, false},
+		"no usage at all":      {llm.Usage{}, nil, nil, 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			j, err := journal.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := ent(served(tc.u, tc.err))
+			e.llm = workflow.LLM{Provider: "p", Model: "asked", InputUSDPerMTok: 2, OutputUSDPerMTok: 4}
+			r := newRT(map[string]entry{"R": e})
+			r.Journal = j
+			r.limits.MaxCostUSDPerRun = 0.01
+			tk := task("R")
+			tk.Agent.ID = "analyst"
+			want := tc.err
+			if want == nil {
+				want = ErrNoUsage
+			}
+			if _, err := r.Execute(context.Background(), tk, nil); !errors.Is(err, want) {
+				t.Fatalf("err = %v, want %v", err, want)
+			}
+			got := readCall(t, j, 1)
+			if got["reported_cost"] != tc.cost || got["usage_reported"] != false || got["status"] != "error" {
+				t.Errorf("journal = %v", got)
+			}
+			for _, k := range []string{"input_tokens", "output_tokens", "cost_usd"} {
+				if _, has := got[k]; has {
+					t.Errorf("%s present: %v", k, got)
+				}
+			}
+			if l := r.ledgerLocked("run1"); l.costUSD != tc.spent || l.tokens != 0 {
+				t.Errorf("ledger = %+v, want cost %v", *l, tc.spent)
+			}
+			_, err = r.Execute(context.Background(), tk, nil)
+			if hit := errors.Is(err, ErrBudgetExceeded); hit != tc.wantLimit {
+				t.Errorf("limit hit = %v (%v), want %v", hit, err, tc.wantLimit)
+			}
+		})
+	}
+}
+
 // An older journal record, with no new fields, is still plain JSON a reader
 // decodes without them.
 func TestOlderModelCallRecordsStayReadable(t *testing.T) {
