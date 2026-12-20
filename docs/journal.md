@@ -63,6 +63,44 @@ revision, and old revisions are never rewritten.
   as reported when there is at least one token; if the provider gave only one of
   the two counts, the other reads as 0.
 
+  **Served model.** `provider` and `model` are what was asked for. When the
+  provider says what answered, the record also has `served_model`,
+  `served_provider` (a gateway such as OpenRouter names the upstream provider;
+  direct APIs do not) and `response_id`, so a charge can be traced. Each is
+  omitted when not reported, and is never copied from the request. They are
+  present on refused responses too.
+
+  **Tokens.** `input_tokens` is every input token billed and `output_tokens`
+  every output token billed, so the token limit counts all of them. Providers
+  differ, and the adapters normalize: Claude's `input_tokens` excludes cache
+  reads and writes, so its adapter adds `cache_read_input_tokens` and
+  `cache_creation_input_tokens` to it; OpenAI's `input_tokens` already includes
+  `cached_tokens` (and `cache_write_tokens`) and its `output_tokens` already
+  includes `reasoning_tokens`. The optional `cache_read_tokens`,
+  `cache_write_tokens` and `reasoning_tokens` are parts of those totals, shown
+  for information and never added again. Each is omitted when not reported
+  (unknown), and a reported 0 is recorded as 0.
+
+  **Cost.** `cost_usd` is the *estimate*: tokens times the role's
+  `input_usd_per_mtok` and `output_usd_per_mtok`, recorded as
+  `estimate_input_usd_per_mtok` and `estimate_output_usd_per_mtok`. It uses one
+  input price for all input, so it can be off: cached reads are usually billed
+  below the input price (the estimate overstates), cache writes above it (it
+  understates, for Claude by 25% on 5-minute writes), and reasoning tokens are
+  billed as output, as estimated. `reported_cost` is the provider's own stated
+  charge for the call, in `reported_cost_unit`, and is omitted unless stated:
+  null or absent is unknown, not 0. Today it comes from OpenRouter's
+  `usage.cost`, whose unit is `credits`; OpenRouter says its base currency is
+  US dollars, and the cost limit treats a credit as one dollar. `byok` records
+  OpenRouter's `usage.is_byok`.
+
+  **Cost limit.** For each call, the run's cost limit counts `reported_cost`
+  when it is trustworthy, otherwise the estimate. It is not trustworthy when it
+  is missing, negative, not a number, over $1000 for one call, in an unknown
+  unit, or `byok` is true (OpenRouter does not say that `cost` then includes
+  the upstream provider's charge, so the limit falls back to the estimate).
+  A cost limit still requires positive configured prices.
+
   Records written before `usage_reported` existed have no such field and
   always carry `input_tokens`, `output_tokens` and `cost_usd`. Read their zeros
   as "zero or unknown": a failed call recorded 0 even when the provider had

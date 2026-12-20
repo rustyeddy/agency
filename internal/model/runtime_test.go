@@ -669,3 +669,135 @@ func TestJournalSaysWhetherUsageWasReported(t *testing.T) {
 		}
 	}
 }
+
+// served is an agent that reports a served model, provider, ID and cost.
+func served(u llm.Usage, err error) *fakeAgent {
+	return &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
+		return llm.Response{Text: goodJSON, Usage: u, Served: llm.Served{Model: "other-model", Provider: "UpstreamCo", ID: "gen-7"}}, err
+	}}
+}
+
+func readCall(t *testing.T, j journal.Journal, n int) map[string]any {
+	t.Helper()
+	rec, err := j.Latest("model_call", fmt.Sprintf("run1/analyst/call-%d", n))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rec.Payload, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestJournalRecordsServedFactsAndReportedCost(t *testing.T) {
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost, zero := 0.0123, 0
+	byok := true
+	cases := []struct {
+		name string
+		u    llm.Usage
+		err  error
+		want map[string]any
+		not  []string
+	}{
+		{"cost and details", llm.Usage{InputTokens: 150, OutputTokens: 50, CacheReadTokens: &zero, ReasoningTokens: &zero, ReportedCost: &cost, CostUnit: llm.CostUnitCredits},
+			nil, map[string]any{"status": "ok", "model": "asked", "served_model": "other-model", "served_provider": "UpstreamCo", "response_id": "gen-7",
+				"reported_cost": cost, "reported_cost_unit": "credits", "cache_read_tokens": 0.0, "reasoning_tokens": 0.0,
+				"estimate_input_usd_per_mtok": 2.0, "estimate_output_usd_per_mtok": 4.0}, []string{"cache_write_tokens", "byok"}},
+		{"cost unknown", llm.Usage{InputTokens: 10, OutputTokens: 5}, nil,
+			map[string]any{"served_model": "other-model"}, []string{"reported_cost", "reported_cost_unit", "cache_read_tokens", "reasoning_tokens"}},
+		{"refused keeps facts", llm.Usage{InputTokens: 10, OutputTokens: 5, ReportedCost: &cost, CostUnit: llm.CostUnitCredits, BYOK: &byok}, errors.New("incomplete"),
+			map[string]any{"status": "error", "served_model": "other-model", "response_id": "gen-7", "reported_cost": cost, "byok": true}, nil},
+	}
+	for i, tc := range cases {
+		e := ent(served(tc.u, tc.err))
+		e.llm = workflow.LLM{Provider: "p", Model: "asked", InputUSDPerMTok: 2, OutputUSDPerMTok: 4}
+		r := newRT(map[string]entry{"R": e})
+		r.Journal = j
+		tk := task("R")
+		tk.Agent.ID = "analyst"
+		r.ledgerLocked("run1").calls = i
+		_, _ = r.Execute(context.Background(), tk, nil)
+		got := readCall(t, j, i+1)
+		for k, v := range tc.want {
+			if got[k] != v {
+				t.Errorf("%s: %s = %v, want %v", tc.name, k, got[k], v)
+			}
+		}
+		for _, k := range tc.not {
+			if _, has := got[k]; has {
+				t.Errorf("%s: %s present: %v", tc.name, k, got)
+			}
+		}
+	}
+}
+
+func TestMissingServedFactsAreOmittedNotCopiedFromRequest(t *testing.T) {
+	j, _ := journal.Open(t.TempDir())
+	e := ent(reply(goodJSON))
+	e.llm = workflow.LLM{Provider: "p", Model: "asked"}
+	r := newRT(map[string]entry{"R": e})
+	r.Journal = j
+	tk := task("R")
+	tk.Agent.ID = "analyst"
+	if _, err := r.Execute(context.Background(), tk, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := readCall(t, j, 1)
+	for _, k := range []string{"served_model", "served_provider", "response_id", "estimate_input_usd_per_mtok"} {
+		if _, has := got[k]; has {
+			t.Errorf("%s present: %v", k, got)
+		}
+	}
+	if got["model"] != "asked" {
+		t.Errorf("requested model = %v", got["model"])
+	}
+}
+
+func TestRunCostLimitUsesTrustedReportedCost(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	yes := true
+	for name, tc := range map[string]struct {
+		u         llm.Usage
+		wantLimit bool
+	}{
+		// The estimate is $0.0003 per call, far under the $0.01 cap.
+		"reported cost over cap":    {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits}, true},
+		"reported cost under cap":   {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(0.001), CostUnit: llm.CostUnitCredits}, false},
+		"no reported cost":          {llm.Usage{InputTokens: 100, OutputTokens: 50}, false},
+		"byok cost ignored":         {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits, BYOK: &yes}, false},
+		"negative cost ignored":     {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(-5), CostUnit: llm.CostUnitCredits}, false},
+		"absurd cost ignored":       {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(1e12), CostUnit: llm.CostUnitCredits}, false},
+		"estimate over cap, no rep": {llm.Usage{InputTokens: 100000, OutputTokens: 50000}, true},
+	} {
+		e := ent(served(tc.u, nil))
+		e.llm = workflow.LLM{InputUSDPerMTok: 2, OutputUSDPerMTok: 4}
+		r := newRT(map[string]entry{"R": e})
+		r.limits.MaxCostUSDPerRun = 0.01
+		if _, err := r.Execute(context.Background(), task("R"), nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		_, err := r.Execute(context.Background(), task("R"), nil)
+		if got := errors.Is(err, ErrBudgetExceeded); got != tc.wantLimit {
+			t.Errorf("%s: limit hit = %v (%v), want %v", name, got, err, tc.wantLimit)
+		}
+	}
+}
+
+// An older journal record, with no new fields, is still plain JSON a reader
+// decodes without them.
+func TestOlderModelCallRecordsStayReadable(t *testing.T) {
+	var p struct {
+		InputTokens  *int     `json:"input_tokens"`
+		CostUSD      *float64 `json:"cost_usd"`
+		ServedModel  string   `json:"served_model"`
+		ReportedCost *float64 `json:"reported_cost"`
+	}
+	if err := json.Unmarshal([]byte(`{"provider":"claude","model":"m","status":"ok","input_tokens":1,"output_tokens":2,"cost_usd":0}`), &p); err != nil || p.ServedModel != "" || p.ReportedCost != nil || *p.InputTokens != 1 {
+		t.Fatalf("%+v %v", p, err)
+	}
+}

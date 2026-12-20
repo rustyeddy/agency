@@ -5,6 +5,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"math"
 )
 
 type Agent interface {
@@ -53,19 +54,59 @@ type Round struct {
 
 // Response is a final answer (Text) or a request for tools (Calls and State);
 // never both. Incomplete output is an error, not a Response. A response the
-// adapter decoded but refused returns only Usage with its error, because the
-// provider bills for it.
+// adapter decoded but refused returns only Usage and Served with its error,
+// because the provider bills for it.
 type Response struct {
-	Text  string
-	Calls []ToolCall
-	State json.RawMessage
-	Usage Usage
+	Text   string
+	Calls  []ToolCall
+	State  json.RawMessage
+	Usage  Usage
+	Served Served
 }
 
-// Usage is the token usage a provider reported for one call.
+// Served is what the provider says answered the call. It may differ from the
+// model asked for, for example behind a router or gateway. Each field is empty
+// when the provider did not say; it is never filled from the request.
+type Served struct {
+	Model    string // The model that answered.
+	Provider string // The upstream provider that served it, when a gateway reports one.
+	ID       string // The provider's response ID, for tracing a charge.
+}
+
+// CostUnitCredits is the unit of a cost reported by OpenRouter (`usage.cost`,
+// "Cost in credits"). OpenRouter's base currency is US dollars.
+const CostUnitCredits = "credits"
+
+// maxReportedCost bounds a plausible charge for one call, in the reported unit.
+// Anything larger is treated as unknown, not as a reason to trust a bad value.
+const maxReportedCost = 1000.0
+
+// Usage is the token usage a provider reported for one call, normalized so
+// providers can be compared and nothing is counted twice.
+//
+// InputTokens is every input token billed, cached or not, and OutputTokens is
+// every output token billed, reasoning included. The optional details are
+// subsets of those totals and are never added to them. A nil detail was not
+// reported (unknown), which is different from a reported 0. Adapters convert
+// each provider's convention: Claude reports cache reads and writes outside
+// its input_tokens, so its adapter adds them in; OpenAI already includes
+// cached tokens in input_tokens and reasoning tokens in output_tokens.
 type Usage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
+
+	CacheReadTokens  *int `json:"cache_read_tokens,omitempty"`  // Part of InputTokens.
+	CacheWriteTokens *int `json:"cache_write_tokens,omitempty"` // Part of InputTokens.
+	ReasoningTokens  *int `json:"reasoning_tokens,omitempty"`   // Part of OutputTokens.
+
+	// ReportedCost is the charge the provider states for the call, in
+	// CostUnit; nil when it did not state one.
+	ReportedCost *float64 `json:"reported_cost,omitempty"`
+	CostUnit     string   `json:"reported_cost_unit,omitempty"`
+	// BYOK is true when the provider says the call used the caller's own
+	// upstream key, in which case ReportedCost may leave out the upstream
+	// provider's charge.
+	BYOK *bool `json:"byok,omitempty"`
 }
 
 // Total returns input plus output tokens.
@@ -73,3 +114,18 @@ func (u Usage) Total() int { return u.InputTokens + u.OutputTokens }
 
 // Reported reports whether the provider reported any token usage.
 func (u Usage) Reported() bool { return u.Total() > 0 }
+
+// TrustedCost returns the reported cost in US dollars when it can be relied on
+// for a cost limit: present, finite, not negative, not absurd, in a known unit
+// (credits are dollar-denominated), and not a BYOK call, whose cost may exclude
+// the upstream provider's charge.
+func (u Usage) TrustedCost() (float64, bool) {
+	c := u.ReportedCost
+	if c == nil || math.IsNaN(*c) || *c < 0 || *c > maxReportedCost || u.CostUnit != CostUnitCredits {
+		return 0, false
+	}
+	if u.BYOK != nil && *u.BYOK {
+		return 0, false
+	}
+	return *c, true
+}
