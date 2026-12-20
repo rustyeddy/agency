@@ -177,7 +177,7 @@ func New(c workflow.Config, getenv func(string) string) (*Runtime, error) {
 func newAgent(l workflow.LLM, getenv func(string) string) (llm.Agent, error) {
 	env := l.APIKeyEnv
 	if env == "" {
-		env = map[string]string{"openai": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY"}[l.Provider]
+		env = workflow.KeyEnvs[l.Provider]
 	}
 	key := getenv(env)
 	if key == "" {
@@ -191,6 +191,10 @@ func newAgent(l workflow.LLM, getenv func(string) string) (llm.Agent, error) {
 	switch l.Provider {
 	case "openai":
 		a := openai.New(key, l.Model)
+		a.MaxTokens = maxTokens
+		return a, nil
+	case "openrouter":
+		a := claude.NewOpenRouter(key, l.Model)
 		a.MaxTokens = maxTokens
 		return a, nil
 	case "claude":

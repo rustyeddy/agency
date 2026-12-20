@@ -171,6 +171,20 @@ func TestNewSelectsProviderPerRole(t *testing.T) {
 	}
 }
 
+func TestOpenRouterUsesItsOwnKey(t *testing.T) {
+	c := cfg(&workflow.LLM{Provider: "openrouter", Model: "anthropic/m"}, nil)
+	if _, err := New(c, env(map[string]string{"ANTHROPIC_API_KEY": "k"})); err == nil || !strings.Contains(err.Error(), "OPENROUTER_API_KEY is not set") {
+		t.Fatalf("err = %v", err)
+	}
+	r, err := New(c, env(map[string]string{"OPENROUTER_API_KEY": "k"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := r.roles["Analyst"].agent.(*claude.Agent); !a.Gateway || a.Key != "k" {
+		t.Fatalf("agent = %+v", a)
+	}
+}
+
 func typeName(a llm.Agent) string { return strings.ToLower(fmt.Sprintf("%T", a)) }
 
 func TestNewFailsBeforeAnyCall(t *testing.T) {
@@ -416,11 +430,11 @@ func TestNewAppliesLimitsRetriesAndRequiresPricesForCostLimit(t *testing.T) {
 	good := workflow.LLM{Provider: "claude", Model: "m", InputUSDPerMTok: 3, OutputUSDPerMTok: 15}
 	c = cfg(&good, map[string]workflow.LLM{"Reviewer": {Provider: "openai", Model: "m", InputUSDPerMTok: 1}})
 	c.Limits.MaxCostUSDPerRun = 1
-	if _, err := New(c, env(map[string]string{"ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k"})); err == nil || !strings.Contains(err.Error(), "Reviewer") {
+	if _, err := New(c, env(map[string]string{"ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k", "OPENROUTER_API_KEY": "k"})); err == nil || !strings.Contains(err.Error(), "Reviewer") {
 		t.Fatalf("role override: %v", err)
 	}
 	c.Roles["Reviewer"] = workflow.LLM{Provider: "openai", Model: "m", InputUSDPerMTok: 1, OutputUSDPerMTok: 2}
-	if _, err := New(c, env(map[string]string{"ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k"})); err != nil {
+	if _, err := New(c, env(map[string]string{"ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k", "OPENROUTER_API_KEY": "k"})); err != nil {
 		t.Fatalf("complete prices: %v", err)
 	}
 }
@@ -428,7 +442,7 @@ func TestNewAppliesLimitsRetriesAndRequiresPricesForCostLimit(t *testing.T) {
 // TestDefaultConfigBoundsOutputOnTheWire builds agents through New with no
 // max_tokens configured and checks the request each provider actually sends.
 func TestDefaultConfigBoundsOutputOnTheWire(t *testing.T) {
-	for provider, field := range map[string]string{"openai": "max_output_tokens", "claude": "max_tokens"} {
+	for provider, field := range map[string]string{"openai": "max_output_tokens", "claude": "max_tokens", "openrouter": "max_tokens"} {
 		t.Run(provider, func(t *testing.T) {
 			var body map[string]any
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -437,7 +451,7 @@ func TestDefaultConfigBoundsOutputOnTheWire(t *testing.T) {
 			}))
 			defer server.Close()
 			c := cfg(&workflow.LLM{Provider: provider, Model: "m"}, nil)
-			r, err := New(c, env(map[string]string{"ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k"}))
+			r, err := New(c, env(map[string]string{"ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k", "OPENROUTER_API_KEY": "k"}))
 			if err != nil {
 				t.Fatal(err)
 			}

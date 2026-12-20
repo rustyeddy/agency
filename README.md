@@ -44,8 +44,37 @@ build/agency version
 it exercises the orchestration and makes no model calls. `run --runtime model`
 calls the LLMs named in the configuration, which costs money. It needs a
 journal (`journal_dir` in the configuration or `--journal`) and
-`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. `serve` always uses the dry-run
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY`. `serve` always uses the dry-run
 runtime and has no authentication, so keep it on a loopback address.
+
+### OpenRouter
+
+`"provider": "openrouter"` runs a role through
+[OpenRouter](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-a-message)'s
+Anthropic-compatible Messages endpoint (`https://openrouter.ai/api/v1/messages`),
+authenticated with `Authorization: Bearer` and the key in `OPENROUTER_API_KEY`
+(or the variable named by `api_key_env`; a variable that belongs to another
+provider is refused). `model` is an OpenRouter slug:
+
+```json
+"llm": {
+  "provider": "openrouter",
+  "model": "anthropic/claude-sonnet-5.5",
+  "max_tokens": 4096,
+  "input_usd_per_mtok": 3,
+  "output_usd_per_mtok": 15
+}
+```
+
+The prices are examples; use the ones OpenRouter lists for the model. A cost
+limit (`limits.max_cost_usd_per_run`) still needs positive prices, because the
+estimate is used whenever OpenRouter states no usable cost. The limit stays a
+best-effort cap checked before each call. OpenRouter reports cost in credits,
+which agency treats as US dollars (OpenRouter's base currency; not yet
+confirmed against a real call). No `HTTP-Referer` or `X-Title` header is sent,
+so nothing identifies you or your app to OpenRouter beyond the key. The journal
+records the model and provider that answered and the reported cost; see
+[docs/journal.md](docs/journal.md).
 
 Agents can call tools under `--runtime model`: a tool with a `command` is a
 read-only executable the operator declares, run without a shell, with a

@@ -65,7 +65,7 @@ revision, and old revisions are never rewritten.
 
   **Served model.** `provider` and `model` are what was asked for. When the
   provider says what answered, the record also has `served_model`,
-  `served_provider` (a gateway such as OpenRouter names the upstream provider;
+  `served_provider` (OpenRouter names the upstream provider that served the call, for example;
   direct APIs do not) and `response_id`, so a charge can be traced. Each is
   omitted when not reported, and is never copied from the request. They are
   present on refused responses too.
@@ -92,7 +92,9 @@ revision, and old revisions are never rewritten.
   null or absent is unknown, not 0. It is recorded, and counts toward the cost
   limit, even when the provider gave no token counts (`usage_reported: false`);
   the call itself still fails then. Today it comes from OpenRouter's
-  `usage.cost`, whose unit is `credits`; OpenRouter says its base currency is
+  `usage.cost` and only with provider `openrouter` (the adapter sets the unit
+  `credits` explicitly; the direct Claude provider ignores the field even from a
+  compatible endpoint), whose unit is `credits`; OpenRouter says its base currency is
   US dollars, and the cost limit treats a credit as one dollar. `byok` records
   OpenRouter's `usage.is_byok`.
 
