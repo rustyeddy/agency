@@ -250,14 +250,14 @@ func orUnknown(s string) string {
 	return s
 }
 
+// pair names a provider and model group. A missing part stays marked, so a
+// provider-only record never merges with a model of the same name, and the
+// separator has spaces because model names contain "/".
 func pair(provider, model string) string {
-	switch {
-	case provider != "" && model != "":
-		return provider + "/" + model
-	case provider != "" || model != "":
-		return provider + model
+	if provider == "" && model == "" {
+		return unknown
 	}
-	return unknown
+	return orUnknown(provider) + " / " + orUnknown(model)
 }
 
 func (b *builder) group(key string) *acc {

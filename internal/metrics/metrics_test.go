@@ -169,8 +169,8 @@ func TestGroupingAndFilters(t *testing.T) {
 			t.Errorf("groups = %v, want %v", got, want)
 		}
 	}
-	eq(keys(Filter{By: ByServed}), "(unknown)", "up1/s1", "up2/s2")
-	eq(keys(Filter{By: ByModel}), "p1/m1")
+	eq(keys(Filter{By: ByServed}), "(unknown)", "up1 / s1", "up2 / s2")
+	eq(keys(Filter{By: ByModel}), "p1 / m1")
 	eq(keys(Filter{By: ByAgent}), "a", "b", "c", "d")
 	eq(keys(Filter{By: ByRole}), "role-a", "role-b", "role-c", "role-d")
 	eq(keys(Filter{By: ByWorkflow}), "wf")
@@ -185,7 +185,7 @@ func TestGroupingAndFilters(t *testing.T) {
 		}
 	}
 	// The tool call is placed by the model call that asked for it.
-	if up1 := rep.Groups[1]; up1.Group != "up1/s1" || up1.ToolCalls != 1 || *up1.ToolMS != 3000 {
+	if up1 := rep.Groups[1]; up1.Group != "up1 / s1" || up1.ToolCalls != 1 || *up1.ToolMS != 3000 {
 		t.Errorf("up1 = %+v", up1)
 	}
 	if _, err := Collect(j, Filter{By: "nope"}); err == nil {
@@ -214,7 +214,7 @@ func TestTableNeverShowsUnknownAsZero(t *testing.T) {
 	b.Reset()
 	_ = rep.WriteTable(&b)
 	for _, line := range strings.Split(b.String(), "\n") {
-		if strings.HasPrefix(line, "up2/s2") && !strings.Contains(line, "unknown (0/") {
+		if strings.HasPrefix(line, "up2 / s2") && !strings.Contains(line, "unknown (0/") {
 			t.Errorf("up2 should show unknown estimate: %q", line)
 		}
 	}
@@ -333,5 +333,21 @@ func TestCancelledRunAndMissingPrice(t *testing.T) {
 	}
 	if tot.EstimatedUSD != nil || tot.EstimateCoverage != (Coverage{0, 2}) {
 		t.Errorf("a call without prices must leave the estimate unknown: %v %+v", tot.EstimatedUSD, tot.EstimateCoverage)
+	}
+}
+
+// A provider-only and a model-only record of the same name stay apart, and a
+// slash inside a model name cannot be confused with the separator.
+func TestPairKeepsMissingPartsDistinct(t *testing.T) {
+	keys := map[string]bool{}
+	for _, p := range [][2]string{{"x", ""}, {"", "x"}, {"a/b", "c"}, {"a", "b/c"}, {"x", "y"}} {
+		k := pair(p[0], p[1])
+		if keys[k] {
+			t.Errorf("pair%q collides: %q", p, k)
+		}
+		keys[k] = true
+	}
+	if pair("", "") != unknown {
+		t.Errorf("empty pair = %q", pair("", ""))
 	}
 }
