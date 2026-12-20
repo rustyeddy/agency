@@ -339,7 +339,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		n, err := r.reserve(task.RunID)
+		n, err := r.reserve(task.RunID, cur.plan)
 		if err != nil {
 			return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, err)
 		}
@@ -431,7 +431,8 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // reserve counts one call against the run, failing if a limit is already
 // reached. The call's own usage is only known afterwards (see record).
-func (r *Runtime) reserve(runID string) (call int, err error) {
+// A plan call costs no dollars, so only metered calls are held to the cost cap.
+func (r *Runtime) reserve(runID string, plan bool) (call int, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	l := r.ledgerLocked(runID)
@@ -440,7 +441,7 @@ func (r *Runtime) reserve(runID string) (call int, err error) {
 		return 0, fmt.Errorf("%w: %d calls", ErrBudgetExceeded, l.calls)
 	case l.tokens >= r.limits.MaxTokensPerRun:
 		return 0, fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, l.tokens)
-	case r.limits.MaxCostUSDPerRun > 0 && l.costUSD >= r.limits.MaxCostUSDPerRun:
+	case !plan && r.limits.MaxCostUSDPerRun > 0 && l.costUSD >= r.limits.MaxCostUSDPerRun:
 		return 0, fmt.Errorf("%w: $%.4f", ErrBudgetExceeded, l.costUSD)
 	}
 	l.calls++
@@ -549,12 +550,17 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Provider: e.llm.Provider, Model: e.llm.Model,
 		Call: call, Attempt: attempt + 1, Status: "ok", UsageReported: u.Reported(), CostUSD: cost,
 		StartedAt: started, FinishedAt: time.Now().UTC(), switchNote: sw}
+	// What the adapter classified, not what the entry hoped for: a call it
+	// refused (an API login, an unconfirmed subscription) is not a plan call.
+	if res.Billing == llm.BillingPlan {
+		p.Billing, p.NotionalCostUSD = llm.BillingPlan, u.NotionalCost
+	}
 	if e.plan {
-		p.Billing, p.NotionalCostUSD, p.QuotaReported = llm.BillingPlan, u.NotionalCost, res.Quota
+		p.QuotaReported = res.Quota
 	}
 	// The snapshot and the switch belong to the plan's own calls and to the
 	// fallback call that replaced them.
-	p.Quota, p.QuotaError = qs.Quota, qs.Err
+	p.Quota, p.QuotaError = qs.Quota, llm.Redact(qs.Err)
 	p.ServedModel, p.ServedProvider, p.ResponseID = res.Served.Model, res.Served.Provider, res.Served.ID
 	// A charge is recorded with or without token counts; nil is unknown, 0 is 0.
 	p.ReportedCost, p.ReportedCostUnit, p.BYOK = u.ReportedCost, u.CostUnit, u.BYOK
@@ -566,7 +572,7 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 		}
 	}
 	if callErr != nil {
-		p.Status, p.Error = "error", callErr.Error()
+		p.Status, p.Error = "error", llm.Redact(callErr.Error())
 	}
 	data, err := json.Marshal(p)
 	if err != nil {

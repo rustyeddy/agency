@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/llm"
@@ -42,6 +43,39 @@ type Agent struct {
 	// Getenv reads the calling environment, only to find the session logs.
 	Getenv func(string) string
 	Now    func() time.Time
+
+	mu       sync.Mutex
+	loggedIn bool // `codex login status` confirmed a ChatGPT login.
+}
+
+// chatGPTLogin is what `codex login status` prints for a ChatGPT (plan) login;
+// an API-key login prints a different line. Anything else is not trusted.
+const chatGPTLogin = "Logged in using ChatGPT"
+
+// ErrAPIBilling is wrapped by the error of a call refused because Codex is not
+// affirmatively signed in with a ChatGPT plan, so it might bill an API account.
+var ErrAPIBilling = errors.New("codex is not confirmed to be signed in with a ChatGPT plan")
+
+// checkLogin asks the CLI how it is signed in, with the minimal environment.
+// It makes no model call, and never reads a credential file.
+func (a *Agent) checkLogin(ctx context.Context, dir string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.loggedIn {
+		return nil
+	}
+	res, err := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: 1 << 16, Timeout: 20 * time.Second,
+		Args: []string{"login", "status"}})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	for _, line := range strings.Split(string(res.Stdout)+"\n"+string(res.Stderr), "\n") {
+		if err == nil && strings.TrimSpace(line) == chatGPTLogin {
+			a.loggedIn = true
+			return nil
+		}
+	}
+	return fmt.Errorf("codex: `codex login status` did not report %q; refusing to run: %w", chatGPTLogin, ErrAPIBilling)
 }
 
 var (
@@ -76,11 +110,14 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 		return llm.Response{}, err
 	}
 	defer cleanup()
+	if err := a.checkLogin(ctx, dir); err != nil {
+		return llm.Response{}, err
+	}
 	// The prompt goes on stdin ("-"), not argv: no length limit and not visible
 	// in the process list.
 	res, runErr := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: outputLimit,
 		Stdin: req.Instructions + "\n\n" + req.Prompt,
-		Args: []string{"exec", "-m", a.Model, "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
+		Args: []string{"exec", "-m", a.Model, "-s", "read-only", "-c", `web_search="disabled"`, "-c", "sandbox_workspace_write.network_access=false", "--ephemeral", "--skip-git-repo-check",
 			"--ignore-user-config", "--ignore-rules", "--color", "never", "--json", "-C", dir, "-"}})
 	ev := parse(res.Stdout)
 	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage}
@@ -102,7 +139,7 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 }
 
 func classify(msg string) error {
-	msg = strings.TrimSpace(msg)
+	msg = strings.TrimSpace(llm.Redact(msg))
 	if len(msg) > errExcerpt {
 		msg = msg[:errExcerpt]
 	}
@@ -113,7 +150,7 @@ func classify(msg string) error {
 }
 
 func excerpt(b []byte) string {
-	s := strings.TrimSpace(string(b))
+	s := strings.TrimSpace(llm.Redact(string(b)))
 	if len(s) > errExcerpt {
 		s = s[len(s)-errExcerpt:]
 	}

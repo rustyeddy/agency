@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -70,7 +69,7 @@ func abs(p string) (string, error) {
 // Env builds a minimal environment: only the listed variables that getenv
 // reports as set. Everything else, credentials included, is dropped.
 func Env(getenv func(string) string, names []string) []string {
-	var env []string
+	env := []string{} // Never nil: a nil Env would make a child inherit everything.
 	for _, n := range names {
 		if v := getenv(n); v != "" {
 			env = append(env, n+"="+v)
@@ -112,7 +111,7 @@ func Run(ctx context.Context, s Spec) (Result, error) {
 		defer cancel()
 	}
 	cmd := exec.CommandContext(rctx, s.Path, s.Args...)
-	cmd.Dir, cmd.Env, cmd.WaitDelay = s.Dir, slices.Clone(s.Env), WaitDelay
+	cmd.Dir, cmd.Env, cmd.WaitDelay = s.Dir, append([]string{}, s.Env...), WaitDelay // Non-nil even when empty.
 	cmd.Stdin = strings.NewReader(s.Stdin)
 	if s.Stdin == "" {
 		cmd.Stdin = bytes.NewReader(nil)

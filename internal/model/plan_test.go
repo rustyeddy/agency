@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -232,4 +233,47 @@ func TestNewBuildsPlanEntriesWithFallback(t *testing.T) {
 func mustLook(t *testing.T, getenv func(string) string) string {
 	t.Helper()
 	return filepath.Join(getenv("PATH"), "codex")
+}
+
+func TestDollarCapDoesNotStopPlanCalls(t *testing.T) {
+	plan := newPlan(goodJSON, used(1, 1))
+	r, _ := planRT(t, plan, nil)
+	r.limits.MaxCostUSDPerRun = 1
+	r.ledgers["run1"] = &ledger{costUSD: 5} // Metered spend already over the cap.
+	if _, err := r.Execute(context.Background(), task("R"), nil); err != nil {
+		t.Fatalf("plan call stopped by the dollar cap: %v", err)
+	}
+	// Call and token limits still hold for plan calls.
+	r.limits.MaxCallsPerRun = 1
+	if _, err := r.Execute(context.Background(), task("R"), nil); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("call limit: %v", err)
+	}
+	// A metered call is still held to the cap.
+	fb := reply(goodJSON)
+	r2 := runtimeWith("R", fb)
+	r2.limits.MaxCostUSDPerRun = 1
+	r2.ledgers["run1"] = &ledger{costUSD: 5}
+	if _, err := r2.Execute(context.Background(), task("R"), nil); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("metered: %v", err)
+	}
+}
+
+func TestRefusedCallIsNotJournaledAsPlanAndErrorsAreRedacted(t *testing.T) {
+	plan := newPlan("", used(1, 1))
+	plan.run = func(context.Context, llm.Request) (llm.Response, error) {
+		// An adapter that refused: no Billing, usage still reported.
+		return llm.Response{Usage: llm.Usage{InputTokens: 5, OutputTokens: 5}}, errors.New("refused: ANTHROPIC_API_KEY=sk-ant-abcdef123456")
+	}
+	plan.qerr = errors.New("quota: Bearer abcdef123456789")
+	r, j := planRT(t, plan, nil)
+	if _, err := r.Execute(context.Background(), task("R"), nil); err == nil {
+		t.Fatal("want an error")
+	}
+	c := readCall(t, j, 1)
+	if c["billing"] != nil {
+		t.Errorf("billing = %v, want absent for a refused call", c["billing"])
+	}
+	if b, _ := json.Marshal(c); strings.Contains(string(b), "abcdef") {
+		t.Errorf("secret journaled: %s", b)
+	}
 }

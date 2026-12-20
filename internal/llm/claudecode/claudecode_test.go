@@ -62,7 +62,7 @@ func env(m map[string]string) func(string) string { return func(k string) string
 
 const planAuth = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"someone@example.com"}`
 
-const initPlan = `{"type":"system","subtype":"init","apiKeySource":"none","model":"served-model","tools":["Read","Grep","Glob"]}
+const initPlan = `{"type":"system","subtype":"init","apiKeySource":"oauth","model":"served-model","tools":["Read","Grep","Glob"]}
 `
 
 const resultOK = `{"type":"result","subtype":"success","is_error":false,"result":"hello","total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":30,"cache_creation_input_tokens":4}}
@@ -147,12 +147,25 @@ func TestRefusesWhenTheLoginIsNotASubscription(t *testing.T) {
 	}
 }
 
-func TestRefusesAResultThatSaysAnAPIKeyWasUsed(t *testing.T) {
-	bin, data := fakeClaude(t, planAuth)
-	write(t, filepath.Join(data, "run.out"), strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1)+resultOK)
-	res, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
-	if !errors.Is(err, ErrAPIBilling) || res.Billing == llm.BillingPlan || res.Text != "" {
-		t.Fatalf("res = %+v err = %v", res, err)
+func TestRefusesWithoutAffirmativeSubscriptionEvidence(t *testing.T) {
+	for name, run := range map[string]string{
+		"api key":      strings.Replace(initPlan, `"oauth"`, `"ANTHROPIC_API_KEY"`, 1) + resultOK,
+		"none":         strings.Replace(initPlan, `"oauth"`, `"none"`, 1) + resultOK,
+		"helper":       strings.Replace(initPlan, `"oauth"`, `"apiKeyHelper"`, 1) + resultOK,
+		"unknown":      strings.Replace(initPlan, `"oauth"`, `"something-new"`, 1) + resultOK,
+		"empty":        strings.Replace(initPlan, `"oauth"`, `""`, 1) + resultOK,
+		"absent field": `{"type":"system","subtype":"init","model":"m","tools":["Read"]}` + "\n" + resultOK,
+		"no init":      resultOK,
+		"malformed":    "{not json\n" + resultOK,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), run)
+			res, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrAPIBilling) || res.Billing == llm.BillingPlan || res.Text != "" {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+		})
 	}
 }
 
@@ -215,5 +228,15 @@ func TestRunRefusesAgencyTools(t *testing.T) {
 	bin, _ := fakeClaude(t, planAuth)
 	if _, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{Tools: []llm.ToolDef{{Name: "t"}}}); err == nil {
 		t.Fatal("tools must be refused")
+	}
+}
+
+func TestErrorTextIsRedacted(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+`{"type":"result","subtype":"success","is_error":true,"result":"failed: ANTHROPIC_API_KEY=sk-ant-abcdef123456 Bearer abcdef123456789"}`+"\n")
+	write(t, filepath.Join(data, "run.code"), "1")
+	_, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
+	if err == nil || strings.Contains(err.Error(), "abcdef") {
+		t.Fatalf("err = %v", err)
 	}
 }

@@ -24,6 +24,11 @@ func fakeCodex(t *testing.T) (bin, data string) {
 	script := `#!/bin/sh
 D=` + data + `
 case "$1" in
+login)
+  echo "$@" >> $D/login_calls
+  cat $D/login.out
+  exit $(cat $D/login.code 2>/dev/null || echo 0)
+  ;;
 exec)
   echo "$@" > $D/argv
   env | sort > $D/env
@@ -47,6 +52,7 @@ esac
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	write(t, filepath.Join(data, "login.out"), "Logged in using ChatGPT\n")
 	return bin, data
 }
 
@@ -86,7 +92,7 @@ func TestRunReturnsTextUsageAndPlanBilling(t *testing.T) {
 		t.Fatalf("res = %+v", res)
 	}
 	argv := read(t, filepath.Join(data, "argv"))
-	for _, want := range []string{"exec", "-m some-model", "-s read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--json"} {
+	for _, want := range []string{"exec", "-m some-model", "-s read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--json", `web_search="disabled"`, "sandbox_workspace_write.network_access=false"} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("argv %q lacks %q", argv, want)
 		}
@@ -259,5 +265,58 @@ func TestQuotaUnknownWhenNothingIsReadable(t *testing.T) {
 	sessionLog(t, home, `{"payload":{"rate_limits":{"primary":{"used_percent":99.0,"window_minutes":300,"resets_at":1000}}}}`)
 	if _, err := New(bin, "m", "", env(map[string]string{"HOME": home})).Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
 		t.Fatalf("stale log: err = %v", err)
+	}
+}
+
+func TestRefusesAnythingButAChatGPTLogin(t *testing.T) {
+	for name, out := range map[string]string{
+		"api key":       "Logged in using an API key - sk-abc123\n",
+		"not logged in": "Not logged in\n",
+		"empty":         "",
+		"unknown":       "Logged in using something new\n",
+		"substring":     "Logged in using ChatGPT (enterprise sso)\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeCodex(t)
+			write(t, filepath.Join(data, "exec.out"), okOut)
+			write(t, filepath.Join(data, "login.out"), out)
+			_, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrAPIBilling) {
+				t.Fatalf("err = %v", err)
+			}
+			if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+				t.Error("the model call must not run")
+			}
+		})
+	}
+	bin, data := fakeCodex(t)
+	write(t, filepath.Join(data, "exec.out"), okOut)
+	write(t, filepath.Join(data, "login.code"), "1") // Output says ChatGPT but the command failed.
+	if _, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{}); !errors.Is(err, ErrAPIBilling) {
+		t.Fatalf("failed status: %v", err)
+	}
+}
+
+func TestLoginIsCheckedOncePerAgentWithoutCredentials(t *testing.T) {
+	bin, data := fakeCodex(t)
+	write(t, filepath.Join(data, "exec.out"), okOut)
+	a := New(bin, "m", "", env(map[string]string{"OPENAI_API_KEY": "sk-secret"}))
+	for range 2 {
+		if _, err := a.Run(context.Background(), llm.Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(read(t, filepath.Join(data, "login_calls")), "login status"); n != 1 {
+		t.Errorf("login status ran %d times", n)
+	}
+}
+
+func TestErrorTextIsRedacted(t *testing.T) {
+	bin, data := fakeCodex(t)
+	write(t, filepath.Join(data, "exec.out"), `{"type":"turn.failed","error":{"message":"bad request OPENAI_API_KEY=sk-live-abcdef123456 Authorization: Bearer abcdef123456789"}}`+"\n")
+	write(t, filepath.Join(data, "exec.code"), "1")
+	_, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
+	if err == nil || strings.Contains(err.Error(), "abcdef") || strings.Contains(err.Error(), "sk-live") {
+		t.Fatalf("err = %v", err)
 	}
 }

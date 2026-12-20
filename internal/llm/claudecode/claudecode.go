@@ -44,9 +44,12 @@ var EnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TM
 	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
 	"SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"}
 
-// apiKeySources are the init `apiKeySource` values that mean an API key, not
-// the subscription login, authenticated the session.
-var apiKeySources = []string{"ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key", "user", "project", "org", "temporary"}
+// subscriptionKeySource is the only init `apiKeySource` accepted: the documented
+// value for a session authenticated by an OAuth (claude.ai) login. Every other
+// value (an API key, a helper, a managed key, "none", empty or unknown) is
+// refused, as is a run with no init message. Not confirmed against a real
+// call: if a subscription login reports another value, the provider refuses.
+const subscriptionKeySource = "oauth"
 
 // ErrAPIBilling is wrapped by the error of a call refused because it would be
 // billed to an API account, not the plan. It is never retried or switched.
@@ -157,10 +160,12 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 		a.block(ev)
 	}
 	switch {
-	case ev.apiKeySource != "" && slices.Contains(apiKeySources, ev.apiKeySource):
+	case !ev.initSeen || ev.apiKeySource != subscriptionKeySource:
+		// No affirmative evidence of a subscription login: not a plan call.
 		out.Billing = ""
-		return out, fmt.Errorf("claude code: the session authenticated with %q: %w", ev.apiKeySource, ErrAPIBilling)
-	case ev.initSeen && !subset(ev.tools, Tools):
+		return out, fmt.Errorf("claude code: the session did not confirm a subscription login (apiKeySource %q, init seen %v): %w",
+			llm.Redact(ev.apiKeySource), ev.initSeen, ErrAPIBilling)
+	case !subset(ev.tools, Tools):
 		return out, fmt.Errorf("claude code: the session offered tools %v, not only %v", ev.tools, Tools)
 	case ev.limited:
 		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(ev.errText))
@@ -197,7 +202,7 @@ func classify(msg string) error {
 }
 
 func trim(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(llm.Redact(s))
 	if len(s) > errExcerpt {
 		s = s[:errExcerpt]
 	}
@@ -205,7 +210,7 @@ func trim(s string) string {
 }
 
 func excerpt(b []byte) string {
-	s := strings.TrimSpace(string(b))
+	s := strings.TrimSpace(llm.Redact(string(b)))
 	if len(s) > errExcerpt {
 		s = s[len(s)-errExcerpt:]
 	}

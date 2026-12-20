@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -64,7 +63,7 @@ func (a *Agent) appServerQuota(ctx context.Context) (llm.Quota, error) {
 	}
 	defer cleanup()
 	cmd := exec.CommandContext(ctx, a.Path, "app-server", "--listen", "stdio://")
-	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, slices.Clone(a.Env), proc.WaitDelay
+	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, append([]string{}, a.Env...), proc.WaitDelay
 	proc.Isolate(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {

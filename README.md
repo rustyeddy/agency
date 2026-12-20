@@ -83,7 +83,7 @@ records the model and provider that answered and the reported cost; see
 official CLIs (`codex`, `claude`), which must be on `PATH` and signed in with a
 subscription plan. They are billed to the plan's included usage, not per token:
 no API key, no prices and no `max_tokens` are accepted for them, and their calls
-never count against `limits.max_cost_usd_per_run`. Tokens still count against
+never count against, and are never stopped by, `limits.max_cost_usd_per_run` (only the fallback's metered calls are); call and token limits apply to all. Tokens still count against
 `max_tokens_per_run`.
 
 ```json
@@ -114,14 +114,26 @@ group that is killed with the call, and a minimal environment: `PATH`, `HOME`, `
 (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), TLS (`SSL_CERT_*`) and proxy variables, and nothing
 else. API credentials (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, endpoint overrides and the like) are
-never passed on, so a CLI can only use the plan login it holds itself. The working
-directory is the pinned repository with `--repo`, otherwise an empty temporary
-directory that is removed afterwards. agency never reads a credential file.
+never passed on, so a CLI can only use the plan login it holds itself. An empty
+allowlist result is an empty environment, never the parent's. The working directory is
+an empty temporary directory, or with `--repo` a clean snapshot of the pinned commit (the
+pull request head, else the base commit) extracted with `git archive` into a temporary
+directory outside the checkout: the CLI never sees the live checkout's branch, uncommitted
+or untracked files, `.git`, or symbolic links. The snapshot is removed after the run. agency
+never reads a credential file. Error text from a CLI or the app server is passed through a
+redactor (sk- keys, bearer tokens, JWTs, GitHub tokens, `*KEY/TOKEN/SECRET=value`) before it
+reaches the journal; this is a safety net over free text.
 
-- **codex:** `codex exec -m MODEL -s read-only --ephemeral --skip-git-repo-check
+- **codex:** `codex exec -m MODEL -s read-only -c web_search="disabled" -c
+  sandbox_workspace_write.network_access=false --ephemeral --skip-git-repo-check
   --ignore-user-config --ignore-rules --json -`. The read-only sandbox stops shell
-  commands from writing. Codex's own web search follows its defaults; agency does
-  not change it.
+  commands from writing, web search is disabled and sandbox network access is switched
+  off explicitly (keys from Codex's configuration reference), even though the user
+  configuration is ignored. Before the first call agency runs `codex login status`
+  (no model call) and requires the line `Logged in using ChatGPT`; an API-key login,
+  a failed command or any other output refuses the run. The real output was checked
+  on a ChatGPT login only; the API-key wording was not observed, and any text other than
+  the ChatGPT line is refused.
 - **claude-code:** `claude -p --output-format stream-json --verbose --restricted
   --tools=Read,Grep,Glob --allowedTools=Read,Grep,Glob --permission-mode dontAsk
   --no-session-persistence --disable-slash-commands --strict-mcp-config`: read and
@@ -134,9 +146,13 @@ provider, and configuration validation refuses it.
 **Plan billing is checked, not assumed.** Before the first Claude Code call agency
 asks `claude auth status --json` (no model call; it keeps only `loggedIn`,
 `authMethod` and `apiProvider`) and refuses anything but a claude.ai subscription
-login, and it refuses a result whose init message names an API key source. What
-cannot be confirmed: that the CLI's `apiKeySource` values mean what its documentation
-says, and that Claude Code never bills usage credits ("extra usage") beyond the plan;
+login, and it requires affirmative evidence in the run itself: the init message's
+`apiKeySource` must be exactly `oauth`, the documented value for an OAuth login. A
+missing, malformed or unrecognised init message, or any other value (`none`, an API key,
+a helper), refuses the result and the call is not journaled as a plan call. The
+documentation does not say which value a subscription login reports, so `oauth` is
+unverified against a real call: if a login reports another value the provider refuses
+(fails closed). Also unconfirmed: that Claude Code never bills usage credits ("extra usage") beyond the plan;
 `total_cost_usd` is a client-side estimate, recorded as `notional_cost_usd` and never
 counted as a charge.
 

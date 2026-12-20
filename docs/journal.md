@@ -115,7 +115,9 @@ revision, and old revisions are never rewritten.
   billed for it. The change is additive, so `schema_version` stays 1.
 
   **Plan billing and fallback.** A call on a subscription plan (providers `codex`
-  and `claude-code`) has `billing: "plan"`; the field is absent for metered API
+  and `claude-code`) has `billing: "plan"` when the adapter confirmed it (a call it
+  refused, for example for lack of subscription evidence, has none); error text is
+  redacted of likely secrets; the field is absent for metered API
   calls and in every older record. A plan call has no `cost_usd`, no
   `reported_cost` and counts nothing against the run's dollar cap; its tokens are
   recorded and count against the token limit. `notional_cost_usd` is Claude

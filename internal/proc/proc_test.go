@@ -60,3 +60,17 @@ func TestRunStdinOutputLimitAndTimeout(t *testing.T) {
 		t.Fatalf("err = %v after %s", err, time.Since(start))
 	}
 }
+
+func TestAnEmptyEnvironmentIsEmptyNotInherited(t *testing.T) {
+	t.Setenv("PARENT_API_KEY", "sk-parent-secret")
+	env := Env(func(string) string { return "" }, []string{"PATH", "HOME"}) // Every variable absent.
+	if env == nil || len(env) != 0 {
+		t.Fatalf("env = %#v, want a non-nil empty slice", env)
+	}
+	for name, e := range map[string][]string{"empty": env, "nil": nil} {
+		res, err := Run(context.Background(), Spec{Path: "/usr/bin/env", Env: e, Limit: 1 << 10})
+		if err != nil || strings.Contains(string(res.Stdout), "PARENT_API_KEY") {
+			t.Errorf("%s: child saw the parent's environment: %q %v", name, res.Stdout, err)
+		}
+	}
+}

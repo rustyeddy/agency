@@ -182,6 +182,11 @@ type Config struct {
 	Workflows []Workflow `json:"workflows"`
 }
 
+// UsesPlanProvider reports whether any agent's role runs on a plan provider.
+func (c Config) UsesPlanProvider() bool {
+	return slices.ContainsFunc(c.Agents, func(a Agent) bool { l, ok := c.llmFor(a.Role); return ok && l.IsPlan() })
+}
+
 // llmFor is the LLM a role runs on: its own entry, else the default.
 func (c Config) llmFor(role string) (LLM, bool) {
 	if l, ok := c.Roles[role]; ok {
