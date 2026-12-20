@@ -1,10 +1,19 @@
 # agency
 
-Software Development Agency.
+Tools for putting teams of AI agents to work: a general workflow engine, and
+ready-made agent profiles for software development, content and web design.
 
-This repository holds shared workflow definitions, the Hermes agent profiles and
-SDLC launcher, and a Go workflow engine with the `agency` command, which runs
-ordered agent workflows described in a JSON file.
+- **Workflow engine:** the `agency` command, written in Go, runs an ordered team
+  of agents described in a JSON file. You choose the roles, instructions (skills),
+  models and read-only tools, so it suits any subject: document review, research
+  or software development. It limits model calls and tokens for each run,
+  and cost if you set a cap, and can journal every step.
+- **Agent profiles:** Hermes profiles and skills for software development,
+  content and web graphics, with the SDLC launcher, which starts development,
+  review and cleanup runs for GitHub issues and pull requests. These are separate
+  from the engine and do not run on it.
+
+Workflows can live in other repositories: pass their file with `--config`.
 
 ## Layout
 
