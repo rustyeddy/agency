@@ -40,6 +40,10 @@ func TestCommandDeclarationValidation(t *testing.T) {
 		"dash enum":           {`{` + ok + `,"params":[{"name":"x","type":"string","description":"d","required":true,"enum":["-rf"]}]}`, "starts with '-'"},
 		"dash enum flag ok":   {`{` + ok + `,"params":[{"name":"x","type":"string","description":"d","flag":"--x","enum":["-a"]}]}`, ""},
 		"long max_length":     {`{` + ok + `,"params":[{"name":"x","type":"string","description":"d","required":true,"max_length":99999}]}`, "max_length"},
+		"in_repo":             {`{` + ok + `,"in_repo":true,"args":["{head}","{base}","{pr}"]}`, ""},
+		"in_repo and workdir": {`{` + ok + `,"in_repo":true,"workdir":"x"}`, "exclusive"},
+		"unknown placeholder": {`{` + ok + `,"in_repo":true,"args":["{token}"]}`, "unknown placeholder"},
+		"braces elsewhere":    {`{` + ok + `,"args":["{token}"]}`, ""},
 		"control in arg":      {`{` + ok + `,"args":["a\u0000b"]}`, "control"},
 	} {
 		t.Run(name, func(t *testing.T) {

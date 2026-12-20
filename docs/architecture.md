@@ -28,6 +28,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/service` | The application boundary for workflow use cases. It knows nothing about transports. |
 | `internal/transport` | HTTP handler over the service. Transports must not bypass the service. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
+| `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). |
 | `internal/tool` | The command tool: executable resolution, environment, process handling and output limits. |
 | `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. Provider `openrouter` reuses `llm/claude` against OpenRouter's Anthropic-format endpoint, with bearer authentication and its provider, cost and BYOK response fields; the direct Claude provider ignores those fields. |
 | `internal/journal` | Append-only journal behind a narrow `Journal` interface, currently immutable JSON files. See [journal.md](journal.md). |
@@ -127,6 +128,7 @@ validated as an artifact exactly as before.
 | `max_output_bytes` | Per stream (stdout, stderr), default 65536, at most 1 MiB. |
 | `env` | Names of environment variables to pass through. |
 | `workdir` | Relative to the configuration file; defaults to the configuration file's directory. |
+| `in_repo` | Run in the target repository given with `--repo` instead (exclusive with `workdir`); fixed `args` may use `{base}`, `{head}` and `{pr}`. See [sdlc.md](sdlc.md). Without it a tool never sees `--repo`. |
 
 A param has `name` (lowercase), `type` (`string`, `integer` or `boolean`),
 `description`, `required`, and for strings `enum`, an anchored `pattern`

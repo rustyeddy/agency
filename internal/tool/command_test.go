@@ -25,7 +25,7 @@ func sh(t *testing.T, script string, mod func(*workflow.CommandSpec)) workflow.T
 	if mod != nil {
 		mod(spec)
 	}
-	c, err := newCommand(spec, func(n string) (string, bool) { v, ok := map[string]string{"LISTED": "yes"}[n]; return v, ok })
+	c, err := newCommand(spec, func(n string) (string, bool) { v, ok := map[string]string{"LISTED": "yes"}[n]; return v, ok }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

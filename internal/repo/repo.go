@@ -1,0 +1,194 @@
+// Package repo points a run at a local checkout: it identifies the repository,
+// reads its settings and instruction files from the base commit (never from the
+// working tree), resolves the pull request being reviewed, and checks the
+// result when the run ends. Nothing here writes to the checkout or to GitHub.
+//
+// All reads go through git objects at pinned commits, so they cannot leave the
+// repository (a symlink is a blob holding its target, never followed) and do
+// not touch the working tree or index. Git and gh run without a shell, with a
+// fixed environment that disables the repository's configured programs.
+package repo
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// Repo is a local git checkout, identified by its root and its origin remote.
+type Repo struct {
+	Root   string // Absolute, symlinks resolved.
+	Remote string // origin as host/owner/repo, without credentials.
+}
+
+// Open resolves path to the root of an existing git checkout with an origin
+// remote. It fails when path is a subdirectory, not a checkout, or has no
+// usable origin; it never creates or changes anything.
+func Open(ctx context.Context, path string) (*Repo, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("--repo: a path is required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, fmt.Errorf("--repo %s: %w", path, err)
+	}
+	if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("--repo %s: not a directory", path)
+	}
+	r := &Repo{Root: root}
+	top, err := r.git(ctx, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, fmt.Errorf("--repo %s: not a git checkout: %w", path, err)
+	}
+	if real, err := filepath.EvalSymlinks(top); err != nil || real != root {
+		return nil, fmt.Errorf("--repo %s: not the top of its checkout (%s); name that directory", path, top)
+	}
+	raw, err := r.git(ctx, "remote", "get-url", "origin")
+	if err != nil {
+		return nil, fmt.Errorf("--repo %s: the checkout needs an origin remote: %w", path, err)
+	}
+	if r.Remote, err = NormalizeRemote(raw); err != nil {
+		return nil, fmt.Errorf("--repo %s: %w", path, err)
+	}
+	return r, nil
+}
+
+var scpLike = regexp.MustCompile(`^(?:[^@/\s]+@)?([^:/\s]+):(.+)$`)
+
+// NormalizeRemote turns a remote URL into host/owner/repo: no scheme, user,
+// password, port or .git suffix, so a token embedded in the URL is never kept.
+func NormalizeRemote(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	var host, p string
+	if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+		host, p = u.Hostname(), u.Path
+	} else if m := scpLike.FindStringSubmatch(raw); m != nil && !strings.Contains(raw, "://") {
+		host, p = m[1], m[2]
+	}
+	p = strings.TrimSuffix(strings.Trim(p, "/"), ".git")
+	parts := strings.Split(p, "/")
+	if host == "" || len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", errors.New("origin must be a hosted remote of the form host/owner/repo")
+	}
+	return strings.ToLower(host) + "/" + p, nil
+}
+
+// gitEnv is the whole environment of every git and gh process this program
+// starts for a repository, apart from the variables a tool declaration lists.
+// It reads no user or system git configuration, never prompts, takes no
+// optional locks, and turns off the repository's own fsmonitor and pager.
+func gitEnv() []string {
+	return []string{
+		"LC_ALL=C", "PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
+		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=core.fsmonitor", "GIT_CONFIG_VALUE_0=false",
+		"GIT_CONFIG_KEY_1=core.pager", "GIT_CONFIG_VALUE_1=cat",
+	}
+}
+
+func (r *Repo) git(ctx context.Context, args ...string) (string, error) {
+	out, err := r.gitRaw(ctx, args...)
+	return strings.TrimSpace(out), err
+}
+
+func (r *Repo) gitRaw(ctx context.Context, args ...string) (string, error) {
+	return run(ctx, r.Root, "git", gitEnv(), args...)
+}
+
+func run(ctx context.Context, dir, exe string, env []string, args ...string) (string, error) {
+	var out, errb bytes.Buffer
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, &out, &errb
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return "", fmt.Errorf("%s %s: %s", exe, args[0], firstLine(msg))
+		}
+		return "", fmt.Errorf("%s %s: %w", exe, args[0], err)
+	}
+	return out.String(), nil
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return line
+}
+
+var branchName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+
+// commit resolves the remote-tracking branch origin/<branch> to a commit.
+func (r *Repo) branchCommit(ctx context.Context, branch string) (string, error) {
+	if !branchName.MatchString(branch) || strings.Contains(branch, "..") {
+		return "", fmt.Errorf("invalid branch name %q", branch)
+	}
+	sha, err := r.git(ctx, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch+"^{commit}")
+	if err != nil || sha == "" {
+		return "", fmt.Errorf("the checkout has no origin/%s; fetch it (this program never fetches) or pass --base", branch)
+	}
+	return sha, nil
+}
+
+// defaultBranch is the branch origin/HEAD names, or main.
+func (r *Repo) defaultBranch(ctx context.Context) string {
+	if ref, err := r.git(ctx, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		if b := strings.TrimPrefix(ref, "origin/"); b != "" && b != ref {
+			return b
+		}
+	}
+	return "main"
+}
+
+var hexSHA = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// hasCommit reports whether sha is a commit in the object database.
+func (r *Repo) hasCommit(ctx context.Context, sha string) bool {
+	if !hexSHA.MatchString(sha) {
+		return false
+	}
+	_, err := r.git(ctx, "cat-file", "-e", sha+"^{commit}")
+	return err == nil
+}
+
+// cleanPath checks a repository-relative path taken from a settings file.
+func cleanPath(p string) error {
+	switch {
+	case p == "" || len(p) > 256 || strings.ContainsFunc(p, func(c rune) bool { return c < ' ' || c == 0x7f }):
+		return fmt.Errorf("path %q is empty, too long or has control characters", p)
+	case filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "-"):
+		return fmt.Errorf("path %q must be relative to the repository root", p)
+	case filepath.ToSlash(filepath.Clean(p)) != p || p == "." || strings.HasPrefix(p, "../"):
+		return fmt.Errorf("path %q must be clean and inside the repository (no .., ./ or //)", p)
+	}
+	return nil
+}
+
+// insideRepo reports whether dir, which may not exist yet, is inside the
+// checkout once symlinks are resolved. The journal must not be.
+func (r *Repo) insideRepo(dir string) (bool, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false, err
+	}
+	rest := ""
+	for {
+		real, err := filepath.EvalSymlinks(abs)
+		if err == nil {
+			rel, err := filepath.Rel(r.Root, filepath.Join(real, rest))
+			return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)), err
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(abs) == abs {
+			return false, err
+		}
+		rest, abs = filepath.Join(filepath.Base(abs), rest), filepath.Dir(abs)
+	}
+}

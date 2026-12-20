@@ -53,7 +53,19 @@ type CommandSpec struct {
 	// the configuration file, and the default is the configuration file's
 	// directory.
 	WorkDir string `json:"workdir,omitempty"`
+	// InRepo makes the command run in the target repository named with
+	// `agency run --repo`, instead of WorkDir (the two are exclusive). Fixed
+	// Args may use the placeholders in RepoPlaceholders. A configuration with
+	// such a tool cannot run without --repo.
+	InRepo bool `json:"in_repo,omitempty"`
 }
+
+// RepoPlaceholders are the values an in_repo tool's fixed Args may name, such
+// as {head}: the pinned commits and pull request number of the run, which the
+// model cannot change.
+var RepoPlaceholders = []string{"base", "head", "pr"}
+
+var placeholder = regexp.MustCompile(`\{[^{}]*\}`)
 
 // Param is an argument the model may supply. With Flag it becomes the single
 // argv element Flag=value (a boolean becomes Flag alone, when true); without,
@@ -107,9 +119,18 @@ func (c *CommandSpec) validate(id string) error {
 	case !cleanString(c.WorkDir):
 		return fmt.Errorf("%s: workdir must not contain control characters", where)
 	}
+	if c.InRepo && c.WorkDir != "" {
+		return fmt.Errorf("%s: in_repo and workdir are exclusive", where)
+	}
 	for _, a := range c.Args {
 		if !cleanString(a) {
 			return fmt.Errorf("%s: fixed args must not contain control characters", where)
+		}
+		for _, m := range placeholder.FindAllString(a, -1) {
+			// Braces mean nothing to other tools, so only in_repo ones are checked.
+			if c.InRepo && !slices.Contains(RepoPlaceholders, m[1:len(m)-1]) {
+				return fmt.Errorf("%s: arg %q: unknown placeholder %s (want one of %v)", where, a, m, RepoPlaceholders)
+			}
 		}
 	}
 	seenEnv := map[string]bool{}
@@ -308,6 +329,8 @@ func (c *CommandSpec) resolve(base string) {
 		c.Executable = filepath.Join(base, c.Executable)
 	}
 	switch {
+	case c.InRepo:
+		// The directory comes from --repo when the tools are built.
 	case c.WorkDir == "":
 		c.WorkDir = base
 	case !filepath.IsAbs(c.WorkDir):
