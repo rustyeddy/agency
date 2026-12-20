@@ -326,3 +326,44 @@ func TestMissingToolExecutableOnlyMattersWhenRunningModels(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestMetricsCommandReadsDryRunJournal(t *testing.T) {
+	path, err := filepath.Abs("../../examples/document-review/workflow.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "journal")
+	var out, errOut bytes.Buffer
+	if err := execute(context.Background(), []string{"run", "--config", path, "--journal", dir}, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--json"}, {"--format", "json", "--by", "workflow"}} {
+		out.Reset()
+		if err := execute(context.Background(), append([]string{"metrics", "--journal", dir}, args...), &out, &errOut); err != nil {
+			t.Fatal(err)
+		}
+		var rep struct {
+			Totals struct{ Runs, Attempts int }
+		}
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.Totals.Runs != 1 || rep.Totals.Attempts != 0 {
+			t.Fatalf("%v: %v %s", args, err, out.String())
+		}
+	}
+	out.Reset()
+	if err := execute(context.Background(), []string{"metrics", "--journal", dir}, &out, &errOut); err != nil || !strings.Contains(out.String(), "WALL TIME") {
+		t.Fatalf("table: %v %s", err, out.String())
+	}
+	// A missing journal is an error and is not created.
+	missing := filepath.Join(t.TempDir(), "none")
+	if err := execute(context.Background(), []string{"metrics", "--journal", missing}, &out, &errOut); err == nil {
+		t.Fatal("missing journal accepted")
+	}
+	if _, err := os.Stat(missing); err == nil {
+		t.Fatal("metrics created the journal")
+	}
+	for _, bad := range [][]string{{}, {"--journal", dir, "--format", "xml"}, {"--journal", dir, "--since", "yesterday"}, {"--journal", dir, "--by", "x"}} {
+		if err := execute(context.Background(), append([]string{"metrics"}, bad...), &out, &errOut); err == nil {
+			t.Fatalf("%v accepted", bad)
+		}
+	}
+}

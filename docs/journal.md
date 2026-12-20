@@ -155,3 +155,24 @@ globally unique. Files are indented JSON, safe to read and diff but not to edit.
 engine before it was moved into this repository. `compat_test.go` opens a copy
 and reads every run and step record, so a change that breaks reading existing
 journals fails the tests.
+
+## Reading a journal: `agency metrics`
+
+`agency metrics --journal DIR` summarizes a journal without writing, locking or
+creating anything (a missing directory is an error). Group with
+`--by run|workflow|agent|role|model|served`; filter with `--run ID`, `--since`
+and `--until` (UTC dates, inclusive, by the run's start); `--json` (or
+`--format json`) prints JSON.
+
+It reads the latest revision of each record, so revisions and `revisions/` links
+never count twice. Every attempt counts, failed, retried and refused ones
+included: `ATTEMPTS` are provider attempts, `CALLS` are logical calls (first
+attempts) and `RETRIES` are the rest. A figure is shown with its coverage, as in
+`162 (5/8)`: the sum covers the 5 of 8 attempts that recorded it, and unknown
+values are left out, never added as 0. In records without `usage_reported`, a
+zero count or cost is read as unknown. The estimate (`cost_usd`, from the prices
+configured at the time) and the provider-reported cost (with its unit) stay in
+separate columns and are never mixed or repriced. Model and tool time are sums
+of recorded call timestamps and can overlap; wall time is a finished run's start
+to finish, and an unfinished run is counted as such with no duration. Prompts,
+outputs, tool arguments and errors are never printed.
