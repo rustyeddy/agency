@@ -81,7 +81,7 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 		return llm.Response{}, err
 	}
 	if err := decoded.Err(provider); err != nil {
-		return llm.Response{}, err
+		return llm.Refused(decoded.Usage, err)
 	}
 	var blocks []struct {
 		Type  string          `json:"type"`
@@ -92,7 +92,7 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	}
 	if len(decoded.Content) > 0 {
 		if err := json.Unmarshal(decoded.Content, &blocks); err != nil {
-			return llm.Response{}, fmt.Errorf("claude: decode content: %w", err)
+			return llm.Refused(decoded.Usage, fmt.Errorf("claude: decode content: %w", err))
 		}
 	}
 	var parts []string
@@ -111,20 +111,20 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	switch decoded.StopReason {
 	case "end_turn", "stop_sequence":
 		if len(calls) > 0 {
-			return llm.Response{}, errors.New("claude: tool_use block in a response that did not stop for tool use")
+			return llm.Refused(decoded.Usage, errors.New("claude: tool_use block in a response that did not stop for tool use"))
 		}
 	case "tool_use":
 		if len(calls) == 0 {
-			return llm.Response{}, errors.New("claude: stop_reason tool_use without a tool_use block")
+			return llm.Refused(decoded.Usage, errors.New("claude: stop_reason tool_use without a tool_use block"))
 		}
 		if err := llm.CheckCalls(provider, calls); err != nil {
-			return llm.Response{}, err
+			return llm.Refused(decoded.Usage, err)
 		}
 		return llm.Response{Calls: calls, State: decoded.Content, Usage: decoded.Usage}, nil
 	case "":
-		return llm.Response{}, errors.New("claude: response missing stop_reason")
+		return llm.Refused(decoded.Usage, errors.New("claude: response missing stop_reason"))
 	default:
-		return llm.Response{}, fmt.Errorf("claude: incomplete response: stop_reason %q", decoded.StopReason)
+		return llm.Refused(decoded.Usage, fmt.Errorf("claude: incomplete response: stop_reason %q", decoded.StopReason))
 	}
 	return llm.TextResponse(provider, "text", parts, decoded.Usage)
 }

@@ -90,7 +90,7 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 		return llm.Response{}, err
 	}
 	if err := decoded.Err(provider); err != nil {
-		return llm.Response{}, err
+		return llm.Refused(decoded.Usage, err)
 	}
 	// Fail closed: only a completed response is a finished answer.
 	if decoded.Status != "completed" {
@@ -99,9 +99,9 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 			reason += ": " + decoded.IncompleteDetails.Reason
 		}
 		if reason == "" {
-			return llm.Response{}, errors.New("openai: response missing status")
+			return llm.Refused(decoded.Usage, errors.New("openai: response missing status"))
 		}
-		return llm.Response{}, fmt.Errorf("openai: incomplete response: status %s", reason)
+		return llm.Refused(decoded.Usage, fmt.Errorf("openai: incomplete response: status %s", reason))
 	}
 	var items []struct {
 		Type      string `json:"type"`
@@ -115,7 +115,7 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	}
 	if len(decoded.Output) > 0 {
 		if err := json.Unmarshal(decoded.Output, &items); err != nil {
-			return llm.Response{}, fmt.Errorf("openai: decode output: %w", err)
+			return llm.Refused(decoded.Usage, fmt.Errorf("openai: decode output: %w", err))
 		}
 	}
 	var parts []string
@@ -136,7 +136,7 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 	}
 	if len(calls) > 0 {
 		if err := llm.CheckCalls(provider, calls); err != nil {
-			return llm.Response{}, err
+			return llm.Refused(decoded.Usage, err)
 		}
 		return llm.Response{Calls: calls, State: decoded.Output, Usage: decoded.Usage}, nil
 	}
