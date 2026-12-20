@@ -262,9 +262,13 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		}
 		started := time.Now().UTC()
 		res, err := r.attempt(ctx, e, req)
-		var cost float64
-		if err == nil {
-			cost, err = r.record(task, e, res.Usage, attempt)
+		// Usage the provider reported is billed whether or not the response
+		// was accepted, so it counts once here and the error stays as is.
+		var cost *float64
+		if res.Usage.Reported() {
+			cost = r.record(task, e, res.Usage, attempt)
+		} else if err == nil {
+			err = ErrNoUsage
 		}
 		if jerr := r.journalCall(task, e, n, attempt, started, res.Usage, cost, err); jerr != nil {
 			return llm.Response{}, n, errors.Join(err, jerr)
@@ -321,47 +325,58 @@ func (r *Runtime) reserve(runID string) (call int, err error) {
 	return l.calls, nil
 }
 
-// record adds a completed call's usage to the run and logs it. A response with
-// no usage fails closed.
-func (r *Runtime) record(task workflow.Task, e entry, u llm.Usage, attempt int) (float64, error) {
-	if u.Total() == 0 {
-		return 0, ErrNoUsage
+// record adds a call's reported usage to the run and logs it. It returns the
+// call's cost, or nil when the role's prices do not cover the tokens used.
+func (r *Runtime) record(task workflow.Task, e entry, u llm.Usage, attempt int) *float64 {
+	var cost *float64
+	if (u.InputTokens == 0 || e.llm.InputUSDPerMTok > 0) && (u.OutputTokens == 0 || e.llm.OutputUSDPerMTok > 0) {
+		c := (float64(u.InputTokens)*e.llm.InputUSDPerMTok + float64(u.OutputTokens)*e.llm.OutputUSDPerMTok) / tokensPerMillion
+		cost = &c
 	}
-	cost := (float64(u.InputTokens)*e.llm.InputUSDPerMTok + float64(u.OutputTokens)*e.llm.OutputUSDPerMTok) / tokensPerMillion
 	r.mu.Lock()
 	l := r.ledgerLocked(task.RunID)
 	l.tokens += u.Total()
-	l.costUSD += cost
+	if cost != nil {
+		l.costUSD += *cost
+	}
 	calls, tokens, total := l.calls, l.tokens, l.costUSD
 	r.mu.Unlock()
+	var logged any = "unknown"
+	if cost != nil {
+		logged = *cost
+	}
 	slog.Info("model call", "run", task.RunID, "agent", task.Agent.ID, "attempt", attempt+1,
-		"input_tokens", u.InputTokens, "output_tokens", u.OutputTokens, "cost_usd", cost,
+		"input_tokens", u.InputTokens, "output_tokens", u.OutputTokens, "cost_usd", logged,
 		"run_calls", calls, "run_tokens", tokens, "run_cost_usd", total)
-	return cost, nil
+	return cost
 }
 
 // journalCall records one model call attempt, whether it succeeded or not.
-func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, started time.Time, u llm.Usage, cost float64, callErr error) error {
+func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, started time.Time, u llm.Usage, cost *float64, callErr error) error {
 	if r.Journal == nil {
 		return nil
 	}
 	p := struct {
-		RunID        string    `json:"run_id"`
-		AgentID      string    `json:"agent_id"`
-		Role         string    `json:"role"`
-		Provider     string    `json:"provider"`
-		Model        string    `json:"model"`
-		Call         int       `json:"call"`    // Nth call of the run.
-		Attempt      int       `json:"attempt"` // 1-based attempt within the logical call.
-		Status       string    `json:"status"`  // ok or error.
-		Error        string    `json:"error,omitempty"`
-		InputTokens  int       `json:"input_tokens"`
-		OutputTokens int       `json:"output_tokens"`
-		CostUSD      float64   `json:"cost_usd"`
-		StartedAt    time.Time `json:"started_at"`
-		FinishedAt   time.Time `json:"finished_at"`
+		RunID         string    `json:"run_id"`
+		AgentID       string    `json:"agent_id"`
+		Role          string    `json:"role"`
+		Provider      string    `json:"provider"`
+		Model         string    `json:"model"`
+		Call          int       `json:"call"`    // Nth call of the run.
+		Attempt       int       `json:"attempt"` // 1-based attempt within the logical call.
+		Status        string    `json:"status"`  // ok or error.
+		Error         string    `json:"error,omitempty"`
+		UsageReported bool      `json:"usage_reported"`
+		InputTokens   *int      `json:"input_tokens,omitempty"`
+		OutputTokens  *int      `json:"output_tokens,omitempty"`
+		CostUSD       *float64  `json:"cost_usd,omitempty"`
+		StartedAt     time.Time `json:"started_at"`
+		FinishedAt    time.Time `json:"finished_at"`
 	}{task.RunID, task.Agent.ID, task.Agent.Role, e.llm.Provider, e.llm.Model, call, attempt + 1, "ok", "",
-		u.InputTokens, u.OutputTokens, cost, started, time.Now().UTC()}
+		u.Reported(), nil, nil, cost, started, time.Now().UTC()}
+	if p.UsageReported {
+		p.InputTokens, p.OutputTokens = &u.InputTokens, &u.OutputTokens
+	}
 	if callErr != nil {
 		p.Status, p.Error = "error", callErr.Error()
 	}

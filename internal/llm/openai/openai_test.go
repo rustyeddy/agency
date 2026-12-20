@@ -88,3 +88,32 @@ func TestRequiresKeyAndModel(t *testing.T) {
 		t.Fatal("expected error for missing model")
 	}
 }
+
+// A response that was decoded but refused is still billed, so its usage comes
+// back with the error; a refusal without usage returns none.
+func TestRunReturnsUsageOfRefusedResponses(t *testing.T) {
+	use := `"usage":{"input_tokens":11,"output_tokens":7}`
+	out := `"output":[{"content":[{"type":"output_text","text":"partial"}]}]`
+	for name, body := range map[string]string{
+		"incomplete":     `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},` + use + `,` + out + `}`,
+		"failed":         `{"status":"failed",` + use + `,` + out + `}`,
+		"missing status": `{` + use + `,` + out + `}`,
+		"no text":        `{"status":"completed",` + use + `,"output":[{"content":[{"type":"refusal","text":"no"}]}]}`,
+		"bad tool call":  `{"status":"completed",` + use + `,"output":[{"type":"function_call","call_id":"","name":"x","arguments":"{}"}]}`,
+		"bad output":     `{"status":"completed",` + use + `,"output":{}}`,
+		"api error":      `{"error":{"message":"overloaded"},` + use + `}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := serve(t, 200, body, nil).Run(context.Background(), llm.Request{Prompt: "test"})
+			if err == nil || got.Text != "" || got.Calls != nil || got.Usage != (llm.Usage{InputTokens: 11, OutputTokens: 7}) {
+				t.Fatalf("got %+v, %v", got, err)
+			}
+		})
+	}
+	t.Run("without usage", func(t *testing.T) {
+		got, err := serve(t, 200, `{"status":"incomplete",`+out+`}`, nil).Run(context.Background(), llm.Request{Prompt: "test"})
+		if err == nil || got.Usage.Reported() {
+			t.Fatalf("got %+v, %v", got, err)
+		}
+	})
+}

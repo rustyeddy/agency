@@ -552,3 +552,120 @@ func TestInstructionsAndPromptUseTheConfiguredText(t *testing.T) {
 		t.Errorf("prompt without context: %q", got)
 	}
 }
+
+// cutOff is an agent whose every response is refused after being billed.
+func cutOff(err error) *fakeAgent {
+	return &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
+		return llm.Response{Usage: llm.Usage{InputTokens: 100, OutputTokens: 50}}, err
+	}}
+}
+
+func TestRefusedResponseUsageCountsAgainstLimits(t *testing.T) {
+	cause := errors.New("claude: incomplete response: stop_reason \"max_tokens\"")
+	a := cutOff(cause)
+	e := ent(a)
+	e.retries = 2
+	e.llm = workflow.LLM{InputUSDPerMTok: 1000, OutputUSDPerMTok: 1000} // $0.15 per call.
+	r := newRT(map[string]entry{"R": e})
+	r.limits.MaxCostUSDPerRun = 0.0002
+	// The first agent fails with its own error, not retried, and is billed.
+	if _, err := r.Execute(context.Background(), task("R"), nil); err != cause || len(a.reqs) != 1 {
+		t.Fatalf("calls=%d err=%v", len(a.reqs), err)
+	}
+	if l := r.ledgers["run1"]; l.tokens != 150 || l.costUSD < 0.1499 || l.costUSD > 0.1501 {
+		t.Fatalf("ledger = %+v", *l)
+	}
+	// Another agent in the same run is stopped by the cost limit.
+	if _, err := r.Execute(context.Background(), task("R"), nil); !errors.Is(err, ErrBudgetExceeded) || len(a.reqs) != 1 {
+		t.Fatalf("calls=%d err=%v", len(a.reqs), err)
+	}
+}
+
+func TestRetriedRefusalsAreEachCountedOnce(t *testing.T) {
+	calls := 0
+	a := &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
+		calls++
+		u := llm.Usage{InputTokens: 100, OutputTokens: 50}
+		if calls == 1 {
+			return llm.Response{Usage: u}, &llm.StatusError{Status: 503}
+		}
+		return llm.Response{Text: goodJSON, Usage: u}, nil
+	}}
+	e := ent(a)
+	e.retries = 1
+	r := newRT(map[string]entry{"R": e})
+	if _, err := r.Execute(context.Background(), task("R"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if l := r.ledgers["run1"]; l.tokens != 300 {
+		t.Fatalf("tokens = %d, want 300", l.tokens)
+	}
+}
+
+func TestJournalSaysWhetherUsageWasReported(t *testing.T) {
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(n int) map[string]any {
+		rec, err := j.Latest("model_call", fmt.Sprintf("run1/analyst/call-%d", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rec.Payload, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	cause := errors.New("incomplete")
+	for i, tc := range []struct {
+		name  string
+		agent llm.Agent
+		price workflow.LLM
+		want  map[string]any
+	}{
+		{"refused with usage", cutOff(cause), workflow.LLM{InputUSDPerMTok: 1000, OutputUSDPerMTok: 1000},
+			map[string]any{"status": "error", "usage_reported": true, "input_tokens": 100.0, "output_tokens": 50.0, "cost_usd": 0.15}},
+		{"refused without usage", flaky(1, cause), workflow.LLM{InputUSDPerMTok: 1000, OutputUSDPerMTok: 1000},
+			map[string]any{"status": "error", "usage_reported": false}},
+		{"unpriced", reply(goodJSON), workflow.LLM{},
+			map[string]any{"status": "ok", "usage_reported": true, "input_tokens": 100.0, "output_tokens": 50.0}},
+		{"ok without usage", &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
+			return llm.Response{Text: goodJSON}, nil
+		}}, workflow.LLM{}, map[string]any{"status": "error", "usage_reported": false}},
+	} {
+		e := ent(tc.agent)
+		e.llm = tc.price
+		r := newRT(map[string]entry{"R": e})
+		r.Journal = j
+		tk := task("R")
+		tk.RunID = "run1"
+		tk.Agent.ID = "analyst"
+		// Distinct call numbers: pre-consume the run's call counter.
+		r.ledgerLocked("run1").calls = i
+		_, _ = r.Execute(context.Background(), tk, nil)
+		got := read(i + 1)
+		for k, v := range tc.want {
+			if f, ok := v.(float64); ok && k == "cost_usd" {
+				if g, _ := got[k].(float64); g < f-0.0001 || g > f+0.0001 {
+					t.Errorf("%s: %s = %v", tc.name, k, got[k])
+				}
+			} else if got[k] != v {
+				t.Errorf("%s: %s = %v, want %v", tc.name, k, got[k], v)
+			}
+		}
+		if tc.want["usage_reported"] == false || tc.name == "unpriced" {
+			if _, has := got["cost_usd"]; has && tc.name != "refused with usage" {
+				t.Errorf("%s: cost_usd present: %v", tc.name, got)
+			}
+		}
+		if tc.want["usage_reported"] == false {
+			for _, k := range []string{"input_tokens", "output_tokens"} {
+				if _, has := got[k]; has {
+					t.Errorf("%s: %s present: %v", tc.name, k, got)
+				}
+			}
+		}
+	}
+}

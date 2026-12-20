@@ -92,3 +92,36 @@ func TestRequiresKeyAndModel(t *testing.T) {
 		t.Fatal("expected error for missing model")
 	}
 }
+
+// A response that was decoded but refused is still billed, so its usage comes
+// back with the error; a refusal without usage returns none.
+func TestRunReturnsUsageOfRefusedResponses(t *testing.T) {
+	use := `"usage":{"input_tokens":11,"output_tokens":7}`
+	text := `"content":[{"type":"text","text":"partial"}]`
+	tool := `"content":[{"type":"tool_use","id":"","name":"x","input":{}}]`
+	for name, body := range map[string]string{
+		"max_tokens":    `{"stop_reason":"max_tokens",` + use + `,` + text + `}`,
+		"refusal":       `{"stop_reason":"refusal",` + use + `,` + text + `}`,
+		"pause":         `{"stop_reason":"pause_turn",` + use + `,` + text + `}`,
+		"missing":       `{` + use + `,` + text + `}`,
+		"no text":       `{"stop_reason":"end_turn",` + use + `,"content":[]}`,
+		"bad tool call": `{"stop_reason":"tool_use",` + use + `,` + tool + `}`,
+		"no tool block": `{"stop_reason":"tool_use",` + use + `,` + text + `}`,
+		"stray tool":    `{"stop_reason":"end_turn",` + use + `,"content":[{"type":"tool_use","id":"a","name":"x","input":{}}]}`,
+		"bad content":   `{"stop_reason":"end_turn",` + use + `,"content":{}}`,
+		"api error":     `{"error":{"message":"overloaded"},` + use + `}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := serve(t, 200, body, nil).Run(context.Background(), llm.Request{Prompt: "test"})
+			if err == nil || got.Text != "" || got.Calls != nil || got.Usage != (llm.Usage{InputTokens: 11, OutputTokens: 7}) {
+				t.Fatalf("got %+v, %v", got, err)
+			}
+		})
+	}
+	t.Run("without usage", func(t *testing.T) {
+		got, err := serve(t, 200, `{"stop_reason":"max_tokens",`+text+`}`, nil).Run(context.Background(), llm.Request{Prompt: "test"})
+		if err == nil || got.Usage.Reported() {
+			t.Fatalf("got %+v, %v", got, err)
+		}
+	})
+}

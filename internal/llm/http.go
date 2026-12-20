@@ -97,10 +97,14 @@ func Retryable(err error) bool {
 	return errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+// Refused returns err with the usage of a response that was decoded but not
+// accepted, so the caller can still count what the provider billed.
+func Refused(u Usage, err error) (Response, error) { return Response{Usage: u}, err }
+
 // TextResponse joins text parts into a Response, or fails if there are none.
 func TextResponse(provider, kind string, parts []string, usage Usage) (Response, error) {
 	if len(parts) == 0 {
-		return Response{}, errors.New(provider + ": response has no " + kind)
+		return Response{Usage: usage}, errors.New(provider + ": response has no " + kind)
 	}
 	return Response{Text: strings.Join(parts, "\n"), Usage: usage}, nil
 }

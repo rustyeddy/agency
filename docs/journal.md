@@ -48,8 +48,24 @@ revision, and old revisions are never rewritten.
   the agent was given.
 - `model_call`, ID `<run id>/<agent id>/call-<n>`: one per provider attempt,
   written by the model runtime. The payload has the provider, model, call and
-  attempt numbers, `status` (`ok` or `error`), `error`, token counts and
-  `cost_usd`.
+  attempt numbers, `status` (`ok` or `error`), `error`, `usage_reported`, and
+  `input_tokens`, `output_tokens` and `cost_usd` when known.
+
+  `usage_reported` is `true` when the provider reported token usage for the
+  attempt, including a response `agency` refused (cut off, refusal, pause,
+  invalid tool calls, no text): that usage is billed, counts against the run's
+  limits, and is recorded with `status: error`. It is `false` for a connection
+  failure, timeout, HTTP error or response with no usage; the token counts and
+  `cost_usd` are then omitted, meaning unknown, not zero. `cost_usd` is also
+  omitted when the role's `input_usd_per_mtok` and `output_usd_per_mtok` do not
+  cover the tokens used. A successful response with no usage still fails
+  (`status: error`, `usage_reported: false`). When usage is reported, a count of
+  0 is a real 0.
+
+  Records written before `usage_reported` existed have no such field and
+  always carry `input_tokens`, `output_tokens` and `cost_usd`. Read their zeros
+  as "zero or unknown": a failed call recorded 0 even when the provider had
+  billed for it. The change is additive, so `schema_version` stays 1.
 
 - `tool_call`, ID `<run id>/<agent id>/tool-<n>`: one per tool call the model
   requested, written by the model runtime after the call, whether it ran or

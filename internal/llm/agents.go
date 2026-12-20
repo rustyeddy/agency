@@ -52,7 +52,9 @@ type Round struct {
 }
 
 // Response is a final answer (Text) or a request for tools (Calls and State);
-// never both. Incomplete output is an error, not a Response.
+// never both. Incomplete output is an error, not a Response. A response the
+// adapter decoded but refused returns only Usage with its error, because the
+// provider bills for it.
 type Response struct {
 	Text  string
 	Calls []ToolCall
@@ -68,3 +70,6 @@ type Usage struct {
 
 // Total returns input plus output tokens.
 func (u Usage) Total() int { return u.InputTokens + u.OutputTokens }
+
+// Reported reports whether the provider reported any token usage.
+func (u Usage) Reported() bool { return u.Total() > 0 }
