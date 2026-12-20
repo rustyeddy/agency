@@ -61,8 +61,8 @@ provider is refused). `model` is an OpenRouter slug:
   "provider": "openrouter",
   "model": "anthropic/claude-sonnet-5.5",
   "max_tokens": 4096,
-  "input_usd_per_mtok": 3,
-  "output_usd_per_mtok": 15
+  "input_usd_per_mtok": 2,
+  "output_usd_per_mtok": 10
 }
 ```
 
