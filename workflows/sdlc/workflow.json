@@ -7,8 +7,8 @@
     "model": "claude-sonnet-5-5",
     "max_tokens": 8192,
     "timeout_seconds": 180,
-    "input_usd_per_mtok": 3,
-    "output_usd_per_mtok": 15
+    "input_usd_per_mtok": 2,
+    "output_usd_per_mtok": 10
   },
   "limits": {
     "max_calls_per_run": 30,
