@@ -21,7 +21,7 @@ Workflows can live in other repositories: pass their file with `--config`.
 | --- | --- |
 | `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `version`. |
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
-| `internal/{model,llm,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
+| `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
 | `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md) and [plan and review](docs/sdlc.md). |
@@ -45,7 +45,7 @@ build/agency version
 it exercises the orchestration and makes no model calls. `run --runtime model`
 calls the LLMs named in the configuration, which costs money. It needs a
 journal (`journal_dir` in the configuration or `--journal`) and
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY`. `serve` always uses the dry-run
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the API providers (the `codex` and `claude-code` plan providers use the CLIs' own logins). `serve` always uses the dry-run
 runtime and has no authentication, so keep it on a loopback address.
 
 ### OpenRouter
@@ -76,6 +76,100 @@ confirmed against a real call). No `HTTP-Referer` or `X-Title` header is sent,
 so nothing identifies you or your app to OpenRouter beyond the key. The journal
 records the model and provider that answered and the reported cost; see
 [docs/journal.md](docs/journal.md).
+
+### Plan providers: Codex and Claude Code
+
+`"provider": "codex"` and `"provider": "claude-code"` run a role through the
+official CLIs (`codex`, `claude`), which must be on `PATH` and signed in with a
+subscription plan. They are billed to the plan's included usage, not per token:
+no API key, no prices and no `max_tokens` are accepted for them, and their calls
+never count against `limits.max_cost_usd_per_run`. Tokens still count against
+`max_tokens_per_run`.
+
+```json
+"roles": {
+  "Reviewer": {
+    "provider": "codex",
+    "model": "<model name>",
+    "timeout_seconds": 300,
+    "quota_switch_percent": 90,
+    "fallback": {
+      "provider": "openrouter",
+      "model": "anthropic/claude-sonnet-5.5",
+      "input_usd_per_mtok": 2,
+      "output_usd_per_mtok": 10
+    }
+  }
+}
+```
+
+`claude-code` has the same shape. `fallback` is optional, must be an API provider
+(`claude`, `openai` or `openrouter`) with its own prices, and its calls are metered and
+count against the run's dollar cap. `quota_switch_percent` defaults to 90.
+
+**How each CLI runs.** No shell, an explicit argument list, the prompt on standard
+input (never on the command line), a timeout (default 300 s), bounded output, a process
+group that is killed with the call, and a minimal environment: `PATH`, `HOME`, `USER`,
+`LOGNAME`, locale and temp-dir variables, `XDG_*`, the CLI's own config directory
+(`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), TLS (`SSL_CERT_*`) and proxy variables, and nothing
+else. API credentials (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, endpoint overrides and the like) are
+never passed on, so a CLI can only use the plan login it holds itself. The working
+directory is the pinned repository with `--repo`, otherwise an empty temporary
+directory that is removed afterwards. agency never reads a credential file.
+
+- **codex:** `codex exec -m MODEL -s read-only --ephemeral --skip-git-repo-check
+  --ignore-user-config --ignore-rules --json -`. The read-only sandbox stops shell
+  commands from writing. Codex's own web search follows its defaults; agency does
+  not change it.
+- **claude-code:** `claude -p --output-format stream-json --verbose --restricted
+  --tools=Read,Grep,Glob --allowedTools=Read,Grep,Glob --permission-mode dontAsk
+  --no-session-persistence --disable-slash-commands --strict-mcp-config`: read and
+  search tools only, no Bash, edits, web or MCP, and user settings ignored. A run whose
+  init message lists any other tool is refused.
+
+These CLIs run their own tools, not agency's: a role with `tools` cannot use a plan
+provider, and configuration validation refuses it.
+
+**Plan billing is checked, not assumed.** Before the first Claude Code call agency
+asks `claude auth status --json` (no model call; it keeps only `loggedIn`,
+`authMethod` and `apiProvider`) and refuses anything but a claude.ai subscription
+login, and it refuses a result whose init message names an API key source. What
+cannot be confirmed: that the CLI's `apiKeySource` values mean what its documentation
+says, and that Claude Code never bills usage credits ("extra usage") beyond the plan;
+`total_cost_usd` is a client-side estimate, recorded as `notional_cost_usd` and never
+counted as a charge.
+
+**Quota and fallback.** Before each call on a plan provider agency reads the quota
+(no model call) and then:
+
+| Quota | Result |
+| --- | --- |
+| any window at or above `quota_switch_percent`, or the plan says its limit is reached | the fallback serves the call; without a fallback, a reached limit fails the call and a high percentage still uses the plan |
+| below the threshold | the plan serves the call |
+| cannot be read | unknown is not "available" and not "exhausted": the plan serves the call, the journal records why there is no snapshot, and a limit error still switches |
+
+If the plan reports its limit during a call (a limit error, or for Claude Code a
+rejected rate-limit event), the call is served once by the fallback, never retried on
+the plan, and fails with the error when there is no fallback. The switch and its reason
+are journaled on the fallback call.
+
+- **codex:** the app server (`codex app-server`, experimental) answers
+  `account/rateLimits/read` with the plan's primary and secondary windows; only that
+  method and `initialize` are called. If that fails, the newest `rate_limits` object in
+  `$CODEX_HOME/sessions` (default `~/.codex/sessions`) is used when its windows have not
+  reset; agency's own runs are `--ephemeral` and write no log, so this reflects the
+  operator's interactive use. The percentage rule uses the CLI's default `codex` bucket.
+- **claude-code:** Claude Code documents no way to read plan usage ahead of a call
+  (its usage figures go only to interactive status lines). The quota is therefore unknown
+  until a call reports a rejected limit, after which the plan is skipped until the
+  reported reset time; the percentage threshold does not apply. `utilization` from the
+  stream's rate-limit events is journaled in the CLI's own, unverified unit and never
+  compared with the threshold.
+
+Quota and error recognition for the CLIs' limit messages is a phrase match over
+documented and observed wording ("usage limit", "hit your ... limit", ...); a different
+wording is a plain failure, not a switch.
 
 Agents can call tools under `--runtime model`: a tool with a `command` is a
 read-only executable the operator declares, run without a shell, with a

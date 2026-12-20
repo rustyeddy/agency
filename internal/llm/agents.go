@@ -62,6 +62,12 @@ type Response struct {
 	State  json.RawMessage
 	Usage  Usage
 	Served Served
+	// Billing is how the provider charged the call: BillingPlan for a
+	// subscription plan, empty for metered API use.
+	Billing string
+	// Quota is what the provider reported about the plan with this call, if
+	// anything.
+	Quota *Quota
 }
 
 // Served is what the provider says answered the call. It may differ from the
@@ -107,6 +113,10 @@ type Usage struct {
 	// upstream key, in which case ReportedCost may leave out the upstream
 	// provider's charge.
 	BYOK *bool `json:"byok,omitempty"`
+	// NotionalCost is a locally computed list-price figure for the tokens, not a
+	// charge: a plan call costs no dollars. It is recorded for information and
+	// never counts against a dollar limit.
+	NotionalCost *float64 `json:"notional_cost_usd,omitempty"`
 }
 
 // Total returns input plus output tokens.

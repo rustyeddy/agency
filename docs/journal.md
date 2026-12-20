@@ -114,6 +114,22 @@ revision, and old revisions are never rewritten.
   as "zero or unknown": a failed call recorded 0 even when the provider had
   billed for it. The change is additive, so `schema_version` stays 1.
 
+  **Plan billing and fallback.** A call on a subscription plan (providers `codex`
+  and `claude-code`) has `billing: "plan"`; the field is absent for metered API
+  calls and in every older record. A plan call has no `cost_usd`, no
+  `reported_cost` and counts nothing against the run's dollar cap; its tokens are
+  recorded and count against the token limit. `notional_cost_usd` is Claude
+  Code's client-side list-price estimate for the tokens: information, not a
+  charge, and never summed with costs. `quota` is the plan's usage read before
+  the call (`source`, `windows` with `used_percent`, `window_minutes` and
+  `resets_at`, `limit_reached`, and a provider `status` and `utilization` in its
+  own unit); `quota_error` says why there is none, because unknown quota is not
+  "available"; `quota_reported` is what the provider said with the call. When a
+  fallback served the call, `provider` and `model` are the fallback's and
+  `fallback_from` (`provider/model` of the plan) and `fallback_reason` say why;
+  the plan's own failed attempt, if there was one, is its own record before it.
+  All of these are additive; `schema_version` stays 1.
+
 - `tool_call`, ID `<run id>/<agent id>/tool-<n>`: one per tool call the model
   requested, written by the model runtime after the call, whether it ran or
   not. The payload has `run_id`, `agent_id`, `tool`, `model_call` (the model
@@ -160,7 +176,7 @@ journals fails the tests.
 
 `agency metrics --journal DIR` summarizes a journal without writing, locking or
 creating anything (a missing directory is an error). Group with
-`--by run|workflow|agent|role|model|served`; filter with `--run ID`, `--since`
+`--by run|workflow|agent|role|model|served|billing`; filter with `--run ID`, `--since`
 and `--until` (UTC dates, inclusive, by the run's start); `--json` (or
 `--format json`) prints JSON.
 
@@ -172,7 +188,9 @@ attempts) and `RETRIES` are the rest. A figure is shown with its coverage, as in
 values are left out, never added as 0. In records without `usage_reported`, a
 zero count or cost is read as unknown. The estimate (`cost_usd`, from the prices
 configured at the time) and the provider-reported cost (with its unit) stay in
-separate columns and are never mixed or repriced. Model and tool time are sums
+separate columns and are never mixed or repriced. `--by billing` separates `plan`
+attempts (tokens and time, no cost) from `api` ones, and the `PLAN` and `FALLBACK`
+columns count attempts billed to a plan and attempts that replaced a used-up plan. Model and tool time are sums
 of recorded call timestamps and can overlap; wall time is a finished run's start
 to finish, and an unfinished run is counted as such with no duration. Prompts,
 outputs, tool arguments and errors are never printed.

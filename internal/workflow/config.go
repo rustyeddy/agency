@@ -53,7 +53,17 @@ type LLM struct {
 	// limits.max_cost_usd_per_run is set.
 	InputUSDPerMTok  float64 `json:"input_usd_per_mtok,omitempty"`
 	OutputUSDPerMTok float64 `json:"output_usd_per_mtok,omitempty"`
+	// Fallback is used instead of a plan provider (codex, claude-code) when its
+	// quota is at QuotaSwitchPercent or the plan reports its limit reached. It
+	// must be an API provider with its own prices. Plan providers only.
+	Fallback *LLM `json:"fallback,omitempty"`
+	// QuotaSwitchPercent is the usage of any plan window at which the fallback
+	// takes over, in (0, 100]; default DefaultQuotaSwitchPercent.
+	QuotaSwitchPercent float64 `json:"quota_switch_percent,omitempty"`
 }
+
+// DefaultQuotaSwitchPercent is the plan usage at which a fallback takes over.
+const DefaultQuotaSwitchPercent = 90.0
 
 // MaxRetriesLimit caps LLM.MaxRetries.
 const MaxRetriesLimit = 5
@@ -79,7 +89,14 @@ type Limits struct {
 const DefaultMaxToolCalls = 20
 
 // Providers are the model providers roles can run on.
-var Providers = []string{"claude", "openai", "openrouter"}
+var Providers = []string{"claude", "openai", "openrouter", "codex", "claude-code"}
+
+// PlanProviders run a role through an official CLI on the operator's
+// subscription plan, not a metered API: no API key, no agency tools.
+var PlanProviders = []string{"codex", "claude-code"}
+
+// IsPlan reports whether the LLM runs on a subscription plan through a CLI.
+func (l LLM) IsPlan() bool { return slices.Contains(PlanProviders, l.Provider) }
 
 // KeyEnvs are the default API-key environment variables by provider.
 var KeyEnvs = map[string]string{"openai": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
@@ -103,7 +120,40 @@ func (l LLM) validate(where string) error {
 	if l.MaxRetries != nil && (*l.MaxRetries < 0 || *l.MaxRetries > MaxRetriesLimit) {
 		return fmt.Errorf("%s: llm max_retries must be between 0 and %d", where, MaxRetriesLimit)
 	}
-	return nil
+	return l.validatePlan(where)
+}
+
+// validatePlan checks the settings that only make sense for plan providers,
+// and the fallback they may name.
+func (l LLM) validatePlan(where string) error {
+	if !l.IsPlan() {
+		if l.Fallback != nil || l.QuotaSwitchPercent != 0 {
+			return fmt.Errorf("%s: fallback and quota_switch_percent apply only to plan providers %v", where, PlanProviders)
+		}
+		return nil
+	}
+	if l.APIKeyEnv != "" || l.MaxTokens != 0 || l.InputUSDPerMTok != 0 || l.OutputUSDPerMTok != 0 {
+		return fmt.Errorf("%s: provider %s runs on a plan through its CLI: api_key_env, max_tokens and prices do not apply", where, l.Provider)
+	}
+	if l.QuotaSwitchPercent < 0 || l.QuotaSwitchPercent > 100 {
+		return fmt.Errorf("%s: quota_switch_percent must be in (0, 100]", where)
+	}
+	f := l.Fallback
+	if f == nil {
+		return nil
+	}
+	if f.IsPlan() || f.Fallback != nil || f.QuotaSwitchPercent != 0 {
+		return fmt.Errorf("%s: a fallback must be an API provider (claude, openai or openrouter) with no fallback of its own", where)
+	}
+	return f.validate(where + ".fallback")
+}
+
+// SwitchPercent is the plan usage at which the fallback takes over.
+func (l LLM) SwitchPercent() float64 {
+	if l.QuotaSwitchPercent > 0 {
+		return l.QuotaSwitchPercent
+	}
+	return DefaultQuotaSwitchPercent
 }
 
 type Config struct {
@@ -130,6 +180,17 @@ type Config struct {
 	Skills    []Skill    `json:"skills"`
 	Tools     []Tool     `json:"tools"`
 	Workflows []Workflow `json:"workflows"`
+}
+
+// llmFor is the LLM a role runs on: its own entry, else the default.
+func (c Config) llmFor(role string) (LLM, bool) {
+	if l, ok := c.Roles[role]; ok {
+		return l, true
+	}
+	if c.LLM != nil {
+		return *c.LLM, true
+	}
+	return LLM{}, false
 }
 
 func Decode(r io.Reader) (Config, error) {
@@ -221,6 +282,13 @@ func (c Config) Validate() error {
 		}
 		if err := l.validate(fmt.Sprintf("roles[%q]", role)); err != nil {
 			return err
+		}
+	}
+	// A plan provider's CLI has its own tools, not agency's: an agent that
+	// declares tools needs an API provider.
+	for _, a := range c.Agents {
+		if l, ok := c.llmFor(a.Role); ok && l.IsPlan() && len(a.Tools) > 0 {
+			return fmt.Errorf("agent %q declares tools, but its role %q runs on plan provider %q, which cannot call agency tools", a.ID, a.Role, l.Provider)
 		}
 	}
 	if len(c.Workflows) == 0 {

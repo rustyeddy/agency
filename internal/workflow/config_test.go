@@ -71,3 +71,59 @@ func TestUnknownSectionIsAnError(t *testing.T) {
 		})
 	}
 }
+
+func planConfig(mod func(*Config)) Config {
+	c := Config{Agents: []Agent{{ID: "a", Role: "R"}}, Workflows: []Workflow{{ID: "w", Agents: []string{"a"}}},
+		LLM: &LLM{Provider: "codex", Model: "m", Fallback: &LLM{Provider: "openrouter", Model: "fb", InputUSDPerMTok: 1, OutputUSDPerMTok: 2}}}
+	if mod != nil {
+		mod(&c)
+	}
+	return c
+}
+
+func TestPlanProvidersAndFallbackValidation(t *testing.T) {
+	if err := planConfig(nil).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"codex", "claude-code"} {
+		if err := planConfig(func(c *Config) { c.LLM.Provider = p }).Validate(); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+	for name, mod := range map[string]func(*Config){
+		"api key env":     func(c *Config) { c.LLM.APIKeyEnv = "SOME_VAR" },
+		"max tokens":      func(c *Config) { c.LLM.MaxTokens = 10 },
+		"prices":          func(c *Config) { c.LLM.InputUSDPerMTok = 1 },
+		"switch over 100": func(c *Config) { c.LLM.QuotaSwitchPercent = 101 },
+		"switch negative": func(c *Config) { c.LLM.QuotaSwitchPercent = -1 },
+		"plan fallback":   func(c *Config) { c.LLM.Fallback = &LLM{Provider: "claude-code", Model: "x"} },
+		"nested fallback": func(c *Config) { c.LLM.Fallback.Fallback = &LLM{Provider: "claude", Model: "x"} },
+		"bad fallback":    func(c *Config) { c.LLM.Fallback.Model = "" },
+		"fallback on api": func(c *Config) {
+			c.LLM = &LLM{Provider: "claude", Model: "m", Fallback: &LLM{Provider: "openrouter", Model: "x"}}
+		},
+		"switch on api": func(c *Config) { c.LLM = &LLM{Provider: "claude", Model: "m", QuotaSwitchPercent: 80} },
+		"tools on plan": func(c *Config) { c.Tools = []Tool{{ID: "t"}}; c.Agents[0].Tools = []string{"t"} },
+		"tools on plan role": func(c *Config) {
+			c.LLM = &LLM{Provider: "claude", Model: "m"}
+			c.Roles = map[string]LLM{"R": {Provider: "codex", Model: "m"}}
+			c.Tools = []Tool{{ID: "t"}}
+			c.Agents[0].Tools = []string{"t"}
+		},
+	} {
+		if err := planConfig(mod).Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestPlanFieldsAreStrictlyDecoded(t *testing.T) {
+	const ok = `{"llm":{"provider":"codex","model":"m","quota_switch_percent":80,"fallback":{"provider":"openrouter","model":"x"}},` +
+		`"agents":[{"id":"a","role":"R"}],"skills":[],"tools":[],"workflows":[{"id":"w","agents":["a"]}]}`
+	if _, err := Decode(strings.NewReader(ok)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(strings.NewReader(strings.Replace(ok, `"quota_switch_percent"`, `"quota_percent"`, 1))); err == nil {
+		t.Error("an unknown field must be refused")
+	}
+}

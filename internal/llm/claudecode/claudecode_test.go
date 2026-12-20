@@ -1,0 +1,219 @@
+//go:build unix
+
+package claudecode
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rustyeddy/agency/internal/llm"
+)
+
+// fakeClaude writes a stand-in `claude` executable. `auth status` prints
+// auth.json; a run records argv, environment and stdin and prints run.out.
+func fakeClaude(t *testing.T, auth string) (bin, data string) {
+	t.Helper()
+	data = t.TempDir()
+	script := `#!/bin/sh
+D=` + data + `
+echo "$@" >> $D/calls
+if [ "$1" = auth ]; then
+  cat $D/auth.json
+  exit 0
+fi
+echo "$@" > $D/argv
+env | sort > $D/env
+pwd > $D/pwd
+cat > $D/stdin
+cat $D/run.out
+exit $(cat $D/run.code 2>/dev/null || echo 0)
+`
+	bin = filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(data, "auth.json"), auth)
+	return bin, data
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+const planAuth = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"someone@example.com"}`
+
+const initPlan = `{"type":"system","subtype":"init","apiKeySource":"none","model":"served-model","tools":["Read","Grep","Glob"]}
+`
+
+const resultOK = `{"type":"result","subtype":"success","is_error":false,"result":"hello","total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":30,"cache_creation_input_tokens":4}}
+`
+
+func TestRunReturnsTextUsageAndPlanBilling(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","utilization":0.8}}`+"\n"+resultOK)
+	a := New(bin, "some-model", "", env(map[string]string{"PATH": "/usr/bin", "HOME": "/home/x"}))
+	res, err := a.Run(context.Background(), llm.Request{Instructions: "INSTR", Prompt: "PROMPT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := res.Usage
+	if res.Text != "hello" || res.Billing != llm.BillingPlan || u.InputTokens != 44 || u.OutputTokens != 20 || *u.CacheReadTokens != 30 ||
+		u.ReportedCost != nil || u.NotionalCost == nil || *u.NotionalCost != 0.5 {
+		t.Fatalf("res = %+v", res)
+	}
+	if _, ok := u.TrustedCost(); ok {
+		t.Error("a plan call has no trusted dollar cost")
+	}
+	if res.Served.Model != "served-model" || res.Quota == nil || res.Quota.Status != "allowed_warning" || *res.Quota.Utilization != 0.8 || res.Quota.Reached {
+		t.Fatalf("served/quota = %+v %+v", res.Served, res.Quota)
+	}
+	argv := read(t, filepath.Join(data, "argv"))
+	for _, want := range []string{"-p", "--output-format stream-json", "--model some-model", "--restricted", "--tools=Read,Grep,Glob",
+		"--allowedTools=Read,Grep,Glob", "--permission-mode dontAsk", "--no-session-persistence", "--strict-mcp-config"} {
+		if !strings.Contains(argv, want) {
+			t.Errorf("argv %q lacks %q", argv, want)
+		}
+	}
+	for _, bad := range []string{"Bash", "Edit", "Write", "WebFetch", "INSTR", "PROMPT", "dangerously", "bypass"} {
+		if strings.Contains(argv, bad) {
+			t.Errorf("argv %q contains %q", argv, bad)
+		}
+	}
+	if got := read(t, filepath.Join(data, "stdin")); !strings.Contains(got, "INSTR") || !strings.Contains(got, "PROMPT") {
+		t.Errorf("stdin = %q", got)
+	}
+}
+
+func TestRunPassesNoAPICredentials(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+	secrets := map[string]string{"PATH": "/usr/bin", "HOME": "/home/x", "ANTHROPIC_API_KEY": "sk-secret", "ANTHROPIC_AUTH_TOKEN": "tok-secret",
+		"ANTHROPIC_BASE_URL": "http://x", "CLAUDE_CODE_USE_BEDROCK": "bedrock-on", "CLAUDE_CODE_OAUTH_TOKEN": "oauth-secret", "OPENAI_API_KEY": "sk-o"}
+	if _, err := New(bin, "m", "", env(secrets)).Run(context.Background(), llm.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"env"} {
+		got := read(t, filepath.Join(data, f))
+		for k, v := range secrets {
+			if k != "PATH" && k != "HOME" && (strings.Contains(got, k) || strings.Contains(got, v)) {
+				t.Errorf("environment leaks %s", k)
+			}
+		}
+		if !strings.Contains(got, "HOME=/home/x") {
+			t.Errorf("environment lost HOME: %q", got)
+		}
+	}
+}
+
+func TestRefusesWhenTheLoginIsNotASubscription(t *testing.T) {
+	for name, auth := range map[string]string{
+		"console":    `{"loggedIn":true,"authMethod":"console","apiProvider":"firstParty"}`,
+		"api key":    `{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}`,
+		"logged out": `{"loggedIn":false}`,
+		"bedrock":    `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"bedrock"}`,
+		"unreadable": `not json`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, auth)
+			write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+			_, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrAPIBilling) {
+				t.Fatalf("err = %v", err)
+			}
+			if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+				t.Error("the model call must not run")
+			}
+		})
+	}
+}
+
+func TestRefusesAResultThatSaysAnAPIKeyWasUsed(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1)+resultOK)
+	res, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
+	if !errors.Is(err, ErrAPIBilling) || res.Billing == llm.BillingPlan || res.Text != "" {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+}
+
+func TestRefusesUnexpectedTools(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), strings.Replace(initPlan, `"Glob"`, `"Glob","Bash"`, 1)+resultOK)
+	if _, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{}); err == nil || !strings.Contains(err.Error(), "tools") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAuthIsCheckedOncePerAgent(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+	a := New(bin, "m", "", env(nil))
+	for range 2 {
+		if _, err := a.Run(context.Background(), llm.Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(read(t, filepath.Join(data, "calls")), "auth status"); n != 1 {
+		t.Errorf("auth status ran %d times", n)
+	}
+}
+
+func TestUsageLimitIsAQuotaErrorAndIsRemembered(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	reset := time.Now().Add(time.Hour).Unix()
+	write(t, filepath.Join(data, "run.out"), initPlan+`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":`+
+		strconv.FormatInt(reset, 10)+`}}`+"\n"+`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit · resets 3:45pm"}`+"\n")
+	write(t, filepath.Join(data, "run.code"), "1")
+	a := New(bin, "m", "", env(nil))
+	if _, err := a.Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
+		t.Fatalf("before any call the quota is unknown: %v", err)
+	}
+	res, err := a.Run(context.Background(), llm.Request{})
+	if !errors.Is(err, llm.ErrQuota) || llm.Retryable(err) || res.Quota == nil || !res.Quota.Reached {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	q, err := a.Quota(context.Background())
+	if err != nil || !q.Reached {
+		t.Fatalf("a limit seen earlier blocks the plan until it resets: %+v %v", q, err)
+	}
+	a.now = func() time.Time { return time.Unix(reset+1, 0) }
+	if _, err := a.Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
+		t.Fatalf("after the reset the quota is unknown again: %v", err)
+	}
+}
+
+func TestErrorResultWithoutLimitIsNotAQuotaError(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+`{"type":"result","subtype":"success","is_error":true,"result":"model not found"}`+"\n")
+	write(t, filepath.Join(data, "run.code"), "1")
+	if _, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{}); err == nil || errors.Is(err, llm.ErrQuota) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRunRefusesAgencyTools(t *testing.T) {
+	bin, _ := fakeClaude(t, planAuth)
+	if _, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{Tools: []llm.ToolDef{{Name: "t"}}}); err == nil {
+		t.Fatal("tools must be refused")
+	}
+}

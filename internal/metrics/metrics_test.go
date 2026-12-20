@@ -351,3 +351,46 @@ func TestPairKeepsMissingPartsDistinct(t *testing.T) {
 		t.Errorf("empty pair = %q", pair("", ""))
 	}
 }
+
+// TestBillingKeepsPlanCallsApartFromMeteredOnes: a plan call has tokens and
+// time but no cost, and is grouped on its own; records written before plans
+// count as metered API use.
+func TestBillingKeepsPlanCallsApartFromMeteredOnes(t *testing.T) {
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := time.Second
+	putRun(t, j, "r1", t0, 10*s)
+	// Plan attempt that hit its limit, then the fallback call that replaced it.
+	putCall(t, j, "r1", "a", 1, 1, t0, s, map[string]any{"billing": "plan", "provider": "codex", "status": "error", "usage_reported": false})
+	putCall(t, j, "r1", "a", 2, 2, t0, s, map[string]any{"provider": "openrouter", "usage_reported": true, "input_tokens": 100, "output_tokens": 50,
+		"cost_usd": 0.01, "fallback_from": "codex/m"})
+	putCall(t, j, "r1", "b", 3, 1, t0, s, map[string]any{"billing": "plan", "provider": "codex", "usage_reported": true, "input_tokens": 1000, "output_tokens": 500,
+		"notional_cost_usd": 7})
+	rep, err := Collect(j, Filter{By: ByBilling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]Row{}
+	for _, g := range rep.Groups {
+		rows[g.Group] = g
+	}
+	plan, api := rows["plan"], rows["api"]
+	if len(rows) != 2 || plan.Attempts != 2 || plan.PlanAttempts != 2 || api.Attempts != 1 || api.PlanAttempts != 0 || api.FallbackAttempts != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if plan.EstimatedUSD != nil || len(plan.Reported) != 0 || *plan.InputTokens != 1000 {
+		t.Errorf("plan row has tokens but no cost: %+v", plan)
+	}
+	if api.EstimatedUSD == nil || *api.EstimatedUSD != 0.01 {
+		t.Errorf("api row = %+v", api)
+	}
+	if rep.Totals.PlanAttempts != 2 || rep.Totals.FallbackAttempts != 1 || *rep.Totals.EstimatedUSD != 0.01 {
+		t.Errorf("totals = %+v", rep.Totals)
+	}
+	var b bytes.Buffer
+	if err := rep.WriteTable(&b); err != nil || !strings.Contains(b.String(), "PLAN") || !strings.Contains(b.String(), "FALLBACK") {
+		t.Errorf("table = %s", b.String())
+	}
+}

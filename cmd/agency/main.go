@@ -100,7 +100,12 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 			if dir == "" {
 				return nil, errors.New("model runtime requires a journal: set journal_dir in the config file or pass --journal")
 			}
-			if m, err = model.New(c, os.Getenv); err != nil {
+			// Plan providers' CLIs run in the pinned repository, else a temp dir.
+			workDir := ""
+			if sess != nil {
+				workDir = sess.Repo.Root
+			}
+			if m, err = model.NewIn(c, os.Getenv, workDir); err != nil {
 				return nil, fmt.Errorf("model runtime: %w", err)
 			}
 			// Command tools are resolved now, before any model call.
