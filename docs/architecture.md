@@ -119,17 +119,17 @@ validated as an artifact exactly as before.
 }
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `read_only` | Required, must be `true`. The engine cannot prove that a command changes nothing; this is the operator's statement, and the operator who declares a command is responsible for it. Configurations without it do not load. |
-| `executable` | An absolute path, a path relative to the configuration file, or a bare name. A bare name is looked up on the operator's `PATH` once, when the model runtime starts; a result relative to the working directory is refused. Relative paths are never resolved against the working directory. |
-| `args` | Fixed leading arguments. |
-| `params` | What the model may supply, in argv order after `args`. |
-| `timeout_seconds` | Default 30, at most 600. |
-| `max_output_bytes` | Per stream (stdout, stderr), default 65536, at most 1 MiB. |
-| `env` | Names of environment variables to pass through. |
-| `workdir` | Relative to the configuration file; defaults to the configuration file's directory. |
-| `in_repo` | Run in the target repository given with `--repo` instead (exclusive with `workdir`); fixed `args` may use `{base}`, `{head}` and `{pr}`. See [sdlc.md](sdlc.md). Without it a tool never sees `--repo`. |
+| Field              | Meaning                                                                                                                                                                                                                                                                                     |
+|--------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `read_only`        | Required, must be `true`. The engine cannot prove that a command changes nothing; this is the operator's statement, and the operator who declares a command is responsible for it. Configurations without it do not load.                                                                   |
+| `executable`       | An absolute path, a path relative to the configuration file, or a bare name. A bare name is looked up on the operator's `PATH` once, when the model runtime starts; a result relative to the working directory is refused. Relative paths are never resolved against the working directory. |
+| `args`             | Fixed leading arguments.                                                                                                                                                                                                                                                                    |
+| `params`           | What the model may supply, in argv order after `args`.                                                                                                                                                                                                                                      |
+| `timeout_seconds`  | Default 30, at most 600.                                                                                                                                                                                                                                                                    |
+| `max_output_bytes` | Per stream (stdout, stderr), default 65536, at most 1 MiB.                                                                                                                                                                                                                                  |
+| `env`              | Names of environment variables to pass through.                                                                                                                                                                                                                                             |
+| `workdir`          | Relative to the configuration file; defaults to the configuration file's directory.                                                                                                                                                                                                         |
+| `in_repo`          | Run in the target repository given with `--repo` instead (exclusive with `workdir`); fixed `args` may use `{base}`, `{head}` and `{pr}`. See [sdlc.md](sdlc.md). Without it a tool never sees `--repo`.                                                                                     |
 
 A param has `name` (lowercase), `type` (`string`, `integer` or `boolean`),
 `description`, `required`, and for strings `enum`, an anchored `pattern`
@@ -215,10 +215,10 @@ responsibility. Process-group handling is not available on Windows.
 `agency serve` listens on `127.0.0.1:8090` by default and always uses the
 dry-run runtime. It has no authentication, so keep it on a loopback address.
 
-| Request | Response |
-| --- | --- |
-| `GET /api/health` | `{"ok":true,"mode":"dry-run"}` |
-| `GET /api/manager/{agents,skills,tools,workflows}` | The configured catalog. |
+| Request                                                              | Response                                                                                        |
+|----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------|
+| `GET /api/health`                                                    | `{"ok":true,"mode":"dry-run"}`                                                                  |
+| `GET /api/manager/{agents,skills,tools,workflows}`                   | The configured catalog.                                                                         |
 | `POST /api/manager/runs` with `{"workflow":"...","objective":"..."}` | The run, synchronously (one minute limit). Unknown workflow: 404. Failed run: 500 with the run. |
 
 Runs are not retained by the server, and `serve` opens no journal.

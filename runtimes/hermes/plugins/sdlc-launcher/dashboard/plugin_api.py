@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 router = APIRouter()
-AGENCY = Path(__file__).resolve().parents[3]
+AGENCY = Path(__file__).resolve().parents[5]
 FLAGS = {'preview': '--resolve', 'dry-run': '--dry-run', 'review': '--review'}
 POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sdlc-launch')
 LOCK = Lock()
@@ -57,7 +57,7 @@ def invoke(mode, target):
 def invoke_script(script, args):
     try:
         response = subprocess.run(
-            [sys.executable, '-B', str(AGENCY / 'bin' / script), *args],
+            [sys.executable, '-B', str(AGENCY / 'launcher' / script), *args],
             cwd=AGENCY, capture_output=True, text=True, timeout=1800 if script == 'sdlc_develop.py' else 145,
         )
         if response.returncode:

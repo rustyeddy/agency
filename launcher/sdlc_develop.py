@@ -13,7 +13,7 @@ import subprocess
 import sys
 from uuid import UUID, uuid4
 
-from sdlc_launch import REPOS, LaunchError, resolve_target, read_command, run_pinned_prompt, result_for
+from sdlc_launch import REPOS, LaunchError, resolve_target, read_command, run_pinned_prompt, result_for, sdlc_home
 
 CLAUDE = 'claude-sonnet-5-5'
 IMAGE = 'docker.io/library/golang:1.25.1-bookworm'
@@ -101,16 +101,20 @@ def claude_route():
     env.update(CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK='1', CLAUDE_CODE_DISABLE_FAST_MODE='1')
     args = ['claude', '--restricted', '--safe-mode', '--strict-mcp-config', '--setting-sources', '']
     # Do not let the CLI discover project configuration from the target checkout.
-    here = Path.home() / '.hermes/profiles/sdlc/cache/scratch'
+    here = sdlc_home() / 'scratch'
     here.mkdir(parents=True, exist_ok=True)
+    if os.environ.get('ANTHROPIC_API_KEY'):
+        # API-key mode: pass the key to the CLI and skip the subscription check.
+        env['ANTHROPIC_API_KEY'] = os.environ['ANTHROPIC_API_KEY']
+        return args, env, here, 'api-key'
     auth = json.loads(command(args + ['auth', 'status'], cwd=here, env=env).stdout)
     if (auth.get('loggedIn'), auth.get('authMethod'), auth.get('apiProvider'), auth.get('planTier')) != (True, 'claude.ai', 'firstParty', 'pro'):
-        raise LaunchError('Claude Code Pro OAuth was not verified. No repository evidence sent.')
-    return args, env, here
+        raise LaunchError('Claude Code Pro OAuth was not verified. Set ANTHROPIC_API_KEY or sign in. No repository evidence sent.')
+    return args, env, here, 'oauth'
 
 
 def developer_call(route, prompt, *, session=None, resume=False, timeout=200):
-    args, env, here = route
+    args, env, here, auth_mode = route if len(route) == 4 else (*route, 'oauth')
     session_args = [('--resume' if resume else '--session-id'), session] if session else []
     response = command(args + ['-p', '--model', CLAUDE, '--tools', '',
                                '--output-format', 'stream-json', '--verbose', '--max-turns', '1', *session_args],
@@ -119,12 +123,13 @@ def developer_call(route, prompt, *, session=None, resume=False, timeout=200):
     init = [r for r in rows if r.get('type') == 'system' and r.get('subtype') == 'init']
     done = [r for r in rows if r.get('type') == 'result']
     if (len(init) != 1 or len(done) != 1 or init[0].get('model') != CLAUDE or init[0].get('tools') != []
-            or init[0].get('apiKeySource') != 'none' or done[0].get('subtype') != 'success'
+            or init[0].get('apiKeySource') != ('none' if auth_mode == 'oauth' else 'env')
+            or done[0].get('subtype') != 'success'
             or session is not None and init[0].get('session_id') != session
             or done[0].get('is_error') is not False or set(done[0].get('modelUsage') or {}) != {CLAUDE}
-            or done[0]['modelUsage'][CLAUDE].get('provider') != 'firstParty'
-            or re.search(r'auth conflict|credential override|ANTHROPIC_API_KEY', response.stderr, re.I)):
-        raise LaunchError('Claude Code did not prove exact tool-free Sonnet 5.5 via first-party OAuth. Result discarded.')
+            or done[0]['modelUsage'][CLAUDE].get('provider') not in ({'firstParty'} if auth_mode == 'oauth' else {'firstParty', 'api_key', 'env'})
+            or (auth_mode == 'oauth' and re.search(r'auth conflict|credential override|ANTHROPIC_API_KEY', response.stderr, re.I))):
+        raise LaunchError('Claude Code did not prove exact tool-free Sonnet 5.5 with the configured authentication. Result discarded.')
     answer = done[0].get('result')
     if not isinstance(answer, str) or not answer or len(answer.encode()) > LIMIT:
         raise LaunchError('Sonnet returned an empty or oversized result.')
@@ -308,7 +313,7 @@ def implement_candidate(target, packages, base, tree, evidence_dir, intent, sour
 
 
 def saved_checkpoints():
-    jobs = Path.home() / '.hermes/profiles/sdlc/sdlc-worktrees'
+    jobs = sdlc_home() / 'worktrees'
     for job in sorted(jobs.glob('*')):
         match = re.fullmatch(r'([a-z]+)-([1-9][0-9]{0,9})-[a-f0-9]{12}', job.name)
         checkpoint = job / 'checkpoint.json'
@@ -435,7 +440,7 @@ def launch(value, *, resume=False, check_only=False):
         raise LaunchError('An open PR already references this issue. Review that PR instead.')
     req = {'title': issue['title'], 'body': issue.get('body'),
            'comments': [comment.get('body') for page in comments for comment in page]}
-    local_intake = Path.home() / '.hermes/profiles/sdlc/sdlc-intake' / target.alias / f'{target.number}.md'
+    local_intake = sdlc_home() / 'intake' / target.alias / f'{target.number}.md'
     if local_intake.is_file():
         req['approved_local_intake'] = local_intake.read_text(encoding='utf-8')
     bounded(req)
@@ -465,7 +470,7 @@ def launch(value, *, resume=False, check_only=False):
     route = claude_route()
     developer_call(route, 'Reply only OK. This is a harmless exact-route smoke test.')
 
-    jobs = Path.home() / '.hermes/profiles/sdlc/sdlc-worktrees'
+    jobs = sdlc_home() / 'worktrees'
     jobs.mkdir(mode=0o700, parents=True, exist_ok=True)
     job = jobs / f'{target.alias}-{target.number}-{uuid4().hex[:12]}'
     job.mkdir(mode=0o700)

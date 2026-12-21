@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 from sdlc_develop import command
-from sdlc_launch import LaunchError, resolve_target
+from sdlc_launch import LaunchError, resolve_target, sdlc_home
 
 SHA = re.compile(r'[a-f0-9]{40}')
 DIGEST = re.compile(r'[a-f0-9]{64}')
@@ -171,7 +171,7 @@ def github_adapter(target, tree):
 
 
 def load_evidence(target):
-    root = Path.home() / '.hermes/profiles/sdlc/sdlc-worktrees'
+    root = sdlc_home() / 'worktrees'
     pattern = re.compile(rf'{re.escape(target.alias)}-{target.number}-[a-f0-9]{{12}}')
     jobs = [job for job in root.glob(f'{target.alias}-{target.number}-*') if pattern.fullmatch(job.name)
             and job.is_dir() and not job.is_symlink() and (job / 'result.json').is_file()]

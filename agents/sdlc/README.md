@@ -1,8 +1,8 @@
 # SDLC agent definition
 
-This directory holds the shareable definition for the `sdlc` Hermes agent:
+This directory holds the shareable definition for the `sdlc` agent:
 `SOUL.md` contains its role instructions and `config.yaml` pins the coordinator
-default to OpenAI Codex / `gpt-6-luna`.
+default to OpenAI Codex / `gpt-6.2-sol`.
 
 ## Shared skills and tools
 

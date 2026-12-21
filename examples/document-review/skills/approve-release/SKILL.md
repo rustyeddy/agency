@@ -5,7 +5,8 @@ description: Decide whether a reviewed document is ready to share, using the ear
 
 # Release check
 
-Read the earlier findings and decide whether the document is ready to share.
+Read the earlier findings and decide whether the document is ready to
+share.
 
 - Report `ready` only if no earlier role reported an unresolved problem.
 - Report `blocked` and list what must change if any finding is still open.

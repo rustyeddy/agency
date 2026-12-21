@@ -7,6 +7,10 @@ import sdlc_launch as s
 
 class ReviewLaunchTests(unittest.TestCase):
     def setUp(self):
+        env = {'SDLC_PROVIDER': 'openai', 'SDLC_MODEL': 'pinned-model', 'OPENAI_API_KEY': 'secret'}
+        patcher = patch.dict('os.environ', env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.pr = s.Target('strategies', 'rustyeddy/strategies', Path('/checkout'), 72, 'pr', 'title', 'https://github.com/rustyeddy/strategies/pull/72')
         self.meta = dict(state='OPEN', headRefOid='a'*40, baseRefOid='b'*40, body='criteria', closingIssuesReferences=[], reviews=[], statusCheckRollup=[])
 

@@ -1,4 +1,4 @@
-# Build output goes to build/ because bin/ holds tracked scripts.
+# Build output goes to build/; the tracked launcher scripts live under launcher/.
 GO      ?= go
 INSTALL_DIR ?= $(HOME)/go/bin
 VERSION := $(shell git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --always --dirty 2>/dev/null)
@@ -31,12 +31,12 @@ fmt-check: ## Fail if gofmt would change files
 # The launcher tests, as documented in README.md. The plugin HTTP adapter tests
 # need the fastapi package and are skipped, with a message, when it is missing.
 test-python: ## Run the Python tests
-	python3 -m unittest discover -s bin -p 'test_*.py'
+	python3 -m unittest discover -s launcher -p 'test_*.py'
 	@if python3 -c 'import fastapi' 2>/dev/null; then \
-		python3 -m unittest discover -s plugins/sdlc-launcher; \
-	else echo "skipping plugins/sdlc-launcher Python tests: fastapi is not installed"; fi
+		python3 -m unittest discover -s runtimes/hermes/plugins/sdlc-launcher; \
+	else echo "skipping sdlc-launcher Python tests: fastapi is not installed"; fi
 
 test-node: ## Run the Node test
-	node --experimental-vm-modules plugins/sdlc-launcher/test_desktop.mjs
+	node --experimental-vm-modules runtimes/hermes/plugins/sdlc-launcher/test_desktop.mjs
 
 check: fmt-check vet test test-python test-node ## Run every check

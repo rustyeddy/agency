@@ -24,8 +24,10 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
-| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md) and [plan and review](docs/sdlc.md). |
-| `agents/`, `skills/`, `plugins/`, `bin/` | Hermes profiles, their skills, the SDLC launcher plugin and its Python scripts. Not part of the Go module. |
+| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md), [plan and review](docs/sdlc.md) and the proposed [workflow state machine](docs/workflow-state-machine.md). |
+| `agents/`, `skills/` | Hermes agent profile definitions and their skills. Not part of the Go module. |
+| `launcher/` | The runtime-agnostic SDLC pipeline scripts and their tests. Not part of the Go module. |
+| `runtimes/hermes/` | Hermes-specific glue: the Desktop plugin over `launcher/`. Not part of the Go module. |
 
 ## Build and run
 
@@ -267,7 +269,7 @@ Running the example with its configured journal writes into
 make check
 ```
 
-runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the `bin/` Python tests
+runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the launcher's Python tests
 (SDLC launcher and `gh-pr-merge`) and the plugin's Node test. Each part also has its own target: `fmt-check`,
 `vet`, `test`, `test-python`, `test-node`. The plugin's HTTP adapter Python tests
 need `fastapi` and are skipped with a message when it is not installed.

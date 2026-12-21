@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
-"""Run a pinned, tool-free Hermes preflight or read-only PR review.
+"""Run a pinned, tool-free preflight or read-only PR review.
 
-Run with the Python environment that ships with Hermes. This module has no
-write-enabled launch mode; it is the backend for a future Desktop action.
+Runtime-agnostic: model access is a single direct API call to Anthropic,
+OpenAI or OpenRouter, authenticated with the key named by the provider's
+environment variable. This module has no write-enabled launch mode.
 """
 
 import argparse
+import json
+import os
+import urllib.request
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass
-import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 
 
-PROVIDER = 'openai-codex'
-MODEL = 'gpt-6.2-sol'
-ENDPOINT = 'https://chatgpt.com/backend-api/codex'
-API_MODE = 'codex_responses'
+PROVIDERS = {
+    'anthropic': {'key_env': 'ANTHROPIC_API_KEY', 'url': 'https://api.anthropic.com/v1/messages'},
+    'openai': {'key_env': 'OPENAI_API_KEY', 'url': 'https://api.openai.com/v1/chat/completions'},
+    'openrouter': {'key_env': 'OPENROUTER_API_KEY', 'url': 'https://openrouter.ai/api/v1/chat/completions'},
+}
 SKILL = 'sdlc-runner'
+MODEL_NAME = r'[A-Za-z0-9][A-Za-z0-9._/-]{0,119}'
+MAX_TOKENS = 4096
+TIMEOUT_SECONDS = 120
 REPOS = {'strategies': 'rustyeddy/strategies', 'trader': 'rustyeddy/trader'}
 NUMBER = r'[1-9][0-9]{0,9}'
 SHORTCUT = re.compile(rf'(strategies|trader)\s+(?:(issue|pr)\s+)?({NUMBER})')
@@ -28,6 +35,11 @@ URL = re.compile(rf'https://github\.com/rustyeddy/(strategies|trader)/(issues|pu
 
 class LaunchError(RuntimeError):
     """Preflight refused or could not finish."""
+
+
+def sdlc_home():
+    """State root for worktrees, scratch and intake. SDLC_HOME overrides ~/.sdlc."""
+    return Path(os.environ.get('SDLC_HOME', str(Path.home() / '.sdlc')))
 
 
 @dataclass(frozen=True)
@@ -100,20 +112,74 @@ def resolve_target(value, read=read_command, *, allow_merged=False):
     return Target(alias, repo, checkout, number, kind, row['title'], url)
 
 
-def verified_route(agent):
-    return (
-        (getattr(agent, 'provider', None), getattr(agent, 'model', None), getattr(agent, 'api_mode', None))
-        == (PROVIDER, MODEL, API_MODE)
-        and getattr(agent, 'base_url', '') == ENDPOINT
-        and getattr(agent, '_fallback_chain', None) == []
-        and getattr(agent, '_fallback_activated', None) is False
-        and getattr(agent, 'tools', None) == []
-        and getattr(agent, 'valid_tool_names', None) == set()
-    )
+def pinned_route(environ=os.environ):
+    """Resolve the single pinned provider, model and key; refuse anything else."""
+    provider = environ.get('SDLC_PROVIDER', 'anthropic').lower()
+    if provider not in PROVIDERS:
+        raise LaunchError(f'SDLC_PROVIDER must be one of {", ".join(sorted(PROVIDERS))}; no workflow prompt sent.')
+    model = environ.get('SDLC_MODEL', '')
+    if not re.fullmatch(MODEL_NAME, model):
+        raise LaunchError('SDLC_MODEL must name the pinned model; no workflow prompt sent.')
+    api_key = environ.get(PROVIDERS[provider]['key_env'], '')
+    if not api_key:
+        raise LaunchError(f'{PROVIDERS[provider]["key_env"]} is not set; no workflow prompt sent.')
+    return provider, model, PROVIDERS[provider]['url'], api_key
 
 
-def run_verified_dry_run(target, open_session):
-    return run_verified_prompt(dry_run_prompt(target), open_session)
+def load_skill_text(skill):
+    path = Path(__file__).resolve().parents[1] / 'skills' / skill / 'SKILL.md'
+    try:
+        text = path.read_text(encoding='utf-8')
+    except OSError as exc:
+        raise LaunchError(f'The shared {skill} skill could not be read.') from exc
+    match = re.fullmatch(r'---\n(.*?\n)---\n(.*)', text, re.S)
+    if not match or 'name: ' not in match.group(1) or not match.group(2).strip():
+        raise LaunchError(f'The shared {skill} skill is malformed.')
+    return match.group(2)
+
+
+def model_request(provider, model, system, prompt):
+    if provider == 'anthropic':
+        return {'model': model, 'max_tokens': MAX_TOKENS, 'system': system,
+                'messages': [{'role': 'user', 'content': prompt}]}
+    return {'model': model, 'max_tokens': MAX_TOKENS,
+            'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}]}
+
+
+def model_response(provider, payload):
+    if provider == 'anthropic':
+        text = ''.join(block.get('text', '') for block in payload.get('content') or []
+                       if isinstance(block, dict) and block.get('type') == 'text')
+    else:
+        choices = payload.get('choices') or []
+        text = choices[0].get('message', {}).get('content', '') if choices else ''
+    session_id = payload.get('id', '')
+    if not isinstance(text, str) or not text.strip() or not isinstance(session_id, str) or not session_id:
+        raise LaunchError('The pinned model did not return a complete response.')
+    return session_id, text
+
+
+def http_post(url, api_key, body):
+    data = json.dumps(body).encode('utf-8')
+    headers = {'content-type': 'application/json'}
+    if 'anthropic.com' in url:
+        headers.update({'x-api-key': api_key, 'anthropic-version': '2023-06-01'})
+    else:
+        headers['authorization'] = f'Bearer {api_key}'
+    request = urllib.request.Request(url, data=data, headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            return json.loads(response.read().decode('utf-8'))
+    except (OSError, ValueError) as exc:
+        # The lower-level exception can include credentials or other private details.
+        raise LaunchError(f'Model request failed ({type(exc).__name__}).') from exc
+
+
+def model_call(provider, model, system, prompt, *, post=None, environ=os.environ):
+    post = post or http_post
+    url = PROVIDERS[provider]['url']
+    api_key = environ[PROVIDERS[provider]['key_env']]
+    return model_response(provider, post(url, api_key, model_request(provider, model, system, prompt)))
 
 
 def dry_run_prompt(target):
@@ -125,71 +191,16 @@ def dry_run_prompt(target):
     )
 
 
-def run_verified_prompt(prompt, open_session):
-    agent = open_session()
-    try:
-        if not verified_route(agent):
-            raise LaunchError('Hermes did not confirm the pinned, tool-free coordinator without fallback. No workflow prompt sent.')
-        session_id = getattr(agent, 'session_id', None)
-        if not isinstance(session_id, str) or not session_id:
-            raise LaunchError('Hermes did not identify the new session. No workflow prompt sent.')
-        result = agent.run_conversation(prompt)
-        if not verified_route(agent):
-            raise LaunchError('Coordinator route changed during preflight; result discarded.')
-        response = result.get('final_response')
-        if result.get('failed') or result.get('partial') or not isinstance(response, str) or not response.strip():
-            raise LaunchError('The pinned Hermes session did not return a complete response.')
-        return session_id, response
-    finally:
-        agent.close()
-
-
 def run_pinned_prompt(prompt, skill):
-    try:
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-        from hermes_cli.runtime_provider import resolve_runtime_provider
-        from agent.skill_commands import build_preloaded_skills_prompt
-        from run_agent import AIAgent
-    except ImportError as exc:
-        raise LaunchError('Use the Python environment that ships with Hermes.') from exc
-
-    profile_home = Path.home() / '.hermes/profiles/sdlc'
-    if not (profile_home / 'config.yaml').is_file():
-        raise LaunchError('The local sdlc Hermes profile is unavailable.')
-    token = set_hermes_home_override(profile_home)
-    try:
-        def open_session():
-            route = resolve_runtime_provider(requested=PROVIDER, target_model=MODEL)
-            if (route.get('provider'), route.get('api_mode'), route.get('base_url')) != (PROVIDER, API_MODE, ENDPOINT):
-                raise LaunchError('Hermes did not resolve the pinned ChatGPT route. No workflow prompt sent.')
-            if route.get('source') not in {'device_code', 'oauth'} or not route.get('api_key'):
-                raise LaunchError('ChatGPT OAuth was not verified. No workflow prompt sent.')
-            skill_text, loaded, missing = build_preloaded_skills_prompt([skill])
-            if missing or loaded != [skill] or not skill_text:
-                raise LaunchError(f'The shared {skill} skill could not be loaded.')
-            # Construct the agent directly: no current chat, inherited CLI model, or profile fallback chain.
-            return AIAgent(
-                provider=PROVIDER, requested_provider=PROVIDER, model=MODEL,
-                base_url=ENDPOINT, api_mode=API_MODE, api_key=route['api_key'],
-                enabled_toolsets=[], fallback_model={}, quiet_mode=True,
-                skip_context_files=True, skip_memory=True, skip_background_review=True,
-                ephemeral_system_prompt=skill_text, max_iterations=1, run_budget_seconds=100,
-                cwd=str(Path(__file__).resolve().parents[1]),
-            )
-
-        return run_verified_prompt(prompt, open_session)
-    except LaunchError:
-        raise
-    except Exception as exc:
-        # The lower-level exception can include credentials or other private runtime details.
-        raise LaunchError(f'Hermes preflight failed ({type(exc).__name__}).') from exc
-    finally:
-        reset_hermes_home_override(token)
+    provider, model, _, _ = pinned_route()
+    system = load_skill_text(skill)
+    return model_call(provider, model, system, prompt)
 
 
 def result_for(target, mode, session_id, summary):
+    provider, model, _, _ = pinned_route()
     return {**asdict(target), 'checkout': str(target.checkout), 'phase': target.phase,
-            'mode': mode, 'provider': PROVIDER, 'model': MODEL, 'session_id': session_id, 'summary': summary}
+            'mode': mode, 'provider': provider, 'model': model, 'session_id': session_id, 'summary': summary}
 
 
 def launch_dry_run(value):
