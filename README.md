@@ -104,8 +104,9 @@ never count against, and are never stopped by, `limits.max_cost_usd_per_run` (on
 ```
 
 `claude-code` has the same shape. `fallback` is optional, must be an API provider
-(`claude`, `openai` or `openrouter`) with its own prices, and its calls are metered and
-count against the run's dollar cap. `quota_switch_percent` defaults to 90.
+(`claude`, `openai` or `openrouter`) with its own positive `input_usd_per_mtok` and
+`output_usd_per_mtok` (validation refuses a fallback without both), and its calls are
+metered and count against the run's dollar cap. `quota_switch_percent` defaults to 90.
 
 **How each CLI runs.** No shell, an explicit argument list, the prompt on standard
 input (never on the command line), a timeout (default 300 s), bounded output, a process
@@ -176,8 +177,10 @@ so a diff read in full, a failed read or a truncation affects the verdict exactl
 does for an API provider: `NO BLOCKERS` is still reachable, and a failed or cut-off read
 downgrades it. A ready plan is likewise reported `INCOMPLETE` when its issue was never
 read, or a read failed or was cut off. The CLI's own reading of the snapshot is extra context and is not part of
-that record. When the fallback serves the call instead, no pre-read happens; it reads
-through the tools itself.
+that record. When the fallback serves the call from the start, no pre-read happens; it
+reads through the tools itself, and the guard counts only those reads. When the plan
+hits its limit after the pre-reads, the fallback is sent the same "Pinned evidence", so
+the reads the guard counts are always reads that the call producing the verdict received.
 
 **Per-fallback dollar cap.** A fallback may set `max_cost_usd`, its own per-run cap
 summed over every agent of the role that names it (it needs prices). It is enforced
@@ -210,13 +213,17 @@ counted as a charge.
 If the plan reports its limit during a call (a limit error, or for Claude Code a
 rejected rate-limit event), the call is served once by the fallback, never retried on
 the plan, and fails with the error when there is no fallback. The switch and its reason
-are journaled on the fallback call.
+are journaled on the fallback call. A refusal on billing or tool policy (an API-billing indication, a
+login that cannot be confirmed as the plan, tools outside the read-only set) is terminal
+and checked first: it never switches to the fallback, even when the same output also
+reports a limit.
 
 - **codex:** the app server (`codex app-server`, experimental) answers
   `account/rateLimits/read` with the plan's primary and secondary windows; only that
   method and `initialize` are called. If that fails, the newest `rate_limits` object in
-  `$CODEX_HOME/sessions` (default `~/.codex/sessions`) is used when its windows have not
-  reset; agency's own runs are `--ephemeral` and write no log, so this reflects the
+  `$CODEX_HOME/sessions` (default `~/.codex/sessions`), by its event timestamp across
+  the recent session files (not by file modification time), is used when its windows
+  have not reset; agency's own runs are `--ephemeral` and write no log, so this reflects the
   operator's interactive use. The percentage rule uses the CLI's default `codex` bucket.
 - **claude-code:** Claude Code documents no way to read plan usage ahead of a call
   (its usage figures go only to interactive status lines). The quota is therefore unknown

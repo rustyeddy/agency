@@ -310,11 +310,33 @@ func TestLimitBeforeAnyInitStillSwitchesButIsNotAPlanCall(t *testing.T) {
 	if q, qerr := a.Quota(context.Background()); qerr != nil || !q.Reached {
 		t.Errorf("the limit is remembered: %+v %v", q, qerr)
 	}
-	// A limit message in the result, with an unconfirmed login, is the same.
-	write(t, filepath.Join(data, "run.out"), strings.Replace(initPlan, `"oauth"`, `"none"`, 1)+
-		`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your weekly limit"}`+"\n")
-	res, err = New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{})
-	if !errors.Is(err, llm.ErrQuota) || res.Billing == llm.BillingPlan {
-		t.Fatalf("res = %+v err = %v", res, err)
+}
+
+// A result that shows API billing or a tool-policy violation is terminal even
+// when it also reports a limit: it must never be moved to a paid fallback.
+func TestBillingAndPolicyViolationsAreTerminalEvenWithALimit(t *testing.T) {
+	limit := `{"type":"result","subtype":"success","is_error":true,"result":"You've hit your weekly limit"}` + "\n"
+	rejected := `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":99999999999}}` + "\n"
+	for name, tc := range map[string]struct {
+		run  string
+		want error
+	}{
+		"api key":          {strings.Replace(initPlan, `"oauth"`, `"ANTHROPIC_API_KEY"`, 1) + limit, ErrAPIBilling},
+		"none":             {strings.Replace(initPlan, `"oauth"`, `"none"`, 1) + rejected + limit, ErrAPIBilling},
+		"unexpected tools": {strings.Replace(initPlan, `"Glob"`, `"Glob","Bash"`, 1) + rejected + limit, ErrToolPolicy},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), tc.run)
+			write(t, filepath.Join(data, "run.code"), "1")
+			a := New(bin, "m", "", env(nil))
+			res, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, tc.want) || !errors.Is(err, llm.ErrRefused) || errors.Is(err, llm.ErrQuota) || res.Billing == llm.BillingPlan {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+			if _, qerr := a.Quota(context.Background()); !errors.Is(qerr, llm.ErrQuotaUnknown) {
+				t.Errorf("a refused call must not mark the plan exhausted: %v", qerr)
+			}
+		})
 	}
 }

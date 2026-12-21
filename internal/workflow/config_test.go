@@ -119,7 +119,9 @@ func TestPlanProvidersAndFallbackValidation(t *testing.T) {
 			c.LLM.Fallback.MaxCostUSD = 2
 			c.LLM.Fallback.InputUSDPerMTok = 0
 		},
-		"cap on a primary": func(c *Config) { c.LLM = &LLM{Provider: "claude", Model: "m", MaxCostUSD: 2} },
+		"cap on a primary":              func(c *Config) { c.LLM = &LLM{Provider: "claude", Model: "m", MaxCostUSD: 2} },
+		"fallback without prices":       func(c *Config) { c.LLM.Fallback.InputUSDPerMTok, c.LLM.Fallback.OutputUSDPerMTok = 0, 0 },
+		"fallback without output price": func(c *Config) { c.LLM.Fallback.OutputUSDPerMTok = 0 },
 	} {
 		if err := planConfig(mod).Validate(); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -128,7 +130,7 @@ func TestPlanProvidersAndFallbackValidation(t *testing.T) {
 }
 
 func TestPlanFieldsAreStrictlyDecoded(t *testing.T) {
-	const ok = `{"llm":{"provider":"codex","model":"m","quota_switch_percent":80,"fallback":{"provider":"openrouter","model":"x"}},` +
+	const ok = `{"llm":{"provider":"codex","model":"m","quota_switch_percent":80,"fallback":{"provider":"openrouter","model":"x","input_usd_per_mtok":1,"output_usd_per_mtok":2}},` +
 		`"agents":[{"id":"a","role":"R"}],"skills":[],"tools":[],"workflows":[{"id":"w","agents":["a"]}]}`
 	if _, err := Decode(strings.NewReader(ok)); err != nil {
 		t.Fatal(err)

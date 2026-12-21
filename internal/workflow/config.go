@@ -146,6 +146,11 @@ func (l LLM) validate(where string, fallback bool) error {
 	if l.MaxCostUSD > 0 && (l.InputUSDPerMTok <= 0 || l.OutputUSDPerMTok <= 0) {
 		return fmt.Errorf("%s: max_cost_usd needs positive input_usd_per_mtok and output_usd_per_mtok", where)
 	}
+	// A fallback's calls are metered: without prices their cost is unknown and
+	// no dollar cap could ever apply to them, so every fallback names its own.
+	if fallback && (l.InputUSDPerMTok <= 0 || l.OutputUSDPerMTok <= 0) {
+		return fmt.Errorf("%s: a fallback needs positive input_usd_per_mtok and output_usd_per_mtok", where)
+	}
 	return l.validatePlan(where)
 }
 

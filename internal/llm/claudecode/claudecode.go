@@ -53,7 +53,11 @@ const subscriptionKeySource = "oauth"
 
 // ErrAPIBilling is wrapped by the error of a call refused because it would be
 // billed to an API account, not the plan. It is never retried or switched.
-var ErrAPIBilling = errors.New("claude code would bill the API, not the subscription plan")
+var ErrAPIBilling = fmt.Errorf("claude code would bill the API, not the subscription plan: %w", llm.ErrRefused)
+
+// ErrToolPolicy is wrapped by the error of a call whose session offered tools
+// outside the read-only set. Terminal, like ErrAPIBilling.
+var ErrToolPolicy = fmt.Errorf("claude code offered tools outside the read-only set: %w", llm.ErrRefused)
 
 // Agent runs one model through `claude -p`.
 type Agent struct {
@@ -156,24 +160,27 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 	// Exhaustion is recognised on its own, whether or not billing was
 	// confirmed: the call is then not a plan call (its billing stays unknown),
 	// but the plan is out and the fallback may take over.
-	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource
 	limited := ev.limited || (ev.isError && llm.QuotaMessage(ev.errText))
-	if limited {
-		a.block(ev)
-	}
+	// Order matters: an affirmative API-billing indication or a tool-policy
+	// violation is terminal, never moved to a fallback even when the same output
+	// reports a limit. Only then a limit (billing unknown when no init was seen).
 	switch {
+	case ev.initSeen && ev.apiKeySource != subscriptionKeySource:
+		out.Billing = ""
+		return out, fmt.Errorf("claude code: the session authenticated with apiKeySource %q, not a subscription login: %w",
+			llm.Redact(ev.apiKeySource), ErrAPIBilling)
+	case ev.initSeen && !subset(ev.tools, Tools):
+		out.Billing = ""
+		return out, fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(ev.tools, ",")), Tools)
 	case limited:
-		if !confirmed {
-			out.Billing = ""
+		a.block(ev)
+		if !ev.initSeen {
+			out.Billing = "" // Billing was never confirmed.
 		}
 		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(ev.errText))
-	case !confirmed:
-		// No affirmative evidence of a subscription login: not a plan call.
+	case !ev.initSeen:
 		out.Billing = ""
-		return out, fmt.Errorf("claude code: the session did not confirm a subscription login (apiKeySource %q, init seen %v): %w",
-			llm.Redact(ev.apiKeySource), ev.initSeen, ErrAPIBilling)
-	case !subset(ev.tools, Tools):
-		return out, fmt.Errorf("claude code: the session offered tools %v, not only %v", llm.Redact(strings.Join(ev.tools, ",")), Tools)
+		return out, fmt.Errorf("claude code: no init message, so no confirmation of a subscription login: %w", ErrAPIBilling)
 	case runErr != nil && (errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil):
 		return out, runErr
 	case ev.isError:

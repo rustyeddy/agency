@@ -557,3 +557,27 @@ func TestDeclaredEvidenceFillsRunVariablesAndReadsOnlyWhatIsDeclared(t *testing.
 		t.Fatalf("err = %v calls = %v", err, calls)
 	}
 }
+
+// A call the plan provider refused on billing or tool policy is terminal: it is
+// not moved to the paid fallback even if the same output also said "limit".
+func TestRefusedPlanCallNeverSwitchesToTheFallback(t *testing.T) {
+	for name, err := range map[string]error{
+		"api billing + limit": errors.Join(llm.ErrQuota, llm.ErrRefused, errors.New("apiKeySource")),
+		"policy + limit":      errors.Join(llm.ErrRefused, llm.ErrQuota),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan, fb := newPlan("", used(1, 1)), reply(goodJSON)
+			plan.run = func(context.Context, llm.Request) (llm.Response, error) { return llm.Response{}, err }
+			r, j := planRT(t, plan, fb)
+			if _, got := r.Execute(context.Background(), task("R"), nil); !errors.Is(got, llm.ErrRefused) {
+				t.Fatalf("err = %v", got)
+			}
+			if len(plan.reqs) != 1 || len(fb.reqs) != 0 {
+				t.Fatalf("plan calls %d, fallback calls %d", len(plan.reqs), len(fb.reqs))
+			}
+			if ids, _ := j.List("model_call"); len(ids) != 1 {
+				t.Fatalf("records = %v", ids)
+			}
+		})
+	}
+}

@@ -16,6 +16,13 @@ const BillingPlan = "plan"
 // usage limit is reached. It is never retried against the same plan.
 var ErrQuota = errors.New("plan usage limit reached")
 
+// ErrRefused is wrapped by the error of a call a plan provider refused on
+// policy: not confirmed as plan-billed (an API login, no evidence of a
+// subscription) or outside its tool policy. It is terminal: such a call is
+// never moved to a fallback, whatever else the same output says (a limit
+// error included), and never retried.
+var ErrRefused = errors.New("call refused: billing or tool policy")
+
 // ErrQuotaUnknown is returned by a QuotaReader that cannot tell how much of
 // the plan is used. Unknown is not "available" and not "exhausted".
 var ErrQuotaUnknown = errors.New("plan quota unknown")

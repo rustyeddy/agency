@@ -332,7 +332,7 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 // limits. A plan entry first reads its quota and, when the plan is used up or
 // reports its limit reached (before or during the call), the call is served by
 // the entry's fallback, if it has one. The plan is never retried after that.
-func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm.Request, evidence func(context.Context) (string, error)) (llm.Response, int, error) {
+func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm.Request, evidence *evidenceReader) (llm.Response, int, error) {
 	cur, note, tries := &e, switchNote{}, 0
 	var qs quotaState
 	switch {
@@ -355,10 +355,17 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		// A plan provider has no agency tools: agency reads the pinned evidence
 		// itself, through those tools, and hands it over with the prompt.
 		extra := ""
-		if cur.plan && evidence != nil {
-			var eerr error
-			if extra, eerr = evidence(ctx); eerr != nil {
-				return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, eerr)
+		if evidence != nil {
+			if cur.plan {
+				var eerr error
+				if extra, eerr = evidence.read(ctx); eerr != nil {
+					return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, eerr)
+				}
+			} else if evidence.done {
+				// The plan call was started on this evidence and then hit its
+				// limit: the fallback gets the same text, so the reads the
+				// guard counted are reads the verdict's author received.
+				extra = evidence.text
 			}
 		}
 		n, err := r.reserve(task.RunID, cur.plan)
@@ -395,7 +402,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 			return res, n, nil
 		}
 		// The plan ran out during the call: switch, once, without a retry.
-		if cur == &e && e.plan && e.fallback != nil && errors.Is(err, llm.ErrQuota) && ctx.Err() == nil {
+		if cur == &e && e.plan && e.fallback != nil && errors.Is(err, llm.ErrQuota) && !errors.Is(err, llm.ErrRefused) && ctx.Err() == nil {
 			cur, note, tries = e.fallback, e.switchNote(err.Error()), 0
 			slog.Warn("plan limit reached; switching to the fallback", "run", task.RunID, "agent", task.Agent.ID)
 			continue
@@ -732,4 +739,20 @@ func parseOutput(text string) (modelOutput, error) {
 		return a, errors.New("findings is required")
 	}
 	return a, nil
+}
+
+// AgentFor returns the agent a role runs on, or its fallback's. It exists so
+// that tests of the composition can point an API provider at a local server.
+func (r *Runtime) AgentFor(role string, fallback bool) llm.Agent {
+	e, ok := r.roles[role]
+	if !ok {
+		return nil
+	}
+	if fallback {
+		if e.fallback == nil {
+			return nil
+		}
+		return e.fallback.agent
+	}
+	return e.agent
 }

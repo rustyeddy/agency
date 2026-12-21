@@ -32,7 +32,7 @@ Pinned evidence. This role has no agency tools. Before calling you, agency read 
 // session's verdict guard (diff read in full, failed reads, truncation). It
 // returns text for the plan provider's prompt. It is nil when the agent has no
 // such tools or no tool caller exists.
-func (r *Runtime) evidenceReader(task workflow.Task, e entry, tools []llm.ToolDef, callTool workflow.CallTool) func(context.Context) (string, error) {
+func (r *Runtime) evidenceReader(task workflow.Task, e entry, tools []llm.ToolDef, callTool workflow.CallTool) *evidenceReader {
 	if callTool == nil {
 		return nil
 	}
@@ -62,11 +62,10 @@ func (r *Runtime) evidenceReader(task workflow.Task, e entry, tools []llm.ToolDe
 		return nil
 	}
 	serves := &servedBy{billing: llm.BillingPlan, provider: e.llm.Provider, model: e.llm.Model}
-	var done bool
-	var text string
-	return func(ctx context.Context) (string, error) {
-		if done {
-			return text, nil
+	ev := &evidenceReader{}
+	ev.read = func(ctx context.Context) (string, error) {
+		if ev.done {
+			return ev.text, nil
 		}
 		var b strings.Builder
 		b.WriteString(evidenceIntro)
@@ -114,9 +113,20 @@ func (r *Runtime) evidenceReader(task workflow.Task, e entry, tools []llm.ToolDe
 				b.WriteString(more)
 			}
 		}
-		done, text = true, b.String()
-		return text, nil
+		ev.done, ev.text = true, b.String()
+		return ev.text, nil
 	}
+	return ev
+}
+
+// evidenceReader pre-reads once per Execute. Once it has, every later call of
+// that Execute, whichever provider serves it, is sent the same evidence: the
+// verdict guard counts those reads, so whoever produces the verdict must have
+// been given them.
+type evidenceReader struct {
+	read func(context.Context) (string, error)
+	done bool
+	text string
 }
 
 type evidenceRead struct {

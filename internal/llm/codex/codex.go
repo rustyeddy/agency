@@ -50,7 +50,7 @@ const chatGPTLogin = "Logged in using ChatGPT"
 
 // ErrAPIBilling is wrapped by the error of a call refused because Codex is not
 // affirmatively signed in with a ChatGPT plan, so it might bill an API account.
-var ErrAPIBilling = errors.New("codex is not confirmed to be signed in with a ChatGPT plan")
+var ErrAPIBilling = fmt.Errorf("codex is not confirmed to be signed in with a ChatGPT plan: %w", llm.ErrRefused)
 
 // checkLogin asks the CLI how it is signed in, with the minimal environment,
 // before every call: a login can change between calls, and each call is only

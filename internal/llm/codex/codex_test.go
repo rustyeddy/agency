@@ -377,3 +377,41 @@ func TestSessionLogScanSpansRecentFilesNewestFirstAndIgnoresOldOnes(t *testing.T
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// An older session written to more recently must not supply its older
+// snapshot: the newest snapshot by event timestamp wins across files.
+func TestSessionLogSnapshotIsChosenByEventTimeNotFileTime(t *testing.T) {
+	bin, _ := fakeCodex(t)
+	home := t.TempDir()
+	root := filepath.Join(home, ".codex", "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour).Unix()
+	snap := func(at time.Time, used string) string {
+		return `{"timestamp":"` + at.UTC().Format(time.RFC3339Nano) + `","payload":{"rate_limits":{"primary":{"used_percent":` + used +
+			`,"window_minutes":300,"resets_at":` + itoa(future) + `}}}}` + "\n"
+	}
+	put := func(name, content string, age time.Duration) {
+		p := filepath.Join(root, name)
+		write(t, p, content)
+		at := time.Now().Add(-age)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	// Modified most recently, but its last snapshot is two hours old.
+	put("rollout-old-session.jsonl", snap(now.Add(-2*time.Hour), "10.0")+`{"payload":{"type":"agent_message"}}`+"\n", time.Minute)
+	// Modified earlier, with the newest snapshot.
+	put("rollout-new-session.jsonl", snap(now.Add(-10*time.Minute), "93.0"), 5*time.Minute)
+	// No timestamp at all: ranks below any timestamped snapshot.
+	put("rollout-undated.jsonl", `{"payload":{"rate_limits":{"primary":{"used_percent":1.0,"window_minutes":300,"resets_at":`+itoa(future)+`}}}}`+"\n", 0)
+	q, err := New(bin, "m", "", env(map[string]string{"HOME": home})).Quota(context.Background())
+	if err != nil || q.Source != "codex_session_log" || q.Windows[0].UsedPercent != 93 {
+		t.Fatalf("q = %+v err = %v", q, err)
+	}
+	if _, over := q.Over(90); !over {
+		t.Error("the newest snapshot is over the threshold")
+	}
+}

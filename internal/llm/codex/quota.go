@@ -169,9 +169,11 @@ func windows(m map[string]*window, now time.Time, skipStale bool) []llm.QuotaWin
 }
 
 // logQuota reads the most recent valid rate_limits snapshot from the recent
-// session logs: files modified within logMaxAge, newest first, at most
-// logMaxFiles of them; the first file that holds a snapshot with a window that
-// has not reset wins. Only the rate_limits object is decoded; no conversation
+// session logs: files modified within logMaxAge, at most logMaxFiles of them.
+// Every one is read, and the snapshot with the newest event timestamp wins: a
+// file's modification time says nothing about when its last snapshot was taken
+// (an older session can be written to later). A snapshot without a readable
+// timestamp ranks below any that has one. Only the rate_limits object is decoded; no conversation
 // content is kept. Ephemeral runs (the ones agency starts) write no log, so
 // this reflects the operator's own interactive use.
 func (a *Agent) logQuota() (llm.Quota, error) {
@@ -187,12 +189,20 @@ func (a *Agent) logQuota() (llm.Quota, error) {
 	if err != nil {
 		return llm.Quota{}, err
 	}
+	var best llm.Quota
+	var bestAt time.Time
+	found := false
 	for _, f := range files {
-		if q, ok := a.snapshotIn(f); ok {
-			return q, nil
+		// Files come newest-modified first, so among equal timestamps (or none)
+		// the most recently written file is kept.
+		if q, at, ok := a.snapshotIn(f); ok && (!found || at.After(bestAt)) {
+			best, bestAt, found = q, at, true
 		}
 	}
-	return llm.Quota{}, errors.New("no current rate_limits snapshot in the recent session logs")
+	if !found {
+		return llm.Quota{}, errors.New("no current rate_limits snapshot in the recent session logs")
+	}
+	return best, nil
 }
 
 // recentLogs lists *.jsonl files under root modified since cutoff, newest
@@ -233,21 +243,22 @@ func recentLogs(root string, cutoff time.Time) ([]string, error) {
 }
 
 // snapshotIn finds the last rate_limits object of a log's tail whose windows
-// have not all reset.
-func (a *Agent) snapshotIn(file string) (llm.Quota, bool) {
+// have not all reset, and the event timestamp of its line (zero when absent or
+// unreadable).
+func (a *Agent) snapshotIn(file string) (llm.Quota, time.Time, bool) {
 	f, err := os.Open(file)
 	if err != nil {
-		return llm.Quota{}, false
+		return llm.Quota{}, time.Time{}, false
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return llm.Quota{}, false
+		return llm.Quota{}, time.Time{}, false
 	}
 	off := max(st.Size()-logTail, 0)
 	data, err := io.ReadAll(io.NewSectionReader(f, off, st.Size()-off))
 	if err != nil {
-		return llm.Quota{}, false
+		return llm.Quota{}, time.Time{}, false
 	}
 	lines := bytes.Split(data, []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -255,7 +266,8 @@ func (a *Agent) snapshotIn(file string) (llm.Quota, bool) {
 			continue
 		}
 		var l struct {
-			Payload struct {
+			Timestamp string `json:"timestamp"`
+			Payload   struct {
 				RateLimits *struct {
 					Primary, Secondary *logWindow
 					Reached            *string `json:"rate_limit_reached_type"`
@@ -272,11 +284,12 @@ func (a *Agent) snapshotIn(file string) (llm.Quota, bool) {
 			}
 		}
 		if q := (llm.Quota{Source: "codex_session_log", Windows: windows(ws, a.now(), true), Reached: rl.Reached != nil}); len(q.Windows) > 0 {
-			return q, true
+			at, _ := time.Parse(time.RFC3339Nano, l.Timestamp)
+			return q, at, true
 		}
-		return llm.Quota{}, false // The newest snapshot of this file is stale, so is the rest of it.
+		return llm.Quota{}, time.Time{}, false // The newest snapshot of this file is stale, so is the rest of it.
 	}
-	return llm.Quota{}, false
+	return llm.Quota{}, time.Time{}, false
 }
 
 type logWindow struct {
