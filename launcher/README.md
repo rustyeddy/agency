@@ -1,29 +1,76 @@
 # SDLC launcher
 
 The runtime-agnostic SDLC pipeline: pinned preflights, a read-only PR review,
-bounded local development, gated publication, merge help and post-merge cleanup.
-No agent runtime is required — model access is a single direct API call to
-Anthropic, OpenAI or OpenRouter, and the only local dependencies are `git`,
-`gh`, Python 3 and (for development only) the Claude Code CLI.
+local development checked by the repository's own checks, gated publication,
+merge help and post-merge cleanup. No agent runtime is required. The only local
+dependencies are `git`, `gh`, Python 3 and (for development only) the Claude
+Code CLI; Podman only if you opt into containerized checks.
 
 ## Configuration
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
+| `AGENCY_REPOS` | Path of the repository map (below) | `~/.config/agency/repos.json` |
 | `SDLC_PROVIDER` | `anthropic`, `openai` or `openrouter` | `anthropic` |
-| `SDLC_MODEL` | The pinned model for preflight/review calls | required |
+| `SDLC_MODEL` | The pinned model for preflight, planning and review calls | required |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY` | API key for the chosen provider | required |
-| `SDLC_HOME` | State root for worktrees, scratch and intake | `~/.sdlc` |
+| `SDLC_HOME` | State root for run records, scratch and intake | `~/.sdlc` |
 
-For `sdlc_develop.py`, the developer worker is Claude Code; it either uses the
-pinned `claude.ai` Pro OAuth login or `ANTHROPIC_API_KEY` from the environment.
+### Repository map
+
+Repository shortcuts are operator configuration, not part of this repository:
+they name machine-specific paths. The launcher reads them from
+`~/.config/agency/repos.json`, or from the file `AGENCY_REPOS` names.
+
+```json
+{
+  "version": 1,
+  "repos": [
+    {"shortcut": "example", "github": "owner/example", "checkout": "~/src/example"},
+    {"shortcut": "service", "github": "https://github.com/owner/service", "checkout": "/srv/service",
+     "container": "docker.io/library/golang:1.25.1-bookworm"}
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Required, `1`. |
+| `shortcut` | Required. Lower-case letters, digits, `-` and `_`; not `issue` or `pr`. |
+| `github` | Required. `OWNER/NAME` or `https://github.com/OWNER/NAME`. |
+| `checkout` | Required. The local clone; absolute or starting with `~`. Its `origin` must name the same repository. |
+| `container` | Optional. A cached Podman image that `sdlc_develop.py` runs this repository's checks in (offline). |
+
+Parsing is strict. Unknown or missing fields, a duplicate shortcut, repository
+or checkout, and any other version are errors. If the file is missing or a
+shortcut is unknown, the launcher stops and names the file. Targets are
+`example 72`, `example issue 72`, `example pr 72`, or the exact
+`https://github.com/owner/example/issues/72` / `.../pull/72` URL of any mapped
+repository.
+
+### Model routing
+
+Work that needs a Claude model (for example Sonnet for coding) runs through the
+Claude Code subscription first and falls back to the same model on the
+OpenRouter API. Work that needs an OpenAI model (for example a GPT model for
+code review) runs through Codex first and falls back to the OpenRouter API.
+Claude Code and Codex are not fallbacks for each other.
+
+The launcher does not follow this yet. Two gaps:
+
+- `sdlc_develop.py` runs its developer through Claude Code, using either the
+  `claude.ai` subscription login or `ANTHROPIC_API_KEY`. It has no automatic
+  OpenRouter fallback.
+- Preflight, planning and review in `sdlc_launch.py` and `sdlc_develop.py` make
+  a single direct API call to the provider pinned by `SDLC_PROVIDER`. They do
+  not go through Codex and have no fallback.
 
 ## Scripts
 
 | Script | Role |
 | --- | --- |
-| `sdlc_launch.py` | Resolve a target (`strategies 72`, exact URL) and run a pinned, tool-free dry run or read-only PR review. No writes. |
-| `sdlc_develop.py` | Implement one small Go issue locally: bounded package scoping, red regression, worktree, module builds, offline Podman gate. Never publishes. |
+| `sdlc_launch.py` | Resolve a target (`example 72`, exact URL) and run a pinned, tool-free dry run or read-only PR review. No writes. |
+| `sdlc_develop.py` | Implement one issue locally in any language: plan a file scope, create a sibling worktree, run the repository's checks before and after, independent review. Never publishes. |
 | `sdlc_publish.py` | Preview a verified candidate; with `--apply SHA256` commit the tested diff and open a draft PR. |
 | `gh-pr-merge.py` | SHA-pinned merge helper. |
 | `sdlc_cleanup.py` | Record PR-owned worktrees; preview/apply post-merge cleanup. |
@@ -31,6 +78,43 @@ pinned `claude.ai` Pro OAuth login or `ANTHROPIC_API_KEY` from the environment.
 
 The Hermes Desktop panel (`runtimes/hermes/plugins/sdlc-launcher/`) is a UI over
 these scripts; the skills in `skills/sdlc-*` are the operating procedures.
+
+## Development (`sdlc_develop.py`)
+
+- **Worktree.** A sibling of the mapped checkout,
+  `<parent of checkout>/<checkout name>-<issue>-<slug>` (for example
+  `~/src/example-110-short-slug`). It sits on a new branch `sdlc/<run>`
+  created from the verified `origin/main` commit. The operator's checkout is
+  never switched or edited. Run records, check logs and the checkpoint stay
+  under `$SDLC_HOME/worktrees/<run>/`.
+- **Checks.** Read from the base commit, never the working tree. The launcher
+  uses the `checks` list in `.agency.json` (the format in
+  [docs/sdlc.md](../docs/sdlc.md#settings-agencyjson)). If that list is absent,
+  it runs `make check` when the Makefile has a `check` target. If neither
+  exists, it stops before creating a worktree and asks for `.agency.json`
+  checks. Each check is split into words like a shell would and run without a
+  shell; put pipelines in a Makefile target. The launcher, not the model, runs
+  them on the base before any change and on the candidate. For each check it
+  records the command, exit code, base commit, index tree and log. Checks get
+  the operator environment minus variables that look like credentials. They
+  must not change tracked files or leave untracked files that are not ignored.
+  Ignored build outputs are removed afterwards so the worktree stays clean for
+  cleanup.
+- **Container: off by default.** Checks run directly in the worktree, so
+  candidate code runs as you, with your network access. To run them offline in
+  Podman instead, pass `--container IMAGE` or set `container` for the
+  repository in the map. `--no-container` overrides the map. Podman is only
+  needed when opted in.
+- **Scope.** A tool-free planner picks up to 64 files to read and up to 32
+  paths the developer may write, all from the pinned file list. Agency rejects
+  any write outside that scope, under `.git`, or through a symlink. The overall
+  limit is the evidence size, not the language or package count.
+- **Tests.** The developer is asked to add or update tests. This is advisory:
+  there is no language-independent way to prove a test failed before the
+  change, so no red gate is enforced. The changed test files are reported to
+  the reviewer and in the result.
+- Develop never commits, pushes or opens a PR. `sdlc_publish.py` does that
+  after review, and only with an explicit digest.
 
 ## Checks
 
