@@ -95,7 +95,7 @@ def main():
                 raise LaunchError('GitHub auto-delete is not enabled. No merge was attempted.')
             owned = manager.ownership()
             e = load_evidence(resolve_target(issue_url))
-            if owned != e.tree or e.verdict != 'NO BLOCKERS' or e.check != 'make check' or manager.git('rev-parse', 'HEAD', cwd=owned) != args.head:
+            if owned != e.tree or e.verdict != 'NO BLOCKERS' or not e.checks_passed or manager.git('rev-parse', 'HEAD', cwd=owned) != args.head:
                 raise LaunchError('Required local review, tests, and ownership do not match the authorized PR head.')
             diff = command(manager.args('diff', '--no-ext-diff', '--no-textconv', e.base, args.head, '--', cwd=owned)).stdout
             if sha256(diff.encode()).hexdigest() != e.digest:

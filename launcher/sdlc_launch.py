@@ -27,10 +27,16 @@ SKILL = 'sdlc-runner'
 MODEL_NAME = r'[A-Za-z0-9][A-Za-z0-9._/-]{0,119}'
 MAX_TOKENS = 4096
 TIMEOUT_SECONDS = 120
-REPOS = {'strategies': 'rustyeddy/strategies', 'trader': 'rustyeddy/trader'}
 NUMBER = r'[1-9][0-9]{0,9}'
-SHORTCUT = re.compile(rf'(strategies|trader)\s+(?:(issue|pr)\s+)?({NUMBER})')
-URL = re.compile(rf'https://github\.com/rustyeddy/(strategies|trader)/(issues|pull)/({NUMBER})')
+SHORTCUT_NAME = r'[a-z][a-z0-9_-]{0,31}'
+REPO_NAME = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}'
+SHORTCUT = re.compile(rf'({SHORTCUT_NAME})\s+(?:(issue|pr)\s+)?({NUMBER})')
+URL = re.compile(rf'https://github\.com/({REPO_NAME})/(issues|pull)/({NUMBER})')
+REPOS_ENV = 'AGENCY_REPOS'
+REPOS_VERSION = 1
+REPO_FIELDS = {'shortcut', 'github', 'checkout'}
+REPO_OPTIONAL = {'container'}
+RESERVED_SHORTCUTS = {'issue', 'pr'}
 
 
 class LaunchError(RuntimeError):
@@ -38,8 +44,101 @@ class LaunchError(RuntimeError):
 
 
 def sdlc_home():
-    """State root for worktrees, scratch and intake. SDLC_HOME overrides ~/.sdlc."""
+    """State root for run records, scratch and intake. SDLC_HOME overrides ~/.sdlc."""
     return Path(os.environ.get('SDLC_HOME', str(Path.home() / '.sdlc')))
+
+
+@dataclass(frozen=True)
+class Repo:
+    """One operator-mapped repository: shortcut, GitHub owner/name and local checkout."""
+    shortcut: str
+    repo: str
+    checkout: Path
+    container: str | None = None
+
+
+def repos_path(environ=os.environ):
+    """The operator's repository map. AGENCY_REPOS overrides ~/.config/agency/repos.json."""
+    value = environ.get(REPOS_ENV)
+    return Path(value).expanduser() if value else Path.home() / '.config' / 'agency' / 'repos.json'
+
+
+def _no_duplicate_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise LaunchError(f'duplicate field {next(k for k in keys if keys.count(k) > 1)!r}')
+    return dict(pairs)
+
+
+def _github_repo(value):
+    if not isinstance(value, str):
+        return None
+    text = value.removeprefix('https://github.com/').removesuffix('.git')
+    return text if re.fullmatch(REPO_NAME, text) and '..' not in text else None
+
+
+def parse_repos(text, source='repos.json'):
+    """Strictly decode a repository map. Unknown, missing or duplicate entries are errors."""
+    try:
+        data = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except (ValueError, LaunchError) as exc:
+        raise LaunchError(f'{source}: invalid JSON ({exc}).') from exc
+    if not isinstance(data, dict) or set(data) != {'version', 'repos'}:
+        raise LaunchError(f'{source}: expected exactly the fields "version" and "repos".')
+    if type(data['version']) is not int or data['version'] != REPOS_VERSION:
+        raise LaunchError(f'{source}: "version" must be {REPOS_VERSION}.')
+    if not isinstance(data['repos'], list) or not data['repos']:
+        raise LaunchError(f'{source}: "repos" must be a non-empty list.')
+    repos, seen_repo, seen_checkout = {}, set(), set()
+    for index, row in enumerate(data['repos']):
+        where = f'{source}: repos[{index}]'
+        if not isinstance(row, dict):
+            raise LaunchError(f'{where} must be an object.')
+        if missing := REPO_FIELDS - set(row):
+            raise LaunchError(f'{where} is missing {", ".join(sorted(missing))}.')
+        if unknown := set(row) - REPO_FIELDS - REPO_OPTIONAL:
+            raise LaunchError(f'{where} has unknown field {", ".join(sorted(unknown))}.')
+        shortcut, checkout, container = row['shortcut'], row['checkout'], row.get('container')
+        if not isinstance(shortcut, str) or not re.fullmatch(SHORTCUT_NAME, shortcut) or shortcut in RESERVED_SHORTCUTS:
+            raise LaunchError(f'{where}: shortcut must be lower-case letters, digits, "-" or "_" (not issue/pr).')
+        if shortcut in repos:
+            raise LaunchError(f'{where}: duplicate shortcut {shortcut!r}.')
+        if (repo := _github_repo(row['github'])) is None:
+            raise LaunchError(f'{where}: github must be OWNER/NAME or https://github.com/OWNER/NAME.')
+        if repo.lower() in seen_repo:
+            raise LaunchError(f'{where}: {repo} is mapped twice.')
+        if not isinstance(checkout, str) or not checkout.strip():
+            raise LaunchError(f'{where}: checkout must be a directory path.')
+        path = Path(checkout).expanduser()
+        if not path.is_absolute():
+            raise LaunchError(f'{where}: checkout must be absolute or start with ~.')
+        if path in seen_checkout:
+            raise LaunchError(f'{where}: checkout {path} is mapped twice.')
+        if container is not None and (not isinstance(container, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}', container)):
+            raise LaunchError(f'{where}: container must be an image reference.')
+        repos[shortcut] = Repo(shortcut, repo, path, container)
+        seen_repo.add(repo.lower())
+        seen_checkout.add(path)
+    return repos
+
+
+def load_repos(path=None):
+    path = Path(path) if path is not None else repos_path()
+    try:
+        text = path.read_text(encoding='utf-8')
+    except FileNotFoundError as exc:
+        raise LaunchError(f'No repository map at {path}. Create it (see launcher/README.md) '
+                          f'or point {REPOS_ENV} at one.') from exc
+    except OSError as exc:
+        raise LaunchError(f'The repository map {path} could not be read ({type(exc).__name__}).') from exc
+    return parse_repos(text, str(path))
+
+
+def lookup_repo(alias, repos=None):
+    repos = load_repos() if repos is None else repos
+    if alias not in repos:
+        raise LaunchError(f'Unknown repository shortcut {alias!r}. Known: {", ".join(sorted(repos))}.')
+    return repos[alias]
 
 
 @dataclass(frozen=True)
@@ -60,15 +159,21 @@ class Target:
         return 'review-only' if self.kind == 'pr' else 'issue-delivery-preflight'
 
 
-def parse_target(value):
+def parse_target(value, repos=None):
+    """Return (shortcut, number, kind or None) for `<shortcut> [issue|pr] N` or an exact GitHub URL."""
     text = value.strip()
     if match := SHORTCUT.fullmatch(text):
         alias, kind, number = match.groups()
+        lookup_repo(alias, repos)
         return alias, int(number), kind
     if match := URL.fullmatch(text):
-        alias, kind, number = match.groups()
+        repo, kind, number = match.groups()
+        repos = load_repos() if repos is None else repos
+        alias = next((r.shortcut for r in repos.values() if r.repo == repo), None)
+        if alias is None:
+            raise LaunchError(f'{repo} is not in the repository map ({repos_path()}).')
         return alias, int(number), 'issue' if kind == 'issues' else 'pr'
-    raise LaunchError('Use strategies 72, trader pr 72, or an exact GitHub issue/PR URL for either repo.')
+    raise LaunchError('Use <shortcut> 72, <shortcut> pr 72, or an exact GitHub issue/PR URL for a mapped repository.')
 
 
 def read_command(args):
@@ -80,10 +185,10 @@ def read_command(args):
         raise LaunchError(f'{purpose} failed.') from exc
 
 
-def resolve_target(value, read=read_command, *, allow_merged=False):
-    alias, number, expected_kind = parse_target(value)
-    repo = REPOS[alias]
-    checkout = Path.home() / 'src' / alias
+def resolve_target(value, read=read_command, *, allow_merged=False, repos=None):
+    repos = load_repos() if repos is None else repos
+    alias, number, expected_kind = parse_target(value, repos)
+    repo, checkout = repos[alias].repo, repos[alias].checkout
     git = ['git', '-C', str(checkout)]
     if Path(read(git + ['rev-parse', '--show-toplevel'])).resolve() != checkout.resolve():
         raise LaunchError(f'Unexpected Git checkout root for {alias}.')
@@ -261,7 +366,7 @@ def review_pr(target, read=read_command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', nargs='+', help='for example: strategies 72')
+    parser.add_argument('target', nargs='+', help='for example: example 72 (a shortcut from the repository map)')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--resolve', action='store_true', help='preview a target without invoking a model')
     mode.add_argument('--dry-run', action='store_true', help='resolve target and show the proposed workflow')

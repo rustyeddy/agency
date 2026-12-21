@@ -1,19 +1,307 @@
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from sdlc_develop import LaunchError, build_repo, check_test, developer_call, format_go, package_inventory, package_parts, select_packages, write_files
+import sdlc_develop as d
+from sdlc_develop import LaunchError
+from sdlc_launch import parse_repos
+
+PY = sys.executable
 
 
-def events(*entries):
-    return '\n'.join(json.dumps(dict(Action=action, **({'Test': test} if test else {})))
-                     for action, test in entries)
+def git(path, *args):
+    return subprocess.check_output(['git', '-C', str(path), *args], text=True, stderr=subprocess.PIPE).strip()
 
 
-class DevelopTests(unittest.TestCase):
+def repo_with(root, files):
+    """A real local repository whose single commit holds `files`. Returns (path, base sha)."""
+    root.mkdir(parents=True, exist_ok=True)
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'config', 'user.name', 'Test')
+    git(root, 'config', 'user.email', 'test@example.invalid')
+    git(root, 'config', 'commit.gpgsign', 'false')
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding='utf-8')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-q', '-m', 'base')
+    return root, git(root, 'rev-parse', 'HEAD')
+
+
+def settings(**extra):
+    return json.dumps({'version': 1, 'default_branch': 'main', **extra})
+
+
+class SettingsTests(unittest.TestCase):
+    def test_decodes_the_go_side_format(self):
+        s = d.decode_settings(settings(instructions=['AGENTS.md'], checks=['npm test', 'make lint']))
+        self.assertEqual(s['checks'], ['npm test', 'make lint'])
+        self.assertEqual(d.decode_settings(settings())['checks'], [])
+
+    def test_strict_decoding(self):
+        for text in ('{', '[]', settings(extra=1), json.dumps({'version': 2, 'default_branch': 'main'}),
+                     json.dumps({'version': 1}), settings(default_branch='a..b'), settings(checks=['']),
+                     settings(checks=['make\ncheck']), settings(checks=['x'] * 17), settings(instructions=['../x']),
+                     settings(instructions=['a', 'a']), '{"version":1,"version":1,"default_branch":"main"}'):
+            with self.subTest(text=text), self.assertRaises(LaunchError):
+                d.decode_settings(text)
+
+
+class CheckDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.count = 0
+
+    def checks(self, files):
+        self.count += 1
+        repo, base = repo_with(self.root / f'repo{self.count}', files)
+        return d.repository_checks(['git', '-C', str(repo)], base)
+
+    def test_non_go_repository_uses_agency_json_checks_from_the_base_commit(self):
+        _, checks, source = self.checks({'package.json': '{}\n', 'index.js': '\n',
+                                         '.agency.json': settings(checks=['npm test', 'npm run lint'])})
+        self.assertEqual((checks, source), (['npm test', 'npm run lint'], '.agency.json'))
+
+    def test_working_tree_edits_do_not_change_the_checks(self):
+        repo, base = repo_with(self.root / 'repo', {'.agency.json': settings(checks=['pytest'])})
+        (repo / '.agency.json').write_text(settings(checks=['true']))
+        self.assertEqual(d.repository_checks(['git', '-C', str(repo)], base)[1], ['pytest'])
+
+    def test_falls_back_to_make_check(self):
+        for files in ({'Makefile': 'all:\n\ttrue\ncheck: all\n\ttrue\n'},
+                      {'Makefile': 'check:\n\ttrue\n', '.agency.json': settings()}):
+            with self.subTest(files=sorted(files)):
+                _, checks, source = self.checks(files)
+                self.assertEqual((checks, source), (['make check'], 'Makefile'))
+
+    def test_no_checks_stops_with_a_clear_message(self):
+        for files in ({'README.md': 'x\n'}, {'Makefile': 'test:\n\ttrue\nchecks := 1\n'}):
+            with self.subTest(files=sorted(files)):
+                with self.assertRaisesRegex(LaunchError, r'names no checks.*"checks" list.*No worktree created'):
+                    self.checks(files)
+
+    def test_symlinked_settings_are_never_followed(self):
+        repo, _ = repo_with(self.root / 'repo', {'real.json': settings(checks=['true'])})
+        (repo / '.agency.json').symlink_to('real.json')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-q', '-m', 'link')
+        with self.assertRaisesRegex(LaunchError, 'not a regular file'):
+            d.repository_checks(['git', '-C', str(repo)], git(repo, 'rev-parse', 'HEAD'))
+
+
+class RunChecksTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo, self.base = repo_with(self.root / 'repo', {'README.md': 'x\n'})
+        self.evidence = self.root / 'evidence'
+        self.evidence.mkdir()
+
+    def test_checks_run_directly_in_the_worktree_by_default(self):
+        check = f'{PY} -c "import os; print(os.getcwd())"'
+        records = d.run_checks(self.repo, [check], self.evidence, 'candidate', base=self.base)
+        self.assertEqual(records[0]['exit_code'], 0)
+        self.assertEqual(records[0]['command'], check)
+        self.assertEqual(records[0]['base_sha'], self.base)
+        self.assertEqual(records[0]['tree'], git(self.repo, 'write-tree'))
+        self.assertIsNone(records[0]['container'])
+        log = (self.evidence / records[0]['log']).read_text()
+        self.assertIn(str(self.repo.resolve()), log)
+        self.assertIn('exit 0', log)
+
+    def test_never_calls_podman_unless_opted_in(self):
+        calls = []
+
+        def run(args, **kw):
+            calls.append((args, kw))
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        d.run_checks(self.repo, ['make check'], self.evidence, 's', base=self.base, run=run)
+        self.assertEqual(calls[-1][0], ['make', 'check'])
+        self.assertEqual(calls[-1][1]['cwd'], self.repo)
+        d.run_checks(self.repo, ['make check'], self.evidence, 's', base=self.base, container='img:1', run=run)
+        args = calls[-1][0]
+        self.assertEqual(args[:2], ['podman', 'run'])
+        self.assertIn('--network=none', args)
+        self.assertEqual(args[-3:], ['img:1', 'make', 'check'])
+
+    def test_container_is_off_by_default_and_opt_in_by_flag_or_map(self):
+        repos = parse_repos(json.dumps({'version': 1, 'repos': [
+            {'shortcut': 'plain', 'github': 'owner/plain', 'checkout': '/a'},
+            {'shortcut': 'boxed', 'github': 'owner/boxed', 'checkout': '/b', 'container': 'img:1'}]}))
+        self.assertIsNone(d.select_container(repos['plain'], None))
+        self.assertEqual(d.select_container(repos['plain'], 'img:2'), 'img:2')
+        self.assertEqual(d.select_container(repos['boxed'], None), 'img:1')
+        self.assertIsNone(d.select_container(repos['boxed'], ''))
+
+    def test_podman_is_only_required_when_opted_in(self):
+        with patch('sdlc_develop.shutil.which', return_value=None):
+            d.require_container_runtime(None)
+            with self.assertRaisesRegex(LaunchError, 'podman is not installed'):
+                d.require_container_runtime('img:1')
+
+    def test_first_failure_stops_and_is_reported(self):
+        checks = [f'{PY} -c "raise SystemExit(3)"', f'{PY} -c "print(1)"']
+        records = d.run_checks(self.repo, checks, self.evidence, 'baseline', base=self.base)
+        self.assertEqual([r['exit_code'] for r in records], [3])
+        with self.assertRaisesRegex(LaunchError, 'on the base commit.*exited 3'):
+            d.require_passed(records, checks, 'baseline')
+
+    def test_credentials_are_not_passed_to_checks(self):
+        env = d.check_env({'PATH': '/bin', 'HOME': '/h', 'ANTHROPIC_API_KEY': 'x', 'GH_TOKEN': 'y', 'DB_PASSWORD': 'z'})
+        self.assertEqual(env, {'PATH': '/bin', 'HOME': '/h'})
+
+    def test_unparseable_check_is_refused(self):
+        with self.assertRaises(LaunchError):
+            d.check_argv('echo "unterminated')
+
+
+class WorktreeTests(unittest.TestCase):
+    def test_worktree_is_a_sibling_of_the_checkout(self):
+        self.assertEqual(d.worktree_path(Path('/home/u/src/example'), 110, 'Short slug: fix the thing!'),
+                         Path('/home/u/src/example-110-short-slug-fix-the-thing'))
+        self.assertEqual(d.worktree_path(Path('/srv/example'), 7, '???'), Path('/srv/example-7-issue'))
+        self.assertLessEqual(len(d.slug('word ' * 40)), 32)
+
+    def test_owned_worktree_accepts_only_workflow_paths(self):
+        job = Path('/state/worktrees/example-7-abcdefabcdef')
+        checkout = Path('/home/u/src/example')
+        self.assertTrue(d.owned_worktree(checkout, 7, Path('/home/u/src/example-7-fix'), job))
+        self.assertTrue(d.owned_worktree(checkout, 7, job / 'tree', job))  # Runs from before this layout.
+        for path in ('/home/u/src/example', '/home/u/src/example-8-fix', '/tmp/example-7-fix',
+                     '/home/u/src/example-7-../x', 'example-7-fix'):
+            with self.subTest(path=path):
+                self.assertFalse(d.owned_worktree(checkout, 7, Path(path), job))
+
+
+    def test_failed_baseline_discards_only_the_fresh_worktree_and_branch(self):
+        with TemporaryDirectory() as tmp:
+            checkout, base = repo_with(Path(tmp) / 'src/example', {'README.md': 'x\n'})
+            gitc = ['git', '-C', str(checkout)]
+            tree = d.worktree_path(checkout, 3, 'Fix')
+            git(checkout, 'worktree', 'add', '-q', '-b', 'sdlc/example-3-abcdefabcdef', str(tree), base)
+            (tree / 'check-output.txt').write_text('left by a failing check')
+            self.assertIn('Removed', d.discard_fresh_worktree(gitc, tree, 'sdlc/example-3-abcdefabcdef', base))
+            self.assertFalse(tree.exists())
+            self.assertEqual(git(checkout, 'branch', '--list', 'sdlc/*'), '')
+            self.assertEqual(git(checkout, 'status', '--porcelain'), '')
+            git(checkout, 'worktree', 'add', '-q', '-b', 'sdlc/example-3-bbbbbbbbbbbb', str(tree), base)
+            git(tree, 'commit', '-q', '--allow-empty', '-m', 'someone else')
+            self.assertIn('kept', d.discard_fresh_worktree(gitc, tree, 'sdlc/example-3-bbbbbbbbbbbb', base))
+            self.assertTrue(tree.exists())
+
+class ScopeTests(unittest.TestCase):
+    def test_planner_scope_must_come_from_the_pinned_file_list(self):
+        files = ['src/app.py', 'tests/test_app.py']
+        answer = '{"eligible":true,"plan":"Add a flag","read":["src/app.py"],"write":["src/app.py","tests/test_flag.py"]}'
+        with patch('sdlc_develop.run_pinned_prompt', return_value=('s', answer)) as run:
+            self.assertEqual(d.plan_scope('u', 'a' * 40, {}, files, {}, ['pytest'])[1:],
+                             ('Add a flag', ['src/app.py'], ['src/app.py', 'tests/test_flag.py']))
+        self.assertIn('Any language', run.call_args.args[0])
+        for bad in ('{"eligible":true,"plan":"x","read":["missing.py"],"write":["a"]}',
+                    '{"eligible":true,"plan":"x","read":[],"write":[]}',
+                    '{"eligible":true,"plan":"x","read":[],"write":["../escape"]}',
+                    '{"eligible":true,"plan":"x","read":[],"write":[".git/config"]}'):
+            with self.subTest(bad=bad), patch('sdlc_develop.run_pinned_prompt', return_value=('s', bad)):
+                with self.assertRaises(LaunchError):
+                    d.plan_scope('u', 'a' * 40, {}, files, {}, ['pytest'])
+        with patch('sdlc_develop.run_pinned_prompt', return_value=('s', '{"eligible":false,"plan":"Which API?"}')):
+            with self.assertRaisesRegex(LaunchError, 'Which API'):
+                d.plan_scope('u', 'a' * 40, {}, files, {}, ['pytest'])
+
+    def test_output_cannot_write_outside_scope_or_through_symlinks(self):
+        with TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            (tree / 'bad.txt').symlink_to(tree / 'untouched')
+            (tree / 'elsewhere').symlink_to(tree, target_is_directory=True)
+            for name in ('../bad.go', 'bad.txt', '.git/config', 'elsewhere/nested.go', 'pkg/../ok.go', '/abs'):
+                with self.subTest(name=name), self.assertRaises(LaunchError):
+                    d.write_files(tree, {name: 'x\n'}, {name})
+            with self.assertRaises(LaunchError):
+                d.write_files(tree, {'notallowed.py': 'x\n'}, {'other.py'})
+            self.assertFalse((tree / 'untouched').exists())
+            d.write_files(tree, {'new/dir/mod.rs': 'fn main() {}\n'}, {'new/dir/mod.rs'})
+            self.assertEqual((tree / 'new/dir/mod.rs').read_text(), 'fn main() {}\n')
+
+    def test_test_files_are_reported_advisory(self):
+        self.assertEqual(d.tests_changed(['src/a.py', 'tests/test_a.py', 'pkg/a_test.go', 'web/a.test.ts', 'b.py']),
+                         ['pkg/a_test.go', 'tests/test_a.py', 'web/a.test.ts'])
+
+
+class CandidateTests(unittest.TestCase):
+    """implement_candidate end to end on a real sibling worktree, with the model calls stubbed."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        check = f'{PY} -c "import pathlib,sys; sys.exit(0 if \'answer = 42\' in pathlib.Path(\'app.py\').read_text() else 1)"'
+        self.checkout, self.base = repo_with(self.root / 'src/example', {
+            'app.py': 'answer = 0\n', '.gitignore': 'build/\n', '.agency.json': settings(checks=[check])})
+        self.tree = d.worktree_path(self.checkout, 5, 'Fix answer')
+        git(self.checkout, 'worktree', 'add', '-q', '-b', 'sdlc/example-5-abcdefabcdef', str(self.tree), self.base)
+        self.job = self.root / 'state/example-5-abcdefabcdef'
+        self.job.mkdir(parents=True)
+        self.cp = {'url': 'https://github.com/owner/example/issues/5', 'base': self.base, 'write': ['app.py', 'tests/test_app.py'],
+                   'read': ['app.py'], 'checks': [check], 'check_source': '.agency.json', 'container': None,
+                   'baseline_checks': [], 'claude_session': '00000000-0000-4000-8000-000000000001', 'plan': 'p'}
+        self.target = SimpleNamespace(url=self.cp['url'])
+        patches = [patch('sdlc_develop.result_for', return_value={}),
+                   patch('sdlc_develop.run_pinned_prompt', return_value=('review-1', 'NO BLOCKERS'))]
+        for p in patches:
+            self.addCleanup(p.stop)
+        self.review = [p.start() for p in patches][1]
+
+    def develop(self, files):
+        answer = json.dumps({'files': files})
+        with patch('sdlc_develop.developer_call', return_value=answer):
+            return d.implement_candidate(self.target, self.cp, self.job, self.tree, {}, {}, route=None)
+
+    def test_agency_runs_repository_checks_and_records_them(self):
+        self.assertEqual(self.tree.parent, self.checkout.parent)
+        result = self.develop({'app.py': 'answer = 42\n', 'tests/test_app.py': 'def test(): pass\n'})
+        self.assertEqual(result['checks'][0]['exit_code'], 0)
+        self.assertEqual(result['checks'][0]['base_sha'], self.base)
+        self.assertEqual(result['files'], ['app.py', 'tests/test_app.py'])
+        self.assertEqual(result['test_files_changed'], ['tests/test_app.py'])
+        self.assertEqual(result['regression_gate'], 'advisory')
+        self.assertEqual(result['worktree'], str(self.tree))
+        self.assertIn('run_by', self.review.call_args.args[0])
+        self.assertEqual(git(self.checkout, 'rev-parse', 'HEAD'), self.base)  # The operator checkout is untouched.
+        self.assertEqual(git(self.checkout, 'status', '--porcelain'), '')
+
+    def test_failing_candidate_check_stops_before_review(self):
+        with self.assertRaisesRegex(LaunchError, 'failed on the candidate'):
+            self.develop({'app.py': 'answer = 1\n'})
+        self.review.assert_not_called()
+
+    def test_writes_outside_the_scope_are_refused(self):
+        with self.assertRaisesRegex(LaunchError, 'outside the allowed change scope'):
+            self.develop({'app.py': 'answer = 42\n', 'other.py': 'x\n'})
+
+    def test_checks_may_not_change_tracked_files(self):
+        writer = f'{PY} -c "import pathlib; pathlib.Path(\'app.py\').write_text(\'answer = 42  # changed\\n\')"'
+        self.cp['checks'] = [writer]
+        with self.assertRaisesRegex(LaunchError, 'changed tracked files'):
+            self.develop({'app.py': 'answer = 42\n'})
+
+    def test_ignored_build_outputs_are_removed_so_cleanup_sees_a_clean_tree(self):
+        builder = f'{PY} -c "import pathlib; pathlib.Path(\'build\').mkdir(); pathlib.Path(\'build/out\').write_text(\'x\')"'
+        self.cp['checks'] = [builder]
+        self.develop({'app.py': 'answer = 42\n'})
+        self.assertFalse((self.tree / 'build').exists())
+        self.assertEqual(git(self.tree, 'status', '--porcelain', '--ignored', '--untracked-files=all'), 'M  app.py')
+
+
+class DeveloperCallTests(unittest.TestCase):
     def test_developer_session_is_persisted_and_resumed_by_exact_id(self):
         session = 'fd6b7a1c-0000-4000-8000-000000000005'
         route = (['claude'], {}, Path('.'))
@@ -22,89 +310,13 @@ class DevelopTests(unittest.TestCase):
                 {'type': 'result', 'subtype': 'success', 'is_error': False, 'modelUsage': {model: {'provider': 'firstParty'}}, 'result': 'OK'}]
         with patch('sdlc_develop.command', return_value=SimpleNamespace(stderr='', stdout='\n'.join(map(json.dumps, rows)))) as invoke:
             for resume, flag in ((False, '--session-id'), (True, '--resume')):
-                self.assertEqual(developer_call(route, 'OK', session=session, resume=resume), 'OK')
+                self.assertEqual(d.developer_call(route, 'OK', session=session, resume=resume), 'OK')
                 args = invoke.call_args.args[0]
                 self.assertEqual(args[args.index(flag) + 1], session)
                 self.assertNotIn('--no-session-persistence', args)
             with self.assertRaisesRegex(LaunchError, 'did not prove'):
-                developer_call(route, 'OK', session='fd6b7a1c-0000-4000-8000-000000000006', resume=True)
+                d.developer_call(route, 'OK', session='fd6b7a1c-0000-4000-8000-000000000006', resume=True)
 
-    def test_package_inventory_lists_tracked_production_go_packages_only(self):
-        paths = ('value.go', 'internal/sample/sample.go', 'internal/sample/sample_test.go',
-                 'internal/tests/only_test.go', 'example/go.mod', 'example/cmd/main.go',
-                 'vendor/example/dep.go', '_archive/cmd/main.go', 'testdata/program/source.go')
-        tree = ''.join(f'100644 blob {"a" * 40}\t{p}\0' for p in paths)
-        self.assertEqual(package_inventory(tree), {'.': ['value.go'], './internal/sample': ['sample.go']})
 
-    def test_scope_selects_multiple_known_packages_from_issue_evidence(self):
-        req = {'title': 'Fix rounding', 'body': 'Correct internal/sample rounding.'}
-        inventory = {'.': ['root.go'], './internal/sample': ['sample.go']}
-        with patch('sdlc_develop.run_pinned_prompt', return_value=('session', '{"packages":["./internal/sample","."]}')) as run:
-            self.assertEqual(select_packages('https://example.invalid/issues/1', 'a'*40, req, inventory), ('./internal/sample', '.'))
-        self.assertIn('Correct internal/sample rounding', run.call_args.args[0])
-        self.assertIn('sample.go', run.call_args.args[0])
-        with patch('sdlc_develop.run_pinned_prompt', return_value=('session', '{"packages":["./internal/sample","./missing"]}')):
-            with self.assertRaisesRegex(LaunchError, 'not in the pinned repository'):
-                select_packages('https://example.invalid/issues/1', 'a'*40, req, inventory)
-
-    def test_scope_reports_ambiguity_instead_of_defaulting_to_root(self):
-        with patch('sdlc_develop.run_pinned_prompt', return_value=('session', '{"packages":[],"reason":"Expected behavior is unclear."}')):
-            with self.assertRaisesRegex(LaunchError, 'Expected behavior is unclear'):
-                select_packages('https://example.invalid/issues/1', 'a'*40, {}, {'.': ['root.go']})
-
-    def test_build_covers_whole_checkout_and_stops_on_failed_main(self):
-        with TemporaryDirectory() as tmp:
-            tree = Path(tmp)
-            with patch('sdlc_develop.sandbox', return_value=SimpleNamespace(returncode=1, stdout='', stderr='compile failure')) as run:
-                with self.assertRaisesRegex(LaunchError, 'Main baseline build failed'):
-                    build_repo(tree, tree, 'main')
-            run.assert_called_once_with(tree, 'go', 'build', '-mod=readonly', '-buildvcs=false', './...', seconds=240)
-            self.assertEqual((tree / 'main-build.log').read_text(), 'compile failure')
-
-    def test_formatter_rewrites_only_exact_validated_go_paths(self):
-        with TemporaryDirectory() as tmp:
-            tree = Path(tmp)
-            for name in ('change.go', 'unrelated.go'):
-                (tree / name).write_text('package fixture\n', encoding='utf-8')
-            with patch('sdlc_develop.sandbox', return_value=SimpleNamespace(returncode=0, stdout='package formatted\n\0')) as run:
-                format_go(tree, ['change.go'])
-                self.assertEqual(run.call_args.args[-1], 'change.go')
-            self.assertEqual((tree / 'change.go').read_text(), 'package formatted\n')
-            self.assertEqual((tree / 'unrelated.go').read_text(), 'package fixture\n')
-            with patch('sdlc_develop.sandbox', return_value=SimpleNamespace(returncode=0, stdout='wrong framing')):
-                with self.assertRaises(LaunchError):
-                    format_go(tree, ['change.go'])
-            self.assertEqual((tree / 'change.go').read_text(), 'package formatted\n')
-
-    def test_package_scope_rejects_escape_and_git(self):
-        self.assertEqual(package_parts('./internal/sample'), ('internal', 'sample'))
-        for value in ('./x/../y', '/tmp', './.git', '././x', './a//b', '--all'):
-            with self.subTest(value=value), self.assertRaises(LaunchError):
-                package_parts(value)
-
-    def test_output_cannot_write_outside_scope_or_through_symlinks(self):
-        with TemporaryDirectory() as tmp:
-            pkg = Path(tmp)
-            (pkg / 'bad.go').symlink_to(pkg / 'untouched')
-            (pkg / 'elsewhere').symlink_to(pkg, target_is_directory=True)
-            for name in ('../bad.go', 'bad.go', 'go.mod', 'elsewhere/nested.go', 'pkg/../ok.go'):
-                with self.subTest(name=name), self.assertRaises(LaunchError):
-                    write_files(pkg, {name: 'package example\n'}, {name})
-            self.assertFalse((pkg / 'untouched').exists())
-            write_files(pkg, {'ok.go': 'package example\n'}, {'ok.go'})
-            self.assertEqual((pkg / 'ok.go').read_text(), 'package example\n')
-            (pkg / 'nested').mkdir()
-            write_files(pkg, {'nested/change.go': 'package example\n'}, {'nested/change.go'})
-            self.assertTrue((pkg / 'nested' / 'change.go').is_file())
-
-    def test_red_requires_named_assertion_failure_not_build_failure(self):
-        check_test(1, events(('run', 'TestRegression'), ('fail', 'TestRegression'), ('fail', None)), 'TestRegression', red=True)
-        for status, text in ((1, events(('build-fail', None))), (0, events(('pass', 'TestRegression'))),
-                             (1, events(('fail', 'TestOther'), ('fail', None)))):
-            with self.assertRaises(LaunchError):
-                check_test(status, text, 'TestRegression', red=True)
-
-    def test_green_requires_regression_to_run_and_pass(self):
-        check_test(0, events(('run', 'TestRegression'), ('pass', 'TestRegression'), ('pass', None)), 'TestRegression', red=False)
-        with self.assertRaises(LaunchError):
-            check_test(0, events(('skip', 'TestRegression'), ('pass', None)), 'TestRegression', red=False)
+if __name__ == '__main__':
+    unittest.main()
