@@ -63,15 +63,35 @@ func env(m map[string]string) func(string) string { return func(k string) string
 
 const planAuth = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"someone@example.com"}`
 
-const initPlan = `{"type":"system","subtype":"init","apiKeySource":"oauth","model":"served-model","tools":["Read","Grep","Glob"]}
+// initPlan is a subscription session as observed on a real call (Claude Code
+// 2.1.353, Pro plan): apiKeySource "none", the read-only tools, and a
+// rate-limit event that says no extra usage was used.
+const initPlan = `{"type":"system","subtype":"init","apiKeySource":"none","model":"served-model","tools":["Glob","Grep","Read"],"permissionMode":"dontAsk"}
+` + allowedEvent
+
+// allowedEvent is the shape of a real rate_limit_event; resets are far in the future.
+const allowedEvent = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":99999999999,"rateLimitType":"five_hour",` +
+	`"overageStatus":"rejected","overageDisabledReason":"org_level_disabled_until","isUsingOverage":false,` +
+	`"unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":99999999999,"status":"allowed"},` +
+	`"seven_day":{"utilization":0.38,"resetsAt":99999999999,"status":"allowed"}},"usageScopes":{"others":{}}}}
 `
+
+// rejectedEvent reports the five-hour window rejected until reset, with no extra usage.
+func rejectedEvent(reset int64) string {
+	r := strconv.FormatInt(reset, 10)
+	return `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":` + r + `,"overageStatus":"rejected","isUsingOverage":false,` +
+		`"unifiedWindows":{"five_hour":{"utilization":1.0,"resetsAt":` + r + `,"status":"rejected"}}}}` + "\n"
+}
+
+// initOnly is initPlan without its rate-limit event.
+var initOnly = strings.TrimSuffix(initPlan, allowedEvent)
 
 const resultOK = `{"type":"result","subtype":"success","is_error":false,"result":"hello","total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":30,"cache_creation_input_tokens":4}}
 `
 
 func TestRunReturnsTextUsageAndPlanBilling(t *testing.T) {
 	bin, data := fakeClaude(t, planAuth)
-	write(t, filepath.Join(data, "run.out"), initPlan+`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","utilization":0.8}}`+"\n"+resultOK)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
 	a := New(bin, "some-model", "", env(map[string]string{"PATH": "/usr/bin", "HOME": "/home/x"}))
 	res, err := a.Run(context.Background(), llm.Request{Instructions: "INSTR", Prompt: "PROMPT"})
 	if err != nil {
@@ -85,8 +105,10 @@ func TestRunReturnsTextUsageAndPlanBilling(t *testing.T) {
 	if _, ok := u.TrustedCost(); ok {
 		t.Error("a plan call has no trusted dollar cost")
 	}
-	if res.Served.Model != "served-model" || res.Quota == nil || res.Quota.Status != "allowed_warning" || *res.Quota.Utilization != 0.8 || res.Quota.Reached {
-		t.Fatalf("served/quota = %+v %+v", res.Served, res.Quota)
+	q := res.Quota
+	if res.Served.Model != "served-model" || q == nil || q.Status != "allowed" || q.OverageStatus != "rejected" || q.Reached ||
+		len(q.Windows) != 2 || q.Windows[0].Name != "five_hour" || q.Windows[0].UsedPercent != 25 || q.Windows[1].Name != "seven_day" || q.Windows[1].UsedPercent != 38 {
+		t.Fatalf("served/quota = %+v %+v", res.Served, q)
 	}
 	argv := read(t, filepath.Join(data, "argv"))
 	for _, want := range []string{"-p", "--output-format stream-json", "--model some-model", "--restricted", "--tools=Read,Grep,Glob",
@@ -150,12 +172,12 @@ func TestRefusesWhenTheLoginIsNotASubscription(t *testing.T) {
 
 func TestRefusesWithoutAffirmativeSubscriptionEvidence(t *testing.T) {
 	for name, run := range map[string]string{
-		"api key":      strings.Replace(initPlan, `"oauth"`, `"ANTHROPIC_API_KEY"`, 1) + resultOK,
-		"none":         strings.Replace(initPlan, `"oauth"`, `"none"`, 1) + resultOK,
-		"helper":       strings.Replace(initPlan, `"oauth"`, `"apiKeyHelper"`, 1) + resultOK,
-		"unknown":      strings.Replace(initPlan, `"oauth"`, `"something-new"`, 1) + resultOK,
-		"empty":        strings.Replace(initPlan, `"oauth"`, `""`, 1) + resultOK,
-		"absent field": `{"type":"system","subtype":"init","model":"m","tools":["Read"]}` + "\n" + resultOK,
+		"api key":      strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1) + resultOK,
+		"oauth":        strings.Replace(initPlan, `"none"`, `"oauth"`, 1) + resultOK,
+		"helper":       strings.Replace(initPlan, `"none"`, `"apiKeyHelper"`, 1) + resultOK,
+		"unknown":      strings.Replace(initPlan, `"none"`, `"something-new"`, 1) + resultOK,
+		"empty":        strings.Replace(initPlan, `"none"`, `""`, 1) + resultOK,
+		"absent field": `{"type":"system","subtype":"init","model":"m","tools":["Read"]}` + "\n" + allowedEvent + resultOK,
 		"no init":      resultOK,
 		"malformed":    "{not json\n" + resultOK,
 	} {
@@ -207,8 +229,8 @@ func TestLaterAllowedRateLimitEventDoesNotOverwriteTheRejectedWindow(t *testing.
 	reset := time.Now().Add(time.Hour).Unix()
 	out := initPlan +
 		`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","utilization":0.5}}` + "\n" +
-		`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":` + strconv.FormatInt(reset, 10) + `,"utilization":1}}` + "\n" +
-		`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":5,"utilization":0.1}}` + "\n" +
+		rejectedEvent(reset) +
+		`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":5,"isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.1,"resetsAt":5,"status":"allowed"}}}}` + "\n" +
 		`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit"}` + "\n"
 	ev := parse([]byte(out))
 	if !ev.limited || ev.resetsAt != reset || ev.quota == nil || !ev.quota.Reached || ev.quota.Status != "rejected" {
@@ -229,8 +251,7 @@ func TestLaterAllowedRateLimitEventDoesNotOverwriteTheRejectedWindow(t *testing.
 func TestUsageLimitIsAQuotaErrorAndIsRemembered(t *testing.T) {
 	bin, data := fakeClaude(t, planAuth)
 	reset := time.Now().Add(time.Hour).Unix()
-	write(t, filepath.Join(data, "run.out"), initPlan+`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":`+
-		strconv.FormatInt(reset, 10)+`}}`+"\n"+`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit · resets 3:45pm"}`+"\n")
+	write(t, filepath.Join(data, "run.out"), initOnly+rejectedEvent(reset)+`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit · resets 3:45pm"}`+"\n")
 	write(t, filepath.Join(data, "run.code"), "1")
 	a := New(bin, "m", "", env(nil))
 	if _, err := a.Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
@@ -300,7 +321,7 @@ func TestAuthStatusMustSucceedInTimeNotJustPrintSubscriptionJSON(t *testing.T) {
 func TestLimitBeforeAnyInitStillSwitchesButIsNotAPlanCall(t *testing.T) {
 	bin, data := fakeClaude(t, planAuth)
 	reset := time.Now().Add(time.Hour).Unix()
-	write(t, filepath.Join(data, "run.out"), `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":`+strconv.FormatInt(reset, 10)+`}}`+"\n")
+	write(t, filepath.Join(data, "run.out"), rejectedEvent(reset))
 	write(t, filepath.Join(data, "run.code"), "1")
 	a := New(bin, "m", "", env(nil))
 	res, err := a.Run(context.Background(), llm.Request{})
@@ -316,14 +337,15 @@ func TestLimitBeforeAnyInitStillSwitchesButIsNotAPlanCall(t *testing.T) {
 // when it also reports a limit: it must never be moved to a paid fallback.
 func TestBillingAndPolicyViolationsAreTerminalEvenWithALimit(t *testing.T) {
 	limit := `{"type":"result","subtype":"success","is_error":true,"result":"You've hit your weekly limit"}` + "\n"
-	rejected := `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":99999999999}}` + "\n"
+	rejected := rejectedEvent(99999999999)
 	for name, tc := range map[string]struct {
 		run  string
 		want error
 	}{
-		"api key":          {strings.Replace(initPlan, `"oauth"`, `"ANTHROPIC_API_KEY"`, 1) + limit, ErrAPIBilling},
-		"none":             {strings.Replace(initPlan, `"oauth"`, `"none"`, 1) + rejected + limit, ErrAPIBilling},
-		"unexpected tools": {strings.Replace(initPlan, `"Glob"`, `"Glob","Bash"`, 1) + rejected + limit, ErrToolPolicy},
+		"api key":          {strings.Replace(initOnly, `"none"`, `"ANTHROPIC_API_KEY"`, 1) + limit, ErrAPIBilling},
+		"oauth":            {strings.Replace(initOnly, `"none"`, `"oauth"`, 1) + rejected + limit, ErrAPIBilling},
+		"unexpected tools": {strings.Replace(initOnly, `"Glob"`, `"Glob","Bash"`, 1) + rejected + limit, ErrToolPolicy},
+		"extra usage":      {initOnly + strings.Replace(rejected, `"isUsingOverage":false`, `"isUsingOverage":true`, 1) + limit, ErrExtraUsage},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bin, data := fakeClaude(t, planAuth)
@@ -338,5 +360,66 @@ func TestBillingAndPolicyViolationsAreTerminalEvenWithALimit(t *testing.T) {
 				t.Errorf("a refused call must not mark the plan exhausted: %v", qerr)
 			}
 		})
+	}
+}
+
+// Extra usage is billed beyond the plan: a call whose rate-limit event says it
+// used extra usage, or that reports no event at all, is refused and never
+// counted as a plan call. One event that says true decides, whatever others say.
+func TestRefusesExtraUsageOrNoOverageEvidence(t *testing.T) {
+	overage := strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":true`, 1)
+	for name, run := range map[string]string{
+		"using overage":        initOnly + overage + resultOK,
+		"overage after false":  initPlan + overage + resultOK,
+		"overage before false": initOnly + overage + allowedEvent + resultOK,
+		"no event":             initOnly + resultOK,
+		"event without field":  initOnly + strings.Replace(allowedEvent, `"isUsingOverage":false,`, "", 1) + resultOK,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), run)
+			a := New(bin, "m", "", env(nil))
+			res, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrExtraUsage) || !errors.Is(err, llm.ErrRefused) || res.Billing == llm.BillingPlan || res.Text != "" {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+			if _, qerr := a.Quota(context.Background()); !errors.Is(qerr, llm.ErrQuotaUnknown) {
+				t.Errorf("a refused call's windows must not be kept: %v", qerr)
+			}
+		})
+	}
+}
+
+// The windows a plan call reports are the quota for the next call, so the
+// switch threshold applies from the second call on; windows that have reset
+// are dropped.
+func TestLastCallsWindowsAreTheNextCallsQuota(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	reset := time.Now().Add(time.Hour).Unix()
+	r := strconv.FormatInt(reset, 10)
+	write(t, filepath.Join(data, "run.out"), initOnly+`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":`+r+
+		`,"overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.93,"resetsAt":`+r+
+		`,"status":"allowed_warning"},"seven_day":{"utilization":0.5,"resetsAt":`+strconv.FormatInt(reset+3600, 10)+`,"status":"allowed"}}}}`+"\n"+resultOK)
+	a := New(bin, "m", "", env(nil))
+	if _, err := a.Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
+		t.Fatalf("before any call: %v", err)
+	}
+	if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	q, err := a.Quota(context.Background())
+	if err != nil || q.Reached || len(q.Windows) != 2 || q.Windows[0].UsedPercent != 93 {
+		t.Fatalf("q = %+v err = %v", q, err)
+	}
+	if why, over := q.Over(90); !over || !strings.Contains(why, "five_hour") {
+		t.Errorf("93%% of the five-hour window is over 90%%: %q %v", why, over)
+	}
+	a.now = func() time.Time { return time.Unix(reset+1, 0) }
+	if q, err = a.Quota(context.Background()); err != nil || len(q.Windows) != 1 || q.Windows[0].Name != "seven_day" {
+		t.Fatalf("the reset five-hour window is dropped: %+v %v", q, err)
+	}
+	a.now = func() time.Time { return time.Unix(reset+3601, 0) }
+	if _, err = a.Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
+		t.Fatalf("all windows reset: %v", err)
 	}
 }

@@ -29,7 +29,7 @@ var ErrQuotaUnknown = errors.New("plan quota unknown")
 
 // QuotaWindow is one usage window of a plan.
 type QuotaWindow struct {
-	Name          string  `json:"name"` // primary or secondary.
+	Name          string  `json:"name"` // codex: primary or secondary; claude-code: five_hour, seven_day.
 	UsedPercent   float64 `json:"used_percent"`
 	WindowMinutes *int64  `json:"window_minutes,omitempty"`
 	ResetsAt      *int64  `json:"resets_at,omitempty"` // Unix seconds.
@@ -46,6 +46,9 @@ type Quota struct {
 	// unit, when it gives no percentages. They are recorded, never compared.
 	Status      string   `json:"status,omitempty"`
 	Utilization *float64 `json:"utilization,omitempty"`
+	// OverageStatus is the provider's word for whether usage beyond the plan
+	// (extra usage) may be billed. Recorded, never compared.
+	OverageStatus string `json:"overage_status,omitempty"`
 }
 
 // Over reports whether the plan is reached, or any window is at or above

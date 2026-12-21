@@ -1,9 +1,10 @@
 // Package claudecode runs a role through the Claude Code CLI (`claude -p`) on
 // the operator's Claude subscription. The CLI is limited to read and search
 // tools, and API credentials are never passed on, so it cannot bill the API:
-// before the first call the CLI itself must report a subscription login, and a
-// result that says an API key was used is refused. Nothing here reads a
-// credential file.
+// before every call the CLI itself must report a subscription login, and a
+// result is accepted as plan-billed only when the session used no API key and
+// its rate-limit event says the call did not use extra usage. Nothing here
+// reads a credential file.
 package claudecode
 
 import (
@@ -44,16 +45,24 @@ var EnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TM
 	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
 	"SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"}
 
-// subscriptionKeySource is the only init `apiKeySource` accepted: the documented
-// value for a session authenticated by an OAuth (claude.ai) login. Every other
-// value (an API key, a helper, a managed key, "none", empty or unknown) is
-// refused, as is a run with no init message. Not confirmed against a real
-// call: if a subscription login reports another value, the provider refuses.
-const subscriptionKeySource = "oauth"
+// subscriptionKeySource is the only init `apiKeySource` accepted: "none", no
+// API key at all, so the session runs on the stored login that `auth status`
+// confirmed as claude.ai. Observed on a real call with a Pro subscription
+// (Claude Code 2.1.353, 2026-12-20); a subscription does not report "oauth".
+// Every other value (an API key such as ANTHROPIC_API_KEY, a helper, "oauth",
+// empty or unknown) is refused, as is a run with no init message.
+const subscriptionKeySource = "none"
 
 // ErrAPIBilling is wrapped by the error of a call refused because it would be
 // billed to an API account, not the plan. It is never retried or switched.
 var ErrAPIBilling = fmt.Errorf("claude code would bill the API, not the subscription plan: %w", llm.ErrRefused)
+
+// ErrExtraUsage is wrapped by the error of a call whose rate-limit event says
+// it used extra usage (billed beyond the plan), or that reported no such event,
+// so nothing confirms it stayed within the plan. Terminal, like ErrAPIBilling.
+// The call has already run when this is known: any extra usage it used is
+// spent, and its result is discarded.
+var ErrExtraUsage = fmt.Errorf("claude code call was not confirmed to stay within the plan (extra usage): %w", llm.ErrRefused)
 
 // ErrToolPolicy is wrapped by the error of a call whose session offered tools
 // outside the read-only set. Terminal, like ErrAPIBilling.
@@ -72,6 +81,7 @@ type Agent struct {
 	mu           sync.Mutex
 	blockedUntil time.Time // The plan reported its limit reached until then.
 	blockedQuota *llm.Quota
+	lastQuota    *llm.Quota // Windows reported by the last plan call.
 }
 
 var (
@@ -95,17 +105,31 @@ func (a *Agent) workdir() (string, func(), error) {
 	return d, func() { _ = os.RemoveAll(d) }, nil
 }
 
-// Quota has no supported way to read the plan's usage before a call: the
-// documented usage figures are offered only to an interactive status line. It
-// reports a limit seen on an earlier call, while its reset time is in the
-// future, and is otherwise unknown.
+// Quota has no supported way to read the plan's usage before a call. Each call
+// reports its windows in a rate-limit event, so it returns a limit seen on an
+// earlier call while its reset time is in the future, else the windows of the
+// last plan call that have not reset yet, else unknown. The first call of a
+// process therefore always proceeds on the plan.
 func (a *Agent) Quota(context.Context) (llm.Quota, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.blockedQuota != nil && a.now().Before(a.blockedUntil) {
+	now := a.now()
+	if a.blockedQuota != nil && now.Before(a.blockedUntil) {
 		return *a.blockedQuota, nil
 	}
-	return llm.Quota{}, fmt.Errorf("%w: Claude Code offers no way to read plan usage before a call", llm.ErrQuotaUnknown)
+	if a.lastQuota != nil {
+		q := *a.lastQuota
+		q.Windows = nil
+		for _, w := range a.lastQuota.Windows {
+			if w.ResetsAt != nil && now.Unix() < *w.ResetsAt {
+				q.Windows = append(q.Windows, w)
+			}
+		}
+		if len(q.Windows) > 0 {
+			return q, nil
+		}
+	}
+	return llm.Quota{}, fmt.Errorf("%w: Claude Code reports usage only after a call, and no earlier call's windows are current", llm.ErrQuotaUnknown)
 }
 
 // checkAuth asks the CLI, with the minimal environment and before every call,
@@ -161,9 +185,13 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 	// confirmed: the call is then not a plan call (its billing stays unknown),
 	// but the plan is out and the fallback may take over.
 	limited := ev.limited || (ev.isError && llm.QuotaMessage(ev.errText))
-	// Order matters: an affirmative API-billing indication or a tool-policy
-	// violation is terminal, never moved to a fallback even when the same output
-	// reports a limit. Only then a limit (billing unknown when no init was seen).
+	// Plan billing needs all three: no API key, the read-only tools, and a
+	// rate-limit event that says no extra usage was used.
+	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource && ev.overage != nil && !*ev.overage
+	// Order matters: an affirmative API-billing or extra-usage indication, or a
+	// tool-policy violation, is terminal, never moved to a fallback even when
+	// the same output reports a limit. Only then a limit (billing unknown when
+	// it was not confirmed).
 	switch {
 	case ev.initSeen && ev.apiKeySource != subscriptionKeySource:
 		out.Billing = ""
@@ -172,15 +200,21 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 	case ev.initSeen && !subset(ev.tools, Tools):
 		out.Billing = ""
 		return out, fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(ev.tools, ",")), Tools)
+	case ev.overage != nil && *ev.overage:
+		out.Billing = ""
+		return out, fmt.Errorf("claude code: the rate-limit event says the call used extra usage: %w", ErrExtraUsage)
 	case limited:
 		a.block(ev)
-		if !ev.initSeen {
+		if !confirmed {
 			out.Billing = "" // Billing was never confirmed.
 		}
 		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(ev.errText))
 	case !ev.initSeen:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: no init message, so no confirmation of a subscription login: %w", ErrAPIBilling)
+	case ev.overage == nil:
+		out.Billing = ""
+		return out, fmt.Errorf("claude code: no rate-limit event with isUsingOverage, so nothing confirms the call stayed within the plan: %w", ErrExtraUsage)
 	case runErr != nil && (errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil):
 		return out, runErr
 	case ev.isError:
@@ -192,8 +226,19 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 	case ev.text == "":
 		return out, errors.New("claude code: response has no text")
 	}
+	a.remember(ev.quota)
 	out.Text = ev.text
 	return out, nil
+}
+
+// remember keeps the windows of a plan call for the next call's quota check.
+func (a *Agent) remember(q *llm.Quota) {
+	if q == nil || len(q.Windows) == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.lastQuota = q
 }
 
 // block remembers a reported limit so the next call can skip the plan.
@@ -251,6 +296,62 @@ type events struct {
 	quota        *llm.Quota
 	limited      bool  // A rate_limit_event rejected, or the error text says the limit is reached.
 	resetsAt     int64 // Unix seconds, from a rate_limit_event.
+	// overage is isUsingOverage from the rate-limit events: nil when no event
+	// carried it, true when any did.
+	overage *bool
+}
+
+// rateLimitInfo is a rate_limit_event's rate_limit_info, as observed on a real
+// subscription call: an overall status and reset, the overage (extra usage)
+// state, and per-window utilization as a fraction of 1.
+type rateLimitInfo struct {
+	Status         string   `json:"status"`
+	ResetsAt       int64    `json:"resetsAt"`
+	Utilization    *float64 `json:"utilization"`
+	OverageStatus  string   `json:"overageStatus"`
+	IsUsingOverage *bool    `json:"isUsingOverage"`
+	Windows        map[string]struct {
+		Utilization *float64 `json:"utilization"`
+		ResetsAt    *int64   `json:"resetsAt"`
+		Status      string   `json:"status"`
+	} `json:"unifiedWindows"`
+}
+
+// windowOrder fixes the order of the known windows; others follow by name.
+var windowOrder = []string{"five_hour", "seven_day"}
+
+// quota turns the event into a snapshot: utilization becomes a percentage, and
+// a rejected status, overall or of any window, means the limit is reached.
+func (i rateLimitInfo) quota() (*llm.Quota, int64) {
+	q := &llm.Quota{Source: "claude_code_rate_limit_event", Status: i.Status, Utilization: i.Utilization, OverageStatus: i.OverageStatus}
+	reset := int64(0)
+	if i.Status == "rejected" {
+		q.Reached, reset = true, i.ResetsAt
+	}
+	names := make([]string, 0, len(i.Windows))
+	for n := range i.Windows {
+		if !slices.Contains(windowOrder, n) {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	for _, n := range append(slices.Clone(windowOrder), names...) {
+		w, ok := i.Windows[n]
+		if !ok || w.Utilization == nil {
+			continue
+		}
+		q.Windows = append(q.Windows, llm.QuotaWindow{Name: n, UsedPercent: *w.Utilization * 100, ResetsAt: w.ResetsAt})
+		if w.Status == "rejected" {
+			q.Reached = true
+			if w.ResetsAt != nil && *w.ResetsAt > reset {
+				reset = *w.ResetsAt
+			}
+		}
+	}
+	if q.Reached && reset == 0 {
+		reset = i.ResetsAt
+	}
+	return q, reset
 }
 
 // parse reads the `stream-json` events: the init message (auth source, model,
@@ -261,21 +362,17 @@ func parse(out []byte) events {
 	sc.Buffer(make([]byte, 0, 64<<10), outputLimit)
 	for sc.Scan() {
 		var e struct {
-			Type         string   `json:"type"`
-			Subtype      string   `json:"subtype"`
-			APIKeySource string   `json:"apiKeySource"`
-			Model        string   `json:"model"`
-			Tools        []string `json:"tools"`
-			IsError      bool     `json:"is_error"`
-			Result       string   `json:"result"`
-			Errors       []string `json:"errors"`
-			TotalCost    *float64 `json:"total_cost_usd"`
-			Info         *struct {
-				Status      string   `json:"status"`
-				ResetsAt    int64    `json:"resetsAt"`
-				Utilization *float64 `json:"utilization"`
-			} `json:"rate_limit_info"`
-			Usage *struct {
+			Type         string         `json:"type"`
+			Subtype      string         `json:"subtype"`
+			APIKeySource string         `json:"apiKeySource"`
+			Model        string         `json:"model"`
+			Tools        []string       `json:"tools"`
+			IsError      bool           `json:"is_error"`
+			Result       string         `json:"result"`
+			Errors       []string       `json:"errors"`
+			TotalCost    *float64       `json:"total_cost_usd"`
+			Info         *rateLimitInfo `json:"rate_limit_info"`
+			Usage        *struct {
 				Input      int `json:"input_tokens"`
 				Output     int `json:"output_tokens"`
 				CacheRead  int `json:"cache_read_input_tokens"`
@@ -289,11 +386,16 @@ func parse(out []byte) events {
 		case e.Type == "system" && e.Subtype == "init":
 			ev.initSeen, ev.apiKeySource, ev.model, ev.tools = true, e.APIKeySource, e.Model, e.Tools
 		case e.Type == "rate_limit_event" && e.Info != nil:
-			q := &llm.Quota{Source: "claude_code_rate_limit_event", Status: e.Info.Status, Utilization: e.Info.Utilization}
-			if e.Info.Status == "rejected" {
+			if o := e.Info.IsUsingOverage; o != nil {
+				// Any event that says extra usage was used decides it.
+				used := *o || (ev.overage != nil && *ev.overage)
+				ev.overage = &used
+			}
+			q, reset := e.Info.quota()
+			if q.Reached {
 				// A rejected window and its reset time are kept: a later,
 				// allowed event (another window) must not overwrite them.
-				q.Reached, ev.limited, ev.resetsAt = true, true, e.Info.ResetsAt
+				ev.limited, ev.resetsAt = true, reset
 				ev.quota = q
 			} else if !ev.limited {
 				ev.quota = q

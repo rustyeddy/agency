@@ -191,15 +191,24 @@ unaffected.
 **Plan billing is checked, not assumed.** Before every Claude Code call agency
 asks `claude auth status --json` (no model call; it keeps only `loggedIn`,
 `authMethod` and `apiProvider`; a nonzero exit or a timeout refuses the run) and refuses
-anything but a claude.ai subscription login, and it requires affirmative evidence in the run itself: the init message's
-`apiKeySource` must be exactly `oauth`, the documented value for an OAuth login. A
-missing, malformed or unrecognised init message, or any other value (`none`, an API key,
-a helper), refuses the result and the call is not journaled as a plan call. The
-documentation does not say which value a subscription login reports, so `oauth` is
-unverified against a real call: if a login reports another value the provider refuses
-(fails closed). Also unconfirmed: that Claude Code never bills usage credits ("extra usage") beyond the plan;
-`total_cost_usd` is a client-side estimate, recorded as `notional_cost_usd` and never
-counted as a charge.
+anything but a claude.ai subscription login, and it requires affirmative evidence in the run itself:
+
+- the init message's `apiKeySource` must be exactly `none` (no API key; the session uses
+  the stored login that `auth status` confirmed). A real call on a Pro subscription
+  (Claude Code 2.1.353, 2026-12-20) reported `none`, not `oauth`. Any other value (an API
+  key, a helper, `oauth`), or a missing or malformed init message, refuses the result;
+- a `rate_limit_event` must say `isUsingOverage: false`. A call that used extra usage
+  (billed beyond the plan), or that reported no such event, is refused, even when the
+  same output reports a limit, and never moves to the fallback. That refusal comes after
+  the call: any extra usage it used is already spent, and only its result is discarded.
+  What keeps calls off extra usage beforehand is the switch threshold on the previous
+  call's windows (below), and turning extra usage off for the account; `overageStatus`
+  is journaled with each snapshot.
+
+A refused call is not journaled as a plan call. `total_cost_usd` is a client-side
+estimate, recorded as `notional_cost_usd` and never counted as a charge. Not yet seen on
+a real call: the value an API-key login reports, and an event with
+`isUsingOverage: true` (both are refused either way).
 
 **Quota and fallback.** Before each call on a plan provider agency reads the quota
 (no model call) and then:
@@ -225,12 +234,13 @@ reports a limit.
   the recent session files (not by file modification time), is used when its windows
   have not reset; agency's own runs are `--ephemeral` and write no log, so this reflects the
   operator's interactive use. The percentage rule uses the CLI's default `codex` bucket.
-- **claude-code:** Claude Code documents no way to read plan usage ahead of a call
-  (its usage figures go only to interactive status lines). The quota is therefore unknown
-  until a call reports a rejected limit, after which the plan is skipped until the
-  reported reset time; the percentage threshold does not apply. `utilization` from the
-  stream's rate-limit events is journaled in the CLI's own, unverified unit and never
-  compared with the threshold.
+- **claude-code:** Claude Code has no way to read plan usage ahead of a call, but each
+  call's `rate_limit_event` reports its `unifiedWindows` (`five_hour`, `seven_day`), each
+  with a `utilization` fraction of 1 and a reset time. agency keeps the last plan call's
+  windows and uses those that have not reset as the next call's quota, as percentages,
+  so `quota_switch_percent` applies from the second call of a process on; the first call
+  has unknown quota. A rejected status, overall or of a window, skips the plan until the
+  reported reset time.
 
 Quota and error recognition for the CLIs' limit messages is a phrase match over
 documented and observed wording ("usage limit", "hit your ... limit", ...); a different

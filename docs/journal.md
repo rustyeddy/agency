@@ -126,8 +126,9 @@ revision, and old revisions are never rewritten.
   Code's client-side list-price estimate for the tokens: information, not a
   charge, and never summed with costs. `quota` is the plan's usage read before
   the call (`source`, `windows` with `used_percent`, `window_minutes` and
-  `resets_at`, `limit_reached`, and a provider `status` and `utilization` in its
-  own unit); `quota_error` says why there is none, because unknown quota is not
+  `resets_at`, `limit_reached`, a provider `status` and `utilization` in its
+  own unit, and `overage_status`, whether extra usage beyond the plan may be
+  billed); `quota_error` says why there is none, because unknown quota is not
   "available"; `quota_reported` is what the provider said with the call. When a
   fallback served the call, `provider` and `model` are the fallback's and
   `fallback_from` (`provider/model` of the plan) and `fallback_reason` say why;
