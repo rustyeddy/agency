@@ -40,7 +40,7 @@ func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall in
 	}
 	results := make([]llm.ToolResult, len(calls))
 	for i, c := range calls {
-		started := time.Now().UTC()
+		sw := workflow.StartStopwatch(r.Clock)
 		var out json.RawMessage
 		if callTool == nil {
 			err = fmt.Errorf("%w: no tool caller", workflow.ErrToolRefused)
@@ -48,7 +48,7 @@ func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall in
 			out, err = callTool(ctx, c.Name, c.Input)
 		}
 		rec := toolRecord{RunID: task.RunID, AgentID: task.Agent.ID, Tool: c.Name, ModelCall: modelCall, ToolCall: first + i,
-			CallID: c.ID, Arguments: c.Input, Status: "ok", StartedAt: started}
+			CallID: c.ID, Arguments: c.Input, Status: "ok", StartedAt: sw.Started}
 		if serves != nil {
 			rec.Evidence, rec.Billing, rec.Provider, rec.Model, rec.Role = true, serves.billing, serves.provider, serves.model, task.Agent.Role
 		}
@@ -75,15 +75,18 @@ func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall in
 				rec.ExitCode, rec.Truncated = cr.ExitCode, cr.StdoutTruncated || cr.StderrTruncated
 			}
 		}
-		rec.FinishedAt = time.Now().UTC()
-		rec.DurationMS = rec.FinishedAt.Sub(started).Milliseconds()
+		rec.FinishedAt, rec.ElapsedNS = sw.Stop()
+		if rec.ElapsedNS != nil {
+			ms := *rec.ElapsedNS / int64(time.Millisecond)
+			rec.DurationMS = &ms
+		}
 		if jerr := r.journalTool(rec); jerr != nil {
 			return nil, errors.Join(err, jerr)
 		}
 		if rec.Status == "canceled" {
 			return nil, err
 		}
-		slog.Info("tool call", "run", task.RunID, "agent", task.Agent.ID, "tool", c.Name, "status", rec.Status, "duration_ms", rec.DurationMS)
+		slog.Info("tool call", "run", task.RunID, "agent", task.Agent.ID, "tool", c.Name, "status", rec.Status, "elapsed_ns", orUnknown(rec.ElapsedNS))
 		results[i] = toolResult(c.ID, out, err)
 	}
 	return results, nil
@@ -123,7 +126,11 @@ type toolRecord struct {
 	Truncated    bool            `json:"truncated,omitempty"`
 	StartedAt    time.Time       `json:"started_at"`
 	FinishedAt   time.Time       `json:"finished_at"`
-	DurationMS   int64           `json:"duration_ms"`
+	// DurationMS is ElapsedNS in whole milliseconds, null when unknown. In
+	// records without elapsed_ns it was the difference of the two timestamps.
+	DurationMS *int64 `json:"duration_ms"`
+	// ElapsedNS is the call's duration on a monotonic clock, in nanoseconds.
+	ElapsedNS *int64 `json:"elapsed_ns,omitempty"`
 
 	// Evidence is true for a read agency made itself, before a plan provider's
 	// call, for the CLI (model_call is then 0). Billing, Provider, Model and

@@ -87,7 +87,7 @@ func TestRunReturnsTextUsageAndPlanBilling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Text != "hello" || res.Billing != llm.BillingPlan || res.Usage.InputTokens != 100 || res.Usage.OutputTokens != 20 ||
+	if res.Text != "hello" || res.Billing != llm.BillingPlan || (res.Usage.InputTokens == nil || *res.Usage.InputTokens != 100) || (res.Usage.OutputTokens == nil || *res.Usage.OutputTokens != 20) ||
 		*res.Usage.CacheReadTokens != 40 || *res.Usage.ReasoningTokens != 5 || res.Usage.ReportedCost != nil {
 		t.Fatalf("res = %+v", res)
 	}

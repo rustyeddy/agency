@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -39,7 +40,7 @@ func TestRunSendsRequestAndReturnsText(t *testing.T) {
 	a := serve(t, 200, `{"status":"completed","usage":{"input_tokens":11,"output_tokens":7},"output":[{"type":"message","content":[{"type":"output_text","text":"research"},{"type":"output_text","text":"result"}]}]}`, &req)
 	a.MaxTokens = 99
 	got, err := a.Run(context.Background(), llm.Request{Instructions: "analyst", Prompt: "evaluate"})
-	if err != nil || got.Text != "research\nresult" || got.Usage.InputTokens != 11 || got.Usage.OutputTokens != 7 {
+	if err != nil || got.Text != "research\nresult" || (got.Usage.InputTokens == nil || *got.Usage.InputTokens != 11) || (got.Usage.OutputTokens == nil || *got.Usage.OutputTokens != 7) {
 		t.Fatalf("Run = %+v, %v", got, err)
 	}
 	if req["model"] != "test-model" || req["instructions"] != "analyst" || req["input"] != "evaluate" || req["max_output_tokens"] != float64(99) {
@@ -105,7 +106,7 @@ func TestRunReturnsUsageOfRefusedResponses(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := serve(t, 200, body, nil).Run(context.Background(), llm.Request{Prompt: "test"})
-			if err == nil || got.Text != "" || got.Calls != nil || got.Usage != (llm.Usage{InputTokens: 11, OutputTokens: 7}) {
+			if err == nil || got.Text != "" || got.Calls != nil || !reflect.DeepEqual(got.Usage, llm.Usage{InputTokens: llm.Count(11), OutputTokens: llm.Count(7)}) {
 				t.Fatalf("got %+v, %v", got, err)
 			}
 		})

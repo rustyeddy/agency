@@ -55,28 +55,42 @@ type Reported struct {
 }
 
 // Row is one group's totals. Counts of attempts are exact; every other sum
-// covers only its coverage. Durations are sums over recorded timestamps, so
-// ModelMS and ToolMS are time spent in calls, not wall time. WallMS is the sum
-// of run start to finish for finished runs and is nil when it does not apply
-// to the grouping.
+// covers only its coverage. Durations are sums of each item's recorded
+// monotonic elapsed time, or, for records written before that existed, of the
+// difference of its timestamps (counted in the *FromTimestamps fields). ModelMS
+// and ToolMS are time spent in calls, which can overlap, not wall time. WallMS
+// is the sum of finished runs' wall time and is nil when it does not apply to
+// the grouping.
+//
+// Attempts = Calls + Retries + FallbackSwitches: every attempt is the first
+// of its logical call, a same-route retry, or a switch to the fallback.
 type Row struct {
 	Group          string `json:"group"`
 	Runs           int    `json:"runs"`
 	UnfinishedRuns int    `json:"unfinished_runs"`
 	Calls          int    `json:"calls"` // Logical model calls (first attempts).
 	Attempts       int    `json:"attempts"`
-	Retries        int    `json:"retries"`  // Attempts after the first.
-	Failures       int    `json:"failures"` // Attempts with status error, refused responses included.
-	ToolCalls      int    `json:"tool_calls"`
+	Retries        int    `json:"retries"` // Same-route attempts after a retryable error.
+	// FallbackSwitches are attempts that moved a logical call from its plan
+	// to the fallback after the plan hit its limit during the call. They are
+	// not retries.
+	FallbackSwitches int `json:"fallback_switches"`
+	Failures         int `json:"failures"` // Attempts with status error, refused responses included.
+	ToolCalls        int `json:"tool_calls"`
 	// PlanAttempts are attempts billed to a subscription plan: they have no
 	// per-token charge, so they add tokens and time but no cost. FallbackAttempts
-	// are attempts that replaced a plan that was used up or reported its limit.
+	// are all attempts served by a fallback in place of a plan: first attempts
+	// switched before the call, fallback switches, and retries on the fallback.
 	PlanAttempts     int `json:"plan_attempts"`
 	FallbackAttempts int `json:"fallback_attempts"`
 
-	InputTokens   *int64   `json:"input_tokens"` // Nil when no attempt recorded it.
-	OutputTokens  *int64   `json:"output_tokens"`
-	TokenCoverage Coverage `json:"token_coverage"`
+	// Each count sums the attempts that recorded it, with its own coverage;
+	// TokenCoverage counts attempts that recorded both.
+	InputTokens         *int64   `json:"input_tokens"` // Nil when no attempt recorded it.
+	OutputTokens        *int64   `json:"output_tokens"`
+	InputTokenCoverage  Coverage `json:"input_token_coverage"`
+	OutputTokenCoverage Coverage `json:"output_token_coverage"`
+	TokenCoverage       Coverage `json:"token_coverage"`
 
 	EstimatedUSD     *float64 `json:"estimated_cost_usd"`
 	EstimateCoverage Coverage `json:"estimated_cost_coverage"`
@@ -90,6 +104,12 @@ type Row struct {
 	ToolCoverage  Coverage `json:"tool_time_coverage"`
 	WallMS        *int64   `json:"wall_time_ms"`
 	WallCoverage  Coverage `json:"wall_time_coverage"` // Finished runs of the runs.
+	// How many of the known durations above are legacy values derived from
+	// UTC timestamps, which a clock correction can distort, rather than
+	// measured on a monotonic clock.
+	ModelFromTimestamps int `json:"model_time_from_timestamps"`
+	ToolFromTimestamps  int `json:"tool_time_from_timestamps"`
+	WallFromTimestamps  int `json:"wall_time_from_timestamps"`
 }
 
 // Report is the result of Collect.
@@ -104,6 +124,7 @@ type run struct {
 	Status     string    `json:"status"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
+	ElapsedNS  *int64    `json:"elapsed_ns"` // Absent in older records.
 }
 
 type call struct {
@@ -114,8 +135,10 @@ type call struct {
 	Model          string    `json:"model"`
 	Call           int       `json:"call"`
 	Attempt        int       `json:"attempt"`
+	AttemptKind    string    `json:"attempt_kind"` // Absent in older records: see attemptKind.
 	Status         string    `json:"status"`
 	UsageReported  *bool     `json:"usage_reported"` // Absent in old records.
+	UsageComplete  *bool     `json:"usage_complete"` // Present when a 0 count is a reported 0.
 	InputTokens    *int64    `json:"input_tokens"`
 	OutputTokens   *int64    `json:"output_tokens"`
 	CostUSD        *float64  `json:"cost_usd"`
@@ -127,6 +150,7 @@ type call struct {
 	FallbackFrom   string    `json:"fallback_from"` // The plan this attempt replaced.
 	StartedAt      time.Time `json:"started_at"`
 	FinishedAt     time.Time `json:"finished_at"`
+	ElapsedNS      *int64    `json:"elapsed_ns"` // Absent in older records.
 }
 
 type tool struct {
@@ -135,6 +159,7 @@ type tool struct {
 	ModelCall  int       `json:"model_call"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
+	ElapsedNS  *int64    `json:"elapsed_ns"` // Absent in older records.
 	// A read agency made itself for a plan provider's call (model_call 0) says
 	// which plan call it served.
 	Billing  string `json:"billing"`
@@ -187,7 +212,10 @@ func Collect(j journal.Journal, f Filter) (Report, error) {
 	byID := map[string]call{} // run/agent/call-n, to place tool calls.
 	for id, c := range calls {
 		byID[id] = c
+	}
+	for _, c := range calls {
 		if inScope(c.RunID, c.StartedAt) {
+			c.AttemptKind = attemptKind(c, byID)
 			b.addCall(c)
 		}
 	}
@@ -203,6 +231,32 @@ func Collect(j journal.Journal, f Filter) (Report, error) {
 		b.addTool(c, t)
 	}
 	return b.report(), nil
+}
+
+// Attempt kinds, as the model runtime records them.
+const (
+	kindFirst    = "first"
+	kindRetry    = "retry"
+	kindFallback = "fallback_switch"
+)
+
+// attemptKind classifies an attempt. Newer records say; for older ones it is
+// inferred: a later attempt served by a fallback whose previous attempt (the
+// call numbered one less, which the runtime always used for the same logical
+// call) was not is a fallback switch, and any other later attempt is a retry.
+func attemptKind(c call, byID map[string]call) string {
+	switch {
+	case c.AttemptKind != "":
+		return c.AttemptKind
+	case c.Attempt <= 1:
+		return kindFirst
+	case c.FallbackFrom != "":
+		prev, ok := byID[fmt.Sprintf("%s/%s/call-%d", c.RunID, c.AgentID, c.Call-1)]
+		if ok && prev.FallbackFrom == "" {
+			return kindFallback
+		}
+	}
+	return kindRetry
 }
 
 func readAll[T any](j journal.Journal, kind string) (map[string]T, error) {
@@ -227,12 +281,12 @@ func readAll[T any](j journal.Journal, kind string) (map[string]T, error) {
 
 // acc accumulates one group.
 type acc struct {
-	row                  Row
-	runSet               map[string]bool
-	reported             map[string]*Reported
-	wall                 int64
-	in, out, model, tool int64
-	est                  float64
+	row               Row
+	runSet            map[string]bool
+	reported          map[string]*Reported
+	wall, model, tool int64 // Nanoseconds.
+	in, out           int64
+	est               float64
 }
 
 func newAcc(group string) *acc {
@@ -317,9 +371,12 @@ func (a *acc) addRun(id string, runs map[string]run) {
 	}
 	if r.Status == "running" || r.FinishedAt.IsZero() {
 		a.row.UnfinishedRuns++
-	} else if !r.FinishedAt.Before(r.StartedAt) {
-		a.wall += r.FinishedAt.Sub(r.StartedAt).Milliseconds()
+	} else if d, fromTS, ok := elapsed(r.ElapsedNS, r.StartedAt, r.FinishedAt); ok {
+		a.wall += d
 		a.row.WallCoverage.Known++
+		if fromTS {
+			a.row.WallFromTimestamps++
+		}
 	}
 }
 
@@ -342,25 +399,39 @@ func (b *builder) addTool(c call, t tool) {
 func (a *acc) addTool(t tool) {
 	a.row.ToolCalls++
 	a.row.ToolCoverage.Of++
-	if d, ok := span(t.StartedAt, t.FinishedAt); ok {
+	if d, fromTS, ok := elapsed(t.ElapsedNS, t.StartedAt, t.FinishedAt); ok {
 		a.tool += d
 		a.row.ToolCoverage.Known++
+		if fromTS {
+			a.row.ToolFromTimestamps++
+		}
 	}
 }
 
-func span(start, end time.Time) (int64, bool) {
-	if start.IsZero() || end.IsZero() || end.Before(start) {
-		return 0, false
+// elapsed is an item's duration in nanoseconds: its recorded monotonic
+// elapsed time when there is one (a measured 0 included), otherwise, for older
+// records, the difference of its UTC timestamps (fromTimestamps), and unknown
+// when neither is usable. A recorded elapsed time wins over timestamps that
+// disagree with it, because the wall clock may have been corrected.
+func elapsed(ns *int64, start, end time.Time) (d int64, fromTimestamps, ok bool) {
+	if ns != nil {
+		return *ns, false, *ns >= 0
 	}
-	return end.Sub(start).Milliseconds(), true
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return 0, false, false
+	}
+	return end.Sub(start).Nanoseconds(), true, true
 }
 
 func (a *acc) addCall(c call) {
 	r := &a.row
 	r.Attempts++
-	if c.Attempt <= 1 {
+	switch c.AttemptKind {
+	case kindFirst:
 		r.Calls++
-	} else {
+	case kindFallback:
+		r.FallbackSwitches++
+	default:
 		r.Retries++
 	}
 	if c.Status != "ok" {
@@ -372,19 +443,26 @@ func (a *acc) addCall(c call) {
 	if c.FallbackFrom != "" {
 		r.FallbackAttempts++
 	}
-	// Old records have no usage_reported and always carry tokens and cost, so a
-	// zero there is "zero or unknown": treat it as unknown. Newer records omit
-	// what is unknown, so a recorded 0 is a real 0.
-	old := c.UsageReported == nil
+	// Records with usage_complete keep each count as reported: absent is
+	// unknown and 0 is 0. Older records cannot tell a missing count from 0
+	// (a provider that gave one count got 0 for the other), so a 0 there is
+	// unknown. Records without usage_reported also always carry a cost, so
+	// its 0 is unknown too.
+	exact, old := c.UsageComplete != nil, c.UsageReported == nil
+	inKnown, outKnown := countKnown(c.InputTokens, exact), countKnown(c.OutputTokens, exact)
+	r.InputTokenCoverage.Of++
+	r.OutputTokenCoverage.Of++
 	r.TokenCoverage.Of++
-	if tokensKnown(c, old) {
+	if inKnown {
+		a.in += *c.InputTokens
+		r.InputTokenCoverage.Known++
+	}
+	if outKnown {
+		a.out += *c.OutputTokens
+		r.OutputTokenCoverage.Known++
+	}
+	if inKnown && outKnown {
 		r.TokenCoverage.Known++
-		if c.InputTokens != nil {
-			a.in += *c.InputTokens
-		}
-		if c.OutputTokens != nil {
-			a.out += *c.OutputTokens
-		}
 	}
 	r.EstimateCoverage.Of++
 	if c.CostUSD != nil && !(old && *c.CostUSD == 0) {
@@ -404,29 +482,19 @@ func (a *acc) addCall(c call) {
 		r.ReportedCoverage.Known++
 	}
 	r.ModelCoverage.Of++
-	if d, ok := span(c.StartedAt, c.FinishedAt); ok {
+	if d, fromTS, ok := elapsed(c.ElapsedNS, c.StartedAt, c.FinishedAt); ok {
 		a.model += d
 		r.ModelCoverage.Known++
+		if fromTS {
+			r.ModelFromTimestamps++
+		}
 	}
 }
 
-// tokensKnown reports whether the call recorded token counts. An old record
-// with no tokens counted is unknown.
-func tokensKnown(c call, old bool) bool {
-	if c.InputTokens == nil && c.OutputTokens == nil {
-		return false
-	}
-	if !old {
-		return true
-	}
-	var n int64
-	if c.InputTokens != nil {
-		n += *c.InputTokens
-	}
-	if c.OutputTokens != nil {
-		n += *c.OutputTokens
-	}
-	return n > 0
+// countKnown reports whether a recorded token count is known: present, and,
+// in a record that cannot tell a missing count from 0, not 0.
+func countKnown(n *int64, exact bool) bool {
+	return n != nil && (exact || *n > 0)
 }
 
 func (a *acc) finish(wall bool) Row {
@@ -436,27 +504,35 @@ func (a *acc) finish(wall bool) Row {
 		r.Reported = append(r.Reported, *x)
 	}
 	sort.Slice(r.Reported, func(i, j int) bool { return r.Reported[i].Unit < r.Reported[j].Unit })
-	if r.TokenCoverage.Known > 0 {
-		r.InputTokens, r.OutputTokens = &a.in, &a.out
+	if r.InputTokenCoverage.Known > 0 {
+		r.InputTokens = &a.in
+	}
+	if r.OutputTokenCoverage.Known > 0 {
+		r.OutputTokens = &a.out
 	}
 	if r.EstimateCoverage.Known > 0 {
 		r.EstimatedUSD = &a.est
 	}
 	if r.ModelCoverage.Known > 0 {
-		r.ModelMS = &a.model
+		r.ModelMS = ms(a.model)
 	}
 	if r.ToolCoverage.Known > 0 {
-		r.ToolMS = &a.tool
+		r.ToolMS = ms(a.tool)
 	}
 	if wall {
 		if r.WallCoverage.Known > 0 {
-			w := a.wall
-			r.WallMS = &w
+			r.WallMS = ms(a.wall)
 		}
 	} else {
-		r.WallCoverage = Coverage{}
+		r.WallCoverage, r.WallFromTimestamps = Coverage{}, 0
 	}
 	return r
+}
+
+// ms converts summed nanoseconds to whole milliseconds.
+func ms(ns int64) *int64 {
+	m := ns / int64(time.Millisecond)
+	return &m
 }
 
 func (b *builder) report() Report {

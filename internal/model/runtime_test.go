@@ -30,7 +30,7 @@ func (f *fakeAgent) Run(ctx context.Context, r llm.Request) (llm.Response, error
 
 func reply(text string) *fakeAgent {
 	return &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
-		return llm.Response{Text: text, Usage: llm.Usage{InputTokens: 100, OutputTokens: 50}}, nil
+		return llm.Response{Text: text, Usage: llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50)}}, nil
 	}}
 }
 
@@ -266,7 +266,7 @@ func flaky(n int, err error) *fakeAgent {
 		if calls <= n {
 			return llm.Response{}, err
 		}
-		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: 100, OutputTokens: 50}}, nil
+		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50)}}, nil
 	}}
 }
 
@@ -570,7 +570,7 @@ func TestInstructionsAndPromptUseTheConfiguredText(t *testing.T) {
 // cutOff is an agent whose every response is refused after being billed.
 func cutOff(err error) *fakeAgent {
 	return &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
-		return llm.Response{Usage: llm.Usage{InputTokens: 100, OutputTokens: 50}}, err
+		return llm.Response{Usage: llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50)}}, err
 	}}
 }
 
@@ -599,7 +599,7 @@ func TestRetriedRefusalsAreEachCountedOnce(t *testing.T) {
 	calls := 0
 	a := &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
 		calls++
-		u := llm.Usage{InputTokens: 100, OutputTokens: 50}
+		u := llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50)}
 		if calls == 1 {
 			return llm.Response{Usage: u}, &llm.StatusError{Status: 503}
 		}
@@ -718,13 +718,13 @@ func TestJournalRecordsServedFactsAndReportedCost(t *testing.T) {
 		want map[string]any
 		not  []string
 	}{
-		{"cost and details", llm.Usage{InputTokens: 150, OutputTokens: 50, CacheReadTokens: &zero, ReasoningTokens: &zero, ReportedCost: &cost, CostUnit: llm.CostUnitCredits},
+		{"cost and details", llm.Usage{InputTokens: llm.Count(150), OutputTokens: llm.Count(50), CacheReadTokens: &zero, ReasoningTokens: &zero, ReportedCost: &cost, CostUnit: llm.CostUnitCredits},
 			nil, map[string]any{"status": "ok", "model": "asked", "served_model": "other-model", "served_provider": "UpstreamCo", "response_id": "gen-7",
 				"reported_cost": cost, "reported_cost_unit": "credits", "cache_read_tokens": 0.0, "reasoning_tokens": 0.0,
 				"estimate_input_usd_per_mtok": 2.0, "estimate_output_usd_per_mtok": 4.0}, []string{"cache_write_tokens", "byok"}},
-		{"cost unknown", llm.Usage{InputTokens: 10, OutputTokens: 5}, nil,
+		{"cost unknown", llm.Usage{InputTokens: llm.Count(10), OutputTokens: llm.Count(5)}, nil,
 			map[string]any{"served_model": "other-model"}, []string{"reported_cost", "reported_cost_unit", "cache_read_tokens", "reasoning_tokens"}},
-		{"refused keeps facts", llm.Usage{InputTokens: 10, OutputTokens: 5, ReportedCost: &cost, CostUnit: llm.CostUnitCredits, BYOK: &byok}, errors.New("incomplete"),
+		{"refused keeps facts", llm.Usage{InputTokens: llm.Count(10), OutputTokens: llm.Count(5), ReportedCost: &cost, CostUnit: llm.CostUnitCredits, BYOK: &byok}, errors.New("incomplete"),
 			map[string]any{"status": "error", "served_model": "other-model", "response_id": "gen-7", "reported_cost": cost, "byok": true}, nil},
 	}
 	for i, tc := range cases {
@@ -780,13 +780,13 @@ func TestRunCostLimitUsesTrustedReportedCost(t *testing.T) {
 		wantLimit bool
 	}{
 		// The estimate is $0.0003 per call, far under the $0.01 cap.
-		"reported cost over cap":    {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits}, true},
-		"reported cost under cap":   {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(0.001), CostUnit: llm.CostUnitCredits}, false},
-		"no reported cost":          {llm.Usage{InputTokens: 100, OutputTokens: 50}, false},
-		"byok cost ignored":         {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits, BYOK: &yes}, false},
-		"negative cost ignored":     {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(-5), CostUnit: llm.CostUnitCredits}, false},
-		"absurd cost ignored":       {llm.Usage{InputTokens: 100, OutputTokens: 50, ReportedCost: f(1e12), CostUnit: llm.CostUnitCredits}, false},
-		"estimate over cap, no rep": {llm.Usage{InputTokens: 100000, OutputTokens: 50000}, true},
+		"reported cost over cap":    {llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50), ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits}, true},
+		"reported cost under cap":   {llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50), ReportedCost: f(0.001), CostUnit: llm.CostUnitCredits}, false},
+		"no reported cost":          {llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50)}, false},
+		"byok cost ignored":         {llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50), ReportedCost: f(0.02), CostUnit: llm.CostUnitCredits, BYOK: &yes}, false},
+		"negative cost ignored":     {llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50), ReportedCost: f(-5), CostUnit: llm.CostUnitCredits}, false},
+		"absurd cost ignored":       {llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50), ReportedCost: f(1e12), CostUnit: llm.CostUnitCredits}, false},
+		"estimate over cap, no rep": {llm.Usage{InputTokens: llm.Count(100000), OutputTokens: llm.Count(50000)}, true},
 	} {
 		e := ent(served(tc.u, nil))
 		e.llm = workflow.LLM{InputUSDPerMTok: 2, OutputUSDPerMTok: 4}
@@ -869,7 +869,7 @@ func TestOlderModelCallRecordsStayReadable(t *testing.T) {
 		ServedModel  string   `json:"served_model"`
 		ReportedCost *float64 `json:"reported_cost"`
 	}
-	if err := json.Unmarshal([]byte(`{"provider":"claude","model":"m","status":"ok","input_tokens":1,"output_tokens":2,"cost_usd":0}`), &p); err != nil || p.ServedModel != "" || p.ReportedCost != nil || *p.InputTokens != 1 {
+	if err := json.Unmarshal([]byte(`{"provider":"claude","model":"m","status":"ok","input_tokens":1,"output_tokens":2,"cost_usd":0}`), &p); err != nil || p.ServedModel != "" || p.ReportedCost != nil || (p.InputTokens == nil || *p.InputTokens != 1) {
 		t.Fatalf("%+v %v", p, err)
 	}
 }

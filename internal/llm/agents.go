@@ -92,14 +92,15 @@ const maxReportedCost = 1000.0
 //
 // InputTokens is every input token billed, cached or not, and OutputTokens is
 // every output token billed, reasoning included. The optional details are
-// subsets of those totals and are never added to them. A nil detail was not
-// reported (unknown), which is different from a reported 0. Adapters convert
+// subsets of those totals and are never added to them. Every count is a
+// pointer: nil was not reported (unknown), which is different from a reported
+// 0, and a missing count is never read as 0. Adapters convert
 // each provider's convention: Claude reports cache reads and writes outside
 // its input_tokens, so its adapter adds them in; OpenAI already includes
 // cached tokens in input_tokens and reasoning tokens in output_tokens.
 type Usage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens  *int `json:"input_tokens,omitempty"`
+	OutputTokens *int `json:"output_tokens,omitempty"`
 
 	CacheReadTokens  *int `json:"cache_read_tokens,omitempty"`  // Part of InputTokens.
 	CacheWriteTokens *int `json:"cache_write_tokens,omitempty"` // Part of InputTokens.
@@ -119,11 +120,27 @@ type Usage struct {
 	NotionalCost *float64 `json:"notional_cost_usd,omitempty"`
 }
 
-// Total returns input plus output tokens.
-func (u Usage) Total() int { return u.InputTokens + u.OutputTokens }
+// Total returns the reported input plus output tokens. A count that was not
+// reported adds nothing, so with partial usage Total is a lower bound.
+func (u Usage) Total() int { return deref(u.InputTokens) + deref(u.OutputTokens) }
 
-// Reported reports whether the provider reported any token usage.
-func (u Usage) Reported() bool { return u.Total() > 0 }
+// Reported reports whether the provider reported at least one token count. An
+// explicit 0 is reported.
+func (u Usage) Reported() bool { return u.InputTokens != nil || u.OutputTokens != nil }
+
+// Complete reports whether the provider reported both the input and the output
+// count, zeros included. Token limits can only be enforced on complete usage.
+func (u Usage) Complete() bool { return u.InputTokens != nil && u.OutputTokens != nil }
+
+// Count returns a pointer to n, for building a reported count.
+func Count(n int) *int { return &n }
+
+func deref(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
 
 // TrustedCost returns the reported cost in US dollars when it can be relied on
 // for a cost limit: present, finite, not negative, not absurd, in a known unit

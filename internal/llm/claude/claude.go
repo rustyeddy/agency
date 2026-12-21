@@ -160,8 +160,8 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 // OpenRouter extensions (its Messages endpoint); Anthropic's API omits them,
 // and they are read only when the agent is a gateway.
 type wireUsage struct {
-	InputTokens   int      `json:"input_tokens"`
-	OutputTokens  int      `json:"output_tokens"`
+	InputTokens   *int     `json:"input_tokens"` // Nil when absent; never read as 0.
+	OutputTokens  *int     `json:"output_tokens"`
 	CacheCreation *int     `json:"cache_creation_input_tokens"`
 	CacheRead     *int     `json:"cache_read_input_tokens"`
 	Cost          *float64 `json:"cost"`
@@ -169,13 +169,16 @@ type wireUsage struct {
 }
 
 // normalize converts to llm.Usage, whose InputTokens includes cache reads and
-// writes, so the token limit does not understate what was processed.
+// writes, so the token limit does not understate what was processed. An absent
+// input_tokens leaves the input total unknown, whatever the cache fields say.
 func (w wireUsage) normalize(gateway bool) llm.Usage {
 	u := llm.Usage{
-		InputTokens:      w.InputTokens + max(deref(w.CacheCreation), 0) + max(deref(w.CacheRead), 0),
 		OutputTokens:     w.OutputTokens,
 		CacheReadTokens:  w.CacheRead,
 		CacheWriteTokens: w.CacheCreation,
+	}
+	if w.InputTokens != nil {
+		u.InputTokens = llm.Count(*w.InputTokens + max(deref(w.CacheCreation), 0) + max(deref(w.CacheRead), 0))
 	}
 	if gateway {
 		u.ReportedCost, u.BYOK = w.Cost, w.IsBYOK

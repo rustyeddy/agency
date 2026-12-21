@@ -12,13 +12,13 @@ import (
 // unknown is never shown as zero.
 func (r Report) WriteTable(w io.Writer) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(tw, "%s\tRUNS\tCALLS\tATTEMPTS\tRETRIES\tFAILED\tPLAN\tFALLBACK\tINPUT TOKENS\tOUTPUT TOKENS\tESTIMATED COST (USD)\tREPORTED COST\tMODEL TIME\tTOOL TIME\tWALL TIME\n", strings.ToUpper(r.By))
+	fmt.Fprintf(tw, "%s\tRUNS\tCALLS\tATTEMPTS\tRETRIES\tSWITCHES\tFAILED\tPLAN\tFALLBACK\tINPUT TOKENS\tOUTPUT TOKENS\tESTIMATED COST (USD)\tREPORTED COST\tMODEL TIME\tTOOL TIME\tWALL TIME\n", strings.ToUpper(r.By))
 	for _, row := range append(append([]Row{}, r.Groups...), r.Totals) {
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.Group, runs(row),
-			row.Calls, row.Attempts, row.Retries, row.Failures, row.PlanAttempts, row.FallbackAttempts,
-			sum(num(row.InputTokens), row.TokenCoverage), sum(num(row.OutputTokens), row.TokenCoverage),
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.Group, runs(row),
+			row.Calls, row.Attempts, row.Retries, row.FallbackSwitches, row.Failures, row.PlanAttempts, row.FallbackAttempts,
+			sum(num(row.InputTokens), row.InputTokenCoverage), sum(num(row.OutputTokens), row.OutputTokenCoverage),
 			sum(usd(row.EstimatedUSD), row.EstimateCoverage), reported(row),
-			sum(dur(row.ModelMS), row.ModelCoverage), toolTime(row), wall(row))
+			timed(dur(row.ModelMS), row.ModelCoverage, row.ModelFromTimestamps), toolTime(row), wall(row))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -26,11 +26,16 @@ func (r Report) WriteTable(w io.Writer) error {
 	_, err := fmt.Fprint(w, `
 Figures in parentheses are coverage: attempts (runs for wall time) that recorded the value
 out of all counted. Totals sum only recorded values; "unknown" means none recorded, not zero.
-CALLS are logical model calls, ATTEMPTS include retries and failures. Estimated cost uses the
+CALLS are logical model calls; ATTEMPTS = CALLS + RETRIES + SWITCHES. RETRIES are same-route
+attempts after a retryable error; SWITCHES are attempts that moved a call from its plan to the
+fallback when the plan hit its limit mid-call, and are not retries. Estimated cost uses the
 prices configured when each call ran. PLAN counts attempts on a subscription plan (no
 per-token charge: tokens and time only, no cost; group with --by billing to keep them apart
-from metered API attempts) and FALLBACK counts attempts that replaced a used-up plan. Reported cost is the provider's own charge, in its unit.
-MODEL TIME and TOOL TIME are sums over calls and can overlap; WALL TIME is run start to finish.
+from metered API attempts) and FALLBACK counts every attempt served by a fallback in place of
+a plan. Reported cost is the provider's own charge, in its unit.
+Times are measured on a monotonic clock; "N from timestamps" marks older records whose time
+is the difference of UTC timestamps, which a clock correction can distort. MODEL TIME and TOOL
+TIME are sums over calls and can overlap; WALL TIME is run start to finish.
 `)
 	return err
 }
@@ -76,14 +81,23 @@ func toolTime(r Row) string {
 	if r.ToolCoverage.Of == 0 {
 		return "-" // No tool calls.
 	}
-	return sum(dur(r.ToolMS), r.ToolCoverage)
+	return timed(dur(r.ToolMS), r.ToolCoverage, r.ToolFromTimestamps)
 }
 
 func wall(r Row) string {
 	if r.WallCoverage.Of == 0 {
 		return "-" // Not meaningful for this grouping.
 	}
-	return sum(dur(r.WallMS), r.WallCoverage)
+	return timed(dur(r.WallMS), r.WallCoverage, r.WallFromTimestamps)
+}
+
+// timed is sum for a duration, noting how many known values were derived from
+// timestamps rather than measured.
+func timed(total string, c Coverage, fromTimestamps int) string {
+	if c.Known == 0 || fromTimestamps == 0 {
+		return sum(total, c)
+	}
+	return fmt.Sprintf("%s (%d/%d, %d from timestamps)", total, c.Known, c.Of, fromTimestamps)
 }
 
 func dur(ms *int64) string {

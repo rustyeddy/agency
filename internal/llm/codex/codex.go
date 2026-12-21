@@ -175,11 +175,12 @@ func parse(out []byte) events {
 				Text string `json:"text"`
 			} `json:"item"`
 			Usage *struct {
-				Input      int `json:"input_tokens"`
-				Cached     int `json:"cached_input_tokens"`
-				CacheWrite int `json:"cache_write_input_tokens"`
-				Output     int `json:"output_tokens"`
-				Reasoning  int `json:"reasoning_output_tokens"`
+				// Pointers: an absent count is unknown, never 0.
+				Input      *int `json:"input_tokens"`
+				Cached     *int `json:"cached_input_tokens"`
+				CacheWrite *int `json:"cache_write_input_tokens"`
+				Output     *int `json:"output_tokens"`
+				Reasoning  *int `json:"reasoning_output_tokens"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(sc.Bytes(), &e) != nil {
@@ -196,7 +197,7 @@ func parse(out []byte) events {
 				// Like OpenAI, input includes cached tokens and output includes
 				// reasoning tokens; the details are parts, never added again.
 				ev.usage = llm.Usage{InputTokens: u.Input, OutputTokens: u.Output,
-					CacheReadTokens: &u.Cached, CacheWriteTokens: &u.CacheWrite, ReasoningTokens: &u.Reasoning}
+					CacheReadTokens: u.Cached, CacheWriteTokens: u.CacheWrite, ReasoningTokens: u.Reasoning}
 			}
 		case "turn.failed", "error":
 			if ev.failure == "" {

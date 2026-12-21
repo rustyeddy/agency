@@ -41,7 +41,7 @@ func TestPostJSONStatus(t *testing.T) {
 }
 
 func TestTextResponse(t *testing.T) {
-	if got, err := TextResponse("p", "text", []string{"a", "b"}, Usage{InputTokens: 2, OutputTokens: 3}, Served{}); err != nil || got.Text != "a\nb" || got.Usage.Total() != 5 {
+	if got, err := TextResponse("p", "text", []string{"a", "b"}, Usage{InputTokens: Count(2), OutputTokens: Count(3)}, Served{}); err != nil || got.Text != "a\nb" || got.Usage.Total() != 5 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 	if _, err := TextResponse("p", "text", nil, Usage{}, Served{}); err == nil {
