@@ -33,7 +33,7 @@ func (r *Runtime) reserveTools(runID string, k int) (first int, err error) {
 // callTool. A refused, invalid or failed call is journaled and returned to the
 // model as an error result. A journal failure, cancellation or an exceeded
 // cap ends the run.
-func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall int, calls []llm.ToolCall, callTool workflow.CallTool) ([]llm.ToolResult, error) {
+func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall int, calls []llm.ToolCall, callTool workflow.CallTool, serves *servedBy) ([]llm.ToolResult, error) {
 	first, err := r.reserveTools(task.RunID, len(calls))
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", task.Agent.ID, err)
@@ -49,6 +49,9 @@ func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall in
 		}
 		rec := toolRecord{RunID: task.RunID, AgentID: task.Agent.ID, Tool: c.Name, ModelCall: modelCall, ToolCall: first + i,
 			CallID: c.ID, Arguments: c.Input, Status: "ok", StartedAt: started}
+		if serves != nil {
+			rec.Evidence, rec.Billing, rec.Provider, rec.Model, rec.Role = true, serves.billing, serves.provider, serves.model, task.Agent.Role
+		}
 		switch {
 		case ctx.Err() != nil:
 			rec.Status, err = "canceled", ctx.Err()
@@ -121,7 +124,19 @@ type toolRecord struct {
 	StartedAt    time.Time       `json:"started_at"`
 	FinishedAt   time.Time       `json:"finished_at"`
 	DurationMS   int64           `json:"duration_ms"`
+
+	// Evidence is true for a read agency made itself, before a plan provider's
+	// call, for the CLI (model_call is then 0). Billing, Provider, Model and
+	// Role say which plan call it served, so metrics can attribute it.
+	Evidence bool   `json:"evidence,omitempty"`
+	Billing  string `json:"billing,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Role     string `json:"role,omitempty"`
 }
+
+// servedBy names the plan call a pre-read is for.
+type servedBy struct{ billing, provider, model string }
 
 func (r *Runtime) journalTool(p toolRecord) error {
 	if r.Journal == nil {

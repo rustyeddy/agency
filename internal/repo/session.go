@@ -21,6 +21,11 @@ import (
 // that never read it successfully is incomplete.
 const DiffTool = "pr-diff"
 
+// IssueTool is the ID of the tool that reads an issue. A plan run that is
+// ready is downgraded when the issue was never read, or a read failed or was
+// cut off.
+const IssueTool = "issue-view"
+
 // Options say what to point the run at.
 type Options struct {
 	Path  string // --repo.
@@ -152,6 +157,9 @@ func (s *Session) ToolRepo() *tool.Repo {
 	if s.PR != 0 {
 		vars["pr"] = fmt.Sprint(s.PR)
 	}
+	if s.Issue != 0 {
+		vars["issue"] = fmt.Sprint(s.Issue)
+	}
 	return &tool.Repo{Dir: s.Repo.Root, Env: env, Vars: vars}
 }
 
@@ -261,6 +269,22 @@ func (s *Session) Finish(ctx context.Context, run workflow.Run, j journal.Journa
 			rep.Verdict = "INCOMPLETE"
 		}
 	}
+	if s.Issue != 0 && verdict(run) == "NO BLOCKERS" {
+		// A plan has no verdict, but a ready plan built on missing evidence is
+		// not a complete one.
+		if trunc > 0 {
+			rep.Incomplete = append(rep.Incomplete, fmt.Sprintf("%d read(s) were truncated", trunc))
+		}
+		if failed > 0 {
+			rep.Incomplete = append(rep.Incomplete, fmt.Sprintf("%d read(s) failed and were not read again successfully", failed))
+		}
+		if is := s.issueReads(); is == nil || is.ok == 0 {
+			rep.Incomplete = append(rep.Incomplete, "the issue was never read")
+		}
+		if len(rep.Incomplete) > 0 {
+			rep.Verdict = "INCOMPLETE"
+		}
+	}
 	if j != nil {
 		data, err := json.Marshal(rep)
 		if err != nil {
@@ -274,6 +298,12 @@ func (s *Session) Finish(ctx context.Context, run workflow.Run, j journal.Journa
 		}
 	}
 	return rep, nil
+}
+
+func (s *Session) issueReads() *reads {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seen[IssueTool]
 }
 
 // verdict maps the final artifact's status to a review verdict.

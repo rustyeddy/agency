@@ -21,10 +21,14 @@ const (
 	ByRole     = "role"
 	ByModel    = "model"  // Requested provider and model.
 	ByServed   = "served" // Served provider and model.
+	// ByBilling separates calls on a subscription plan ("plan") from metered
+	// API calls ("api", which includes every call written before plans) and from
+	// plan-provider calls whose plan billing was not confirmed ("unknown").
+	ByBilling = "billing"
 )
 
 // Dimensions lists the valid values of Filter.By, in display order.
-var Dimensions = []string{ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed}
+var Dimensions = []string{ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed, ByBilling}
 
 const unknown = "(unknown)"
 
@@ -64,6 +68,11 @@ type Row struct {
 	Retries        int    `json:"retries"`  // Attempts after the first.
 	Failures       int    `json:"failures"` // Attempts with status error, refused responses included.
 	ToolCalls      int    `json:"tool_calls"`
+	// PlanAttempts are attempts billed to a subscription plan: they have no
+	// per-token charge, so they add tokens and time but no cost. FallbackAttempts
+	// are attempts that replaced a plan that was used up or reported its limit.
+	PlanAttempts     int `json:"plan_attempts"`
+	FallbackAttempts int `json:"fallback_attempts"`
 
 	InputTokens   *int64   `json:"input_tokens"` // Nil when no attempt recorded it.
 	OutputTokens  *int64   `json:"output_tokens"`
@@ -114,6 +123,8 @@ type call struct {
 	ServedProvider string    `json:"served_provider"`
 	ReportedCost   *float64  `json:"reported_cost"`
 	CostUnit       string    `json:"reported_cost_unit"`
+	Billing        string    `json:"billing"`       // "plan", or absent for metered API use.
+	FallbackFrom   string    `json:"fallback_from"` // The plan this attempt replaced.
 	StartedAt      time.Time `json:"started_at"`
 	FinishedAt     time.Time `json:"finished_at"`
 }
@@ -124,6 +135,12 @@ type tool struct {
 	ModelCall  int       `json:"model_call"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
+	// A read agency made itself for a plan provider's call (model_call 0) says
+	// which plan call it served.
+	Billing  string `json:"billing"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Role     string `json:"role"`
 }
 
 // Collect reads j and summarizes it. It uses the latest revision of each
@@ -133,7 +150,7 @@ func Collect(j journal.Journal, f Filter) (Report, error) {
 		f.By = ByRun
 	}
 	switch f.By {
-	case ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed:
+	case ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed, ByBilling:
 	default:
 		return Report{}, fmt.Errorf("unknown grouping %q (want one of %v)", f.By, Dimensions)
 	}
@@ -180,6 +197,9 @@ func Collect(j journal.Journal, f Filter) (Report, error) {
 		}
 		c := byID[fmt.Sprintf("%s/%s/call-%d", t.RunID, t.AgentID, t.ModelCall)] // Zero call if unknown.
 		c.RunID, c.AgentID = t.RunID, t.AgentID
+		if c.Provider == "" && t.Provider != "" { // Not matched to a model call: use what it says it served.
+			c.Billing, c.Provider, c.Model, c.Role = t.Billing, t.Provider, t.Model, t.Role
+		}
 		b.addTool(c, t)
 	}
 	return b.report(), nil
@@ -238,6 +258,11 @@ func (b *builder) key(c call) string {
 		return orUnknown(c.Role)
 	case ByModel:
 		return pair(c.Provider, c.Model)
+	case ByBilling:
+		if c.Billing == "" {
+			return "api"
+		}
+		return c.Billing
 	default:
 		return pair(c.ServedProvider, c.ServedModel)
 	}
@@ -340,6 +365,12 @@ func (a *acc) addCall(c call) {
 	}
 	if c.Status != "ok" {
 		r.Failures++
+	}
+	if c.Billing == "plan" {
+		r.PlanAttempts++
+	}
+	if c.FallbackFrom != "" {
+		r.FallbackAttempts++
 	}
 	// Old records have no usage_reported and always carry tokens and cost, so a
 	// zero there is "zero or unknown": treat it as unknown. Newer records omit

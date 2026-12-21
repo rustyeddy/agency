@@ -30,7 +30,8 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). |
 | `internal/tool` | The command tool: executable resolution, environment, process handling and output limits. |
-| `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. Provider `openrouter` reuses `llm/claude` against OpenRouter's Anthropic-format endpoint, with bearer authentication and its provider, cost and BYOK response fields; the direct Claude provider ignores those fields. |
+| `internal/proc` | Running external programs: no shell, minimal environment, bounded output, process-group kill. Shared by command tools and the plan providers. |
+| `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. Provider `openrouter` reuses `llm/claude` against OpenRouter's Anthropic-format endpoint, with bearer authentication and its provider, cost and BYOK response fields; the direct Claude provider ignores those fields. `llm/codex` and `llm/claudecode` run the official CLIs on a subscription plan (see the README), report `Billing: plan` and a quota snapshot, and expose `QuotaReader`; the model runtime reads the quota before a plan call and switches to the role's fallback. |
 | `internal/journal` | Append-only journal behind a narrow `Journal` interface, currently immutable JSON files. See [journal.md](journal.md). |
 | `internal/version` | The `version` command and `--version` flag. |
 
@@ -199,6 +200,14 @@ responsibility. Process-group handling is not available on Windows.
   `api_key_env`), never from the configuration. Each provider sends only its
   own key to its own host; configuration naming another provider's default
   variable is rejected. A missing key fails before any model call.
+- Plan providers (`codex`, `claude-code`) run a role through an official CLI on
+  a subscription plan, with read-only tools, no API credentials in the CLI's
+  environment, and no access to agency's tools (a role with tools cannot use
+  them). Before each such call the runtime reads the plan's quota and, at the
+  role's `quota_switch_percent` (default 90) or on a reported limit, serves the
+  call from the role's `fallback` API provider instead; unknown quota proceeds
+  on the plan. Plan calls cost no dollars and are journaled with `billing:
+  "plan"`; the fallback's calls count against the dollar cap. See the README.
 - It refuses to run without a journal (`journal_dir` or `--journal`).
 
 ## HTTP API

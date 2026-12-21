@@ -23,6 +23,14 @@
       "skills": [
         "plan-issue"
       ],
+      "evidence": [
+        {
+          "tool": "issue-view",
+          "args": {
+            "number": "{issue}"
+          }
+        }
+      ],
       "tools": [
         "issue-view",
         "repo-file",
@@ -34,6 +42,17 @@
       "role": "Reviewer",
       "skills": [
         "review-pr"
+      ],
+      "evidence": [
+        {
+          "tool": "pr-view"
+        },
+        {
+          "tool": "pr-checks"
+        },
+        {
+          "tool": "pr-diff"
+        }
       ],
       "tools": [
         "pr-view",

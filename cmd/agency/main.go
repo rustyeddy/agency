@@ -71,6 +71,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	// sess, when set, is the --repo target of this run.
 	var sess *repo.Session
 	var finishJournal journal.Journal
+	snapshotCleanup := func() {} // Removes the pinned-commit snapshot a plan provider read.
 	load := func(ctx context.Context, runtime string, record bool) (*service.Service, error) {
 		c, err := workflow.Load(configPath)
 		if err != nil {
@@ -100,7 +101,17 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 			if dir == "" {
 				return nil, errors.New("model runtime requires a journal: set journal_dir in the config file or pass --journal")
 			}
-			if m, err = model.New(c, os.Getenv); err != nil {
+			// Plan providers' CLIs read a clean snapshot of the pinned commit,
+			// never the live checkout; without --repo they get an empty temp dir.
+			workDir := ""
+			if sess != nil && c.UsesPlanProvider() {
+				var cleanup func()
+				if workDir, cleanup, err = sess.Snapshot(ctx); err != nil {
+					return nil, err
+				}
+				snapshotCleanup = cleanup
+			}
+			if m, err = model.NewIn(c, os.Getenv, workDir); err != nil {
 				return nil, fmt.Errorf("model runtime: %w", err)
 			}
 			// Command tools are resolved now, before any model call.
@@ -130,6 +141,9 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		}
 		if m != nil {
 			m.Journal = j
+			if sess != nil {
+				m.Vars = sess.ToolRepo().Vars
+			}
 		}
 		e, err := workflow.New(c, rt, tools, mode)
 		if err != nil {
@@ -190,6 +204,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("unknown runtime %q (want dry-run or model)", runtimeName)
 			}
 			app, err := load(cmd.Context(), runtimeName, true)
+			defer func() { snapshotCleanup() }()
 			if err != nil {
 				return err
 			}

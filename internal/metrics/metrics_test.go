@@ -351,3 +351,86 @@ func TestPairKeepsMissingPartsDistinct(t *testing.T) {
 		t.Errorf("empty pair = %q", pair("", ""))
 	}
 }
+
+// TestBillingKeepsPlanCallsApartFromMeteredOnes: a plan call has tokens and
+// time but no cost, and is grouped on its own; records written before plans
+// count as metered API use.
+func TestBillingKeepsPlanCallsApartFromMeteredOnes(t *testing.T) {
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := time.Second
+	putRun(t, j, "r1", t0, 10*s)
+	// Plan attempt that hit its limit, then the fallback call that replaced it.
+	putCall(t, j, "r1", "a", 1, 1, t0, s, map[string]any{"billing": "plan", "provider": "codex", "status": "error", "usage_reported": false})
+	putCall(t, j, "r1", "a", 2, 2, t0, s, map[string]any{"provider": "openrouter", "usage_reported": true, "input_tokens": 100, "output_tokens": 50,
+		"cost_usd": 0.01, "fallback_from": "codex/m"})
+	putCall(t, j, "r1", "b", 3, 1, t0, s, map[string]any{"billing": "plan", "provider": "codex", "usage_reported": true, "input_tokens": 1000, "output_tokens": 500,
+		"notional_cost_usd": 7})
+	// A plan provider's call that did not confirm plan billing, and an old record.
+	putCall(t, j, "r1", "c", 4, 1, t0, s, map[string]any{"billing": "unknown", "provider": "claude-code", "status": "error", "usage_reported": false})
+	rep, err := Collect(j, Filter{By: ByBilling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]Row{}
+	for _, g := range rep.Groups {
+		rows[g.Group] = g
+	}
+	plan, api := rows["plan"], rows["api"]
+	if len(rows) != 3 || rows["unknown"].Attempts != 1 || rows["unknown"].PlanAttempts != 0 || plan.Attempts != 2 || plan.PlanAttempts != 2 || api.Attempts != 1 || api.PlanAttempts != 0 || api.FallbackAttempts != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if plan.EstimatedUSD != nil || len(plan.Reported) != 0 || *plan.InputTokens != 1000 {
+		t.Errorf("plan row has tokens but no cost: %+v", plan)
+	}
+	if api.EstimatedUSD == nil || *api.EstimatedUSD != 0.01 {
+		t.Errorf("api row = %+v", api)
+	}
+	if rep.Totals.PlanAttempts != 2 || rep.Totals.FallbackAttempts != 1 || *rep.Totals.EstimatedUSD != 0.01 {
+		t.Errorf("totals = %+v", rep.Totals)
+	}
+	var b bytes.Buffer
+	if err := rep.WriteTable(&b); err != nil || !strings.Contains(b.String(), "PLAN") || !strings.Contains(b.String(), "FALLBACK") {
+		t.Errorf("table = %s", b.String())
+	}
+}
+
+// A plan-backed review: agency's own evidence reads (model_call 0) belong to
+// the plan call they served, not to metered API use.
+func TestEvidenceReadsAreAttributedToThePlanCallTheyServed(t *testing.T) {
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := time.Second
+	putRun(t, j, "r1", t0, 10*s)
+	putCall(t, j, "r1", "a", 1, 1, t0, s, map[string]any{"billing": "plan", "provider": "codex", "model": "m", "role": "Reviewer",
+		"usage_reported": true, "input_tokens": 10, "output_tokens": 5})
+	put(t, j, "tool_call", "r1/a/tool-1", 1, t0, map[string]any{"run_id": "r1", "agent_id": "a", "tool": "pr-diff", "model_call": 0,
+		"started_at": t0, "finished_at": t0.Add(s), "evidence": true, "billing": "plan", "provider": "codex", "model": "m", "role": "Reviewer"})
+	// A tool call a metered model asked for keeps its own call's attribution.
+	putCall(t, j, "r1", "b", 2, 1, t0, s, map[string]any{"provider": "openrouter", "usage_reported": true, "input_tokens": 1, "output_tokens": 1})
+	put(t, j, "tool_call", "r1/b/tool-2", 1, t0, map[string]any{"run_id": "r1", "agent_id": "b", "tool": "pr-diff", "model_call": 2,
+		"started_at": t0, "finished_at": t0.Add(s)})
+	rep, err := Collect(j, Filter{By: ByBilling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]Row{}
+	for _, g := range rep.Groups {
+		rows[g.Group] = g
+	}
+	if len(rows) != 2 || rows["plan"].ToolCalls != 1 || rows["api"].ToolCalls != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	rep, _ = Collect(j, Filter{By: ByModel})
+	got := map[string]int{}
+	for _, g := range rep.Groups {
+		got[g.Group] = g.ToolCalls
+	}
+	if got["codex / m"] != 1 {
+		t.Errorf("by model = %v", got)
+	}
+}

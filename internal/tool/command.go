@@ -16,12 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustyeddy/agency/internal/proc"
 	"github.com/rustyeddy/agency/internal/workflow"
 )
-
-// waitDelay bounds how long to wait for output pipes after the process ends
-// or is killed, so a descendant that keeps them open cannot hang a run.
-const waitDelay = 2 * time.Second
 
 // Build prepares the command tools that agents of c use, for passing to
 // workflow.New. It resolves each executable once, now: a bare name on the
@@ -136,22 +133,6 @@ func newCommand(spec *workflow.CommandSpec, lookup func(string) (string, bool), 
 	return c, nil
 }
 
-// capture keeps the first limit bytes written and counts the rest. It never
-// fails or blocks a writer, so a chatty process cannot fill memory or stall.
-type capture struct {
-	limit int
-	buf   []byte
-	total int64
-}
-
-func (w *capture) Write(p []byte) (int, error) {
-	w.total += int64(len(p))
-	if room := w.limit - len(w.buf); room > 0 {
-		w.buf = append(w.buf, p[:min(room, len(p))]...)
-	}
-	return len(p), nil
-}
-
 // run executes the command. It returns the JSON CommandResult for every
 // outcome that ran a process, together with an error when the command failed
 // (nonzero exit, timeout, stray process); argument errors wrap
@@ -164,16 +145,16 @@ func (c *command) run(ctx context.Context, input json.RawMessage) (json.RawMessa
 	tctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, c.path, argv...)
-	cmd.Dir, cmd.Env, cmd.WaitDelay = c.spec.WorkDir, slices.Clone(c.env), waitDelay
+	cmd.Dir, cmd.Env, cmd.WaitDelay = c.spec.WorkDir, slices.Clone(c.env), proc.WaitDelay
 	// Stdin stays nil: the command reads an empty input.
-	stdout, stderr := &capture{limit: c.limit}, &capture{limit: c.limit}
+	stdout, stderr := &proc.Capture{Limit: c.limit}, &proc.Capture{Limit: c.limit}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
-	isolate(cmd)
+	proc.Isolate(cmd)
 	runErr := cmd.Run()
-	killGroup(cmd) // Nothing the command started outlives the call, however it ended.
-	res := workflow.CommandResult{ExitCode: -1, Stdout: string(stdout.buf), Stderr: string(stderr.buf),
-		StdoutBytes: stdout.total, StderrBytes: stderr.total,
-		StdoutTruncated: stdout.total > int64(len(stdout.buf)), StderrTruncated: stderr.total > int64(len(stderr.buf))}
+	proc.KillGroup(cmd) // Nothing the command started outlives the call, however it ended.
+	res := workflow.CommandResult{ExitCode: -1, Stdout: string(stdout.Buf), Stderr: string(stderr.Buf),
+		StdoutBytes: stdout.Total, StderrBytes: stderr.Total,
+		StdoutTruncated: stdout.Truncated(), StderrTruncated: stderr.Truncated()}
 	if cmd.ProcessState != nil {
 		res.ExitCode = cmd.ProcessState.ExitCode()
 	}
