@@ -177,7 +177,9 @@ func (w wireUsage) normalize(gateway bool) llm.Usage {
 		CacheReadTokens:  w.CacheRead,
 		CacheWriteTokens: w.CacheCreation,
 	}
-	if w.InputTokens != nil {
+	// A negative input_tokens stays as is, invalid, rather than being masked by
+	// the cache counts added to it.
+	if u.InputTokens = w.InputTokens; w.InputTokens != nil && *w.InputTokens >= 0 {
 		u.InputTokens = llm.Count(*w.InputTokens + max(deref(w.CacheCreation), 0) + max(deref(w.CacheRead), 0))
 	}
 	if gateway {

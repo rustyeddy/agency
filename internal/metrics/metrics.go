@@ -494,7 +494,8 @@ func (a *acc) addCall(c call) {
 // countKnown reports whether a recorded token count is known: present, and,
 // in a record that cannot tell a missing count from 0, not 0.
 func countKnown(n *int64, exact bool) bool {
-	return n != nil && (exact || *n > 0)
+	// A negative count is invalid, never a credit.
+	return n != nil && *n >= 0 && (exact || *n > 0)
 }
 
 func (a *acc) finish(wall bool) Row {

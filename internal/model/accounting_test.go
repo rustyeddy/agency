@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -78,9 +79,11 @@ func TestUsagePresenceFromAdapterToJournalToMetrics(t *testing.T) {
 		wantErr error // nil: success.
 		// Journal.
 		reported, complete bool
-		in, out            any // Journaled counts; nil means omitted.
-		cost               any // Journaled cost_usd.
-		charge             any // Journaled reported_cost.
+		in, out            any    // Journaled counts; nil means omitted.
+		cost               any    // Journaled cost_usd.
+		charge             any    // Journaled reported_cost.
+		cacheRead          any    // Journaled cache_read_tokens.
+		invalid            string // Journaled usage_invalid, printed; "" means omitted.
 		// Ledger and budget.
 		tokens    int
 		spent     float64
@@ -101,6 +104,20 @@ func TestUsagePresenceFromAdapterToJournalToMetrics(t *testing.T) {
 			inCov: 1, outCov: 1, bothCov: 1, estCov: 1, failures: 1},
 		"charge without counts": {body: `{"stop_reason":"end_turn",` + answer + `,"usage":{"cost":0.02}}`, wantErr: ErrNoUsage,
 			charge: 0.02, spent: 0.02, wantLimit: true, chargeCov: 1, failures: 1},
+		// Negative counts are invalid: unknown, never a credit to the budget.
+		"all negative": {body: `{"stop_reason":"end_turn",` + answer + `,"usage":{"input_tokens":-10,"output_tokens":-10}}`, wantErr: ErrNoUsage,
+			invalid: "[input_tokens output_tokens]", failures: 1},
+		"negative beside a valid count and a charge": {body: `{"stop_reason":"end_turn",` + answer + `,"usage":{"input_tokens":-10,"output_tokens":5,"cost":0.02}}`, wantErr: ErrNoUsage,
+			reported: true, out: 5.0, charge: 0.02, tokens: 5, spent: 0.02, wantLimit: true, invalid: "[input_tokens]",
+			outCov: 1, chargeCov: 1, failures: 1},
+		"negative input not masked by cache": {body: `{"stop_reason":"end_turn",` + answer + `,"usage":{"input_tokens":-200,"cache_read_input_tokens":123,"output_tokens":5}}`, wantErr: ErrNoUsage,
+			reported: true, out: 5.0, cacheRead: 123.0, tokens: 128, invalid: "[input_tokens]", outCov: 1, failures: 1},
+		// Details are kept, and count as a lower bound, without the totals.
+		"cache detail only": {body: `{"stop_reason":"end_turn",` + answer + `,"usage":{"cache_read_input_tokens":123}}`, wantErr: ErrNoUsage,
+			cacheRead: 123.0, tokens: 123, failures: 1},
+		"cache inside a complete total": {body: `{"stop_reason":"end_turn",` + answer + `,"usage":{"input_tokens":10,"cache_read_input_tokens":123,"output_tokens":5}}`,
+			reported: true, complete: true, in: 133.0, out: 5.0, cost: 0.000286, cacheRead: 123.0, tokens: 138, spent: 0.000286,
+			inCov: 1, outCov: 1, bothCov: 1, estCov: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			j := newJournal(t)
@@ -119,8 +136,11 @@ func TestUsagePresenceFromAdapterToJournalToMetrics(t *testing.T) {
 
 			c := readCall(t, j, 1)
 			if c["usage_reported"] != tc.reported || c["usage_complete"] != tc.complete || c["input_tokens"] != tc.in ||
-				c["output_tokens"] != tc.out || c["cost_usd"] != tc.cost || c["reported_cost"] != tc.charge {
+				c["output_tokens"] != tc.out || c["cost_usd"] != tc.cost || c["reported_cost"] != tc.charge || c["cache_read_tokens"] != tc.cacheRead {
 				t.Errorf("journal = %v", c)
+			}
+			if inv, ok := c["usage_invalid"]; ok != (tc.invalid != "") || ok && fmt.Sprint(inv) != tc.invalid {
+				t.Errorf("usage_invalid = %v, want %q", inv, tc.invalid)
 			}
 			if l := r.ledgerLocked("run1"); l.tokens != tc.tokens || l.costUSD != tc.spent {
 				t.Errorf("ledger = %+v, want %d tokens, $%v", *l, tc.tokens, tc.spent)

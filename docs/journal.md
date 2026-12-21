@@ -84,6 +84,14 @@ revision, and old revisions are never rewritten.
   count in such a record as unknown. `usage_complete` is always written in
   newer records, so its presence marks a record whose zeros are real.
 
+  **Invalid counts.** A negative count is invalid. It is dropped before
+  anything is counted and recorded as unknown (omitted), and
+  `usage_invalid` names the dropped fields. It never lowers the run's token or
+  dollar totals, and a call whose `input_tokens` or `output_tokens` was
+  invalid lacks complete usage and fails. A stated charge and the valid counts
+  of the same response are kept. Reports never count a negative count as
+  known.
+
   **Served model.** `provider` and `model` are what was asked for. When the
   provider says what answered, the record also has `served_model`,
   `served_provider` (OpenRouter names the upstream provider that served the
@@ -100,7 +108,11 @@ revision, and old revisions are never rewritten.
   includes `reasoning_tokens`. The optional `cache_read_tokens`,
   `cache_write_tokens` and `reasoning_tokens` are parts of those totals, shown
   for information and never added again. Each is omitted when not reported
-  (unknown), and a reported 0 is recorded as 0.
+  (unknown), and a reported 0 is recorded as 0. They are recorded even when
+  neither total was reported. When a total is unknown, its reported parts are
+  a lower bound on it, and the run's token limit counts that lower bound
+  (cache reads and writes for input, reasoning for output); a known total
+  already contains its parts, so they are not counted again.
 
   **Cost.** `cost_usd` is the *estimate*: tokens times the role's
   `input_usd_per_mtok` and `output_usd_per_mtok`, recorded as

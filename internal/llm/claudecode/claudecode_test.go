@@ -423,3 +423,12 @@ func TestLastCallsWindowsAreTheNextCallsQuota(t *testing.T) {
 		t.Fatalf("all windows reset: %v", err)
 	}
 }
+
+// A negative input_tokens stays negative, for the runtime to reject, rather
+// than being masked by the cache counts added to it.
+func TestNegativeInputIsNotMaskedByCache(t *testing.T) {
+	ev := parse([]byte(strings.Replace(resultOK, `"input_tokens":10`, `"input_tokens":-100`, 1)))
+	if u := ev.usage; u.InputTokens == nil || *u.InputTokens != -100 || *u.CacheReadTokens != 30 {
+		t.Fatalf("usage = %+v", u)
+	}
+}

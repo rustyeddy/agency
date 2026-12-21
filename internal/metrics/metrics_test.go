@@ -434,3 +434,14 @@ func TestEvidenceReadsAreAttributedToThePlanCallTheyServed(t *testing.T) {
 		t.Errorf("by model = %v", got)
 	}
 }
+
+// A negative count in a journal is invalid: never known, never summed.
+func TestNegativeCountIsNeverKnown(t *testing.T) {
+	neg, zero := int64(-10), int64(0)
+	if countKnown(&neg, true) || countKnown(&neg, false) {
+		t.Error("a negative count must not be known")
+	}
+	if !countKnown(&zero, true) || countKnown(&zero, false) {
+		t.Error("a 0 is known only in records that tell it apart from missing")
+	}
+}

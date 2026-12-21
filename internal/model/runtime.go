@@ -388,7 +388,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		if capped := r.fallbackCapped(task, *cur); capped != nil {
 			// The fallback's own dollar cap is spent: record why, fail the call.
 			res := llm.Response{}
-			if jerr := r.journalCall(task, *cur, n, attempt, kind, sw, res, nil, capped, note, qs); jerr != nil {
+			if jerr := r.journalCall(task, *cur, n, attempt, kind, sw, res, nil, nil, capped, note, qs); jerr != nil {
 				return llm.Response{}, n, errors.Join(capped, jerr)
 			}
 			return llm.Response{}, n, capped
@@ -396,19 +396,27 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		rq := r.requestFor(task, *cur, req)
 		rq.Prompt += extra
 		res, err := r.attempt(ctx, *cur, rq)
+		// An invalid (negative) count is unknown, never a credit: it is dropped
+		// before anything is counted, so it cannot lower the run's totals and
+		// a call whose total was invalid lacks complete usage.
+		var invalid []string
+		if res.Usage, invalid = res.Usage.Sanitize(); len(invalid) > 0 {
+			slog.Warn("provider reported invalid token counts; treating them as unknown", "run", task.RunID, "agent", task.Agent.ID, "fields", invalid)
+		}
 		// What the provider reported is billed whether or not the response was
 		// accepted, so it counts once here and the error stays as is. A charge
-		// counts even without token counts, and so does a partial count; both
-		// counts are still required for the call to succeed.
+		// counts even without token counts, and so does a partial count or a
+		// detail count alone; both totals are still required for the call to
+		// succeed.
 		var cost *float64
 		_, charged := res.Usage.TrustedCost()
-		if res.Usage.Reported() || charged {
+		if res.Usage.Reported() || res.Usage.Detailed() || charged {
 			cost = r.record(task, *cur, res, attempt)
 		}
 		if err == nil && !res.Usage.Complete() {
 			err = ErrNoUsage
 		}
-		if jerr := r.journalCall(task, *cur, n, attempt, kind, sw, res, cost, err, note, qs); jerr != nil {
+		if jerr := r.journalCall(task, *cur, n, attempt, kind, sw, res, cost, invalid, err, note, qs); jerr != nil {
 			return llm.Response{}, n, errors.Join(err, jerr)
 		}
 		if err == nil {
@@ -546,7 +554,9 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 	}
 	r.mu.Lock()
 	l := r.ledgerLocked(task.RunID)
-	l.tokens += u.Total()
+	// The reported totals, or for a missing total the details known to be
+	// part of it: a lower bound, never counted twice.
+	l.tokens += u.LowerBound()
 	if counted != nil {
 		l.costUSD += *counted
 		if l.roleCostUSD == nil {
@@ -585,7 +595,7 @@ func orUnknown[T int | int64 | float64](p *T) any {
 }
 
 // journalCall records one model call attempt, whether it succeeded or not.
-func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, kind string, timer workflow.Stopwatch, res llm.Response, cost *float64, callErr error, sw switchNote, qs quotaState) error {
+func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, kind string, timer workflow.Stopwatch, res llm.Response, cost *float64, invalid []string, callErr error, sw switchNote, qs quotaState) error {
 	u := res.Usage
 	finished, elapsed := timer.Stop()
 	if r.Journal == nil {
@@ -609,10 +619,13 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, ki
 		// UsageComplete is true when both counts were reported. Its presence
 		// also marks a record in which an absent count is unknown and a 0 is a
 		// reported 0; older records cannot tell those apart.
-		UsageComplete bool     `json:"usage_complete"`
-		InputTokens   *int     `json:"input_tokens,omitempty"`
-		OutputTokens  *int     `json:"output_tokens,omitempty"`
-		CostUSD       *float64 `json:"cost_usd,omitempty"` // The estimate from the prices below.
+		UsageComplete bool `json:"usage_complete"`
+		// UsageInvalid names the counts the provider reported as negative;
+		// they were dropped as unknown and are absent below.
+		UsageInvalid []string `json:"usage_invalid,omitempty"`
+		InputTokens  *int     `json:"input_tokens,omitempty"`
+		OutputTokens *int     `json:"output_tokens,omitempty"`
+		CostUSD      *float64 `json:"cost_usd,omitempty"` // The estimate from the prices below.
 		// The prices behind cost_usd, per million tokens, when configured.
 		InputUSDPerMTok  *float64 `json:"estimate_input_usd_per_mtok,omitempty"`
 		OutputUSDPerMTok *float64 `json:"estimate_output_usd_per_mtok,omitempty"`
@@ -650,7 +663,7 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, ki
 		// FallbackFrom is the plan this call replaced, and FallbackReason why.
 		switchNote
 	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Provider: e.llm.Provider, Model: e.llm.Model,
-		Call: call, Attempt: attempt + 1, AttemptKind: kind, Status: "ok", UsageReported: u.Reported(), UsageComplete: u.Complete(), CostUSD: cost,
+		Call: call, Attempt: attempt + 1, AttemptKind: kind, Status: "ok", UsageReported: u.Reported(), UsageComplete: u.Complete(), UsageInvalid: invalid, CostUSD: cost,
 		StartedAt: timer.Started, FinishedAt: finished, ElapsedNS: elapsed, switchNote: sw}
 	// What the adapter classified, not what the entry hoped for: a call it
 	// refused (an API login, an unconfirmed subscription) is not a plan call.
@@ -669,10 +682,11 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, ki
 	p.ServedModel, p.ServedProvider, p.ResponseID = res.Served.Model, res.Served.Provider, res.Served.ID
 	// A charge is recorded with or without token counts; nil is unknown, 0 is 0.
 	p.ReportedCost, p.ReportedCostUnit, p.BYOK = u.ReportedCost, u.CostUnit, u.BYOK
+	// Each count as reported: nil (omitted) is unknown, 0 is 0. Details are
+	// kept even when neither total was reported.
+	p.InputTokens, p.OutputTokens = u.InputTokens, u.OutputTokens
+	p.CacheReadTokens, p.CacheWriteTokens, p.ReasoningTokens = u.CacheReadTokens, u.CacheWriteTokens, u.ReasoningTokens
 	if p.UsageReported {
-		// Each count as reported: nil (omitted) is unknown, 0 is 0.
-		p.InputTokens, p.OutputTokens = u.InputTokens, u.OutputTokens
-		p.CacheReadTokens, p.CacheWriteTokens, p.ReasoningTokens = u.CacheReadTokens, u.CacheWriteTokens, u.ReasoningTokens
 		if in, out := e.llm.InputUSDPerMTok, e.llm.OutputUSDPerMTok; in > 0 || out > 0 {
 			p.InputUSDPerMTok, p.OutputUSDPerMTok = &in, &out
 		}

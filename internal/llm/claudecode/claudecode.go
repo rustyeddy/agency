@@ -418,7 +418,9 @@ func parse(out []byte) events {
 				// absent input_tokens leaves the input total unknown.
 				ev.usage = llm.Usage{OutputTokens: u.Output,
 					CacheReadTokens: u.CacheRead, CacheWriteTokens: u.CacheWrite, NotionalCost: e.TotalCost}
-				if u.Input != nil {
+				// A negative input_tokens stays as is, invalid, rather than
+				// being masked by the cache counts added to it.
+				if ev.usage.InputTokens = u.Input; u.Input != nil && *u.Input >= 0 {
 					ev.usage.InputTokens = llm.Count(*u.Input + max(deref(u.CacheRead), 0) + max(deref(u.CacheWrite), 0))
 				}
 			}

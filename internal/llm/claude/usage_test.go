@@ -27,6 +27,9 @@ func TestUsageKeepsAbsentApartFromZero(t *testing.T) {
 		"cache without input":  {`,"usage":{"output_tokens":9,"cache_read_input_tokens":5}`, "end_turn", "in=? out=9 cache_read=5 complete=false"},
 		"null counts":          {`,"usage":{"input_tokens":null,"output_tokens":null}`, "end_turn", "in=? out=? cache_read=? complete=false"},
 		"refused, zero output": {`,"usage":{"input_tokens":3,"output_tokens":0}`, "max_tokens", "in=3 out=0 cache_read=? complete=true"},
+		// A negative input stays negative, for the runtime to reject, rather
+		// than being masked by the cache counts added to it.
+		"negative input with cache": {`,"usage":{"input_tokens":-200,"output_tokens":5,"cache_read_input_tokens":123}`, "end_turn", "in=-200 out=5 cache_read=123 complete=true"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := `{"stop_reason":"` + tc.stop + `","content":[{"type":"text","text":"x"}]` + tc.usage + `}`

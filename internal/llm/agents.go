@@ -132,6 +132,48 @@ func (u Usage) Reported() bool { return u.InputTokens != nil || u.OutputTokens !
 // count, zeros included. Token limits can only be enforced on complete usage.
 func (u Usage) Complete() bool { return u.InputTokens != nil && u.OutputTokens != nil }
 
+// Detailed reports whether the provider reported any optional detail count.
+func (u Usage) Detailed() bool {
+	return u.CacheReadTokens != nil || u.CacheWriteTokens != nil || u.ReasoningTokens != nil
+}
+
+// Sanitize returns u with every invalid (negative) count removed, and the JSON
+// names of the counts it removed. A removed count is unknown, never 0, so a
+// call whose total was invalid lacks complete usage, and an invalid count can
+// never subtract from a run's totals. The charge and the valid counts stay.
+func (u Usage) Sanitize() (Usage, []string) {
+	var dropped []string
+	for _, f := range []struct {
+		name string
+		p    **int
+	}{
+		{"input_tokens", &u.InputTokens}, {"output_tokens", &u.OutputTokens},
+		{"cache_read_tokens", &u.CacheReadTokens}, {"cache_write_tokens", &u.CacheWriteTokens},
+		{"reasoning_tokens", &u.ReasoningTokens},
+	} {
+		if *f.p != nil && **f.p < 0 {
+			*f.p, dropped = nil, append(dropped, f.name)
+		}
+	}
+	return u, dropped
+}
+
+// LowerBound returns the fewest tokens the reported counts prove were used:
+// Total, plus, for a total that was not reported, its reported details (cache
+// tokens are part of the input total and reasoning tokens part of the output
+// total, so they are added only when that total is unknown, never twice). Call
+// it on sanitized usage.
+func (u Usage) LowerBound() int {
+	n := u.Total()
+	if u.InputTokens == nil {
+		n += deref(u.CacheReadTokens) + deref(u.CacheWriteTokens)
+	}
+	if u.OutputTokens == nil {
+		n += deref(u.ReasoningTokens)
+	}
+	return n
+}
+
 // Count returns a pointer to n, for building a reported count.
 func Count(n int) *int { return &n }
 
