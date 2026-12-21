@@ -12,11 +12,11 @@ import (
 // unknown is never shown as zero.
 func (r Report) WriteTable(w io.Writer) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(tw, "%s\tRUNS\tCALLS\tATTEMPTS\tRETRIES\tSWITCHES\tFAILED\tPLAN\tFALLBACK\tINPUT TOKENS\tOUTPUT TOKENS\tESTIMATED COST (USD)\tREPORTED COST\tMODEL TIME\tTOOL TIME\tWALL TIME\n", strings.ToUpper(r.By))
+	fmt.Fprintf(tw, "%s\tRUNS\tCALLS\tATTEMPTS\tRETRIES\tSWITCHES\tFAILED\tPLAN\tFALLBACK\tINPUT TOKENS\tOUTPUT TOKENS\tINCOMPLETE USAGE\tESTIMATED COST (USD)\tREPORTED COST\tMODEL TIME\tTOOL TIME\tWALL TIME\n", strings.ToUpper(r.By))
 	for _, row := range append(append([]Row{}, r.Groups...), r.Totals) {
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.Group, runs(row),
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.Group, runs(row),
 			row.Calls, row.Attempts, row.Retries, row.FallbackSwitches, row.Failures, row.PlanAttempts, row.FallbackAttempts,
-			sum(num(row.InputTokens), row.InputTokenCoverage), sum(num(row.OutputTokens), row.OutputTokenCoverage),
+			sum(num(row.InputTokens), row.InputTokenCoverage), sum(num(row.OutputTokens), row.OutputTokenCoverage), incomplete(row),
 			sum(usd(row.EstimatedUSD), row.EstimateCoverage), reported(row),
 			timed(dur(row.ModelMS), row.ModelCoverage, row.ModelFromTimestamps), toolTime(row), wall(row))
 	}
@@ -32,7 +32,10 @@ fallback when the plan hit its limit mid-call, and are not retries. Estimated co
 prices configured when each call ran. PLAN counts attempts on a subscription plan (no
 per-token charge: tokens and time only, no cost; group with --by billing to keep them apart
 from metered API attempts) and FALLBACK counts every attempt served by a fallback in place of
-a plan. Reported cost is the provider's own charge, in its unit.
+a plan. Reported cost is the provider's own charge, in its unit. INCOMPLETE USAGE counts
+failed attempts missing a valid input or output total, with the tokens they still counted
+against the run's token limit (known totals, plus cache and reasoning details for a missing
+total); its coverage leaves out older records that cannot say whether usage was complete.
 Times are measured on a monotonic clock; "N from timestamps" marks older records whose time
 is the difference of UTC timestamps, which a clock correction can distort. MODEL TIME and TOOL
 TIME are sums over calls and can overlap; WALL TIME is run start to finish.
@@ -75,6 +78,17 @@ func reported(r Row) string {
 		parts[i] = fmt.Sprintf("%.6f %s", x.Total, unit)
 	}
 	return fmt.Sprintf("%s (%d/%d)", strings.Join(parts, " + "), c.Known, c.Of)
+}
+
+func incomplete(r Row) string {
+	c := r.IncompleteUsageCoverage
+	if c.Of == 0 {
+		return "-"
+	}
+	if c.Known == 0 {
+		return fmt.Sprintf("unknown (0/%d)", c.Of)
+	}
+	return fmt.Sprintf("%d, %d tokens (%d/%d)", r.IncompleteUsageAttempts, r.IncompleteUsageTokens, c.Known, c.Of)
 }
 
 func toolTime(r Row) string {

@@ -254,7 +254,16 @@ values are left out, never added as 0. Input and output tokens each have their
 own coverage (`input_token_coverage`, `output_token_coverage`), so a partial
 report adds the count it has; `token_coverage` counts attempts that recorded
 both. In records without `usage_reported`, a zero count or cost is read as
-unknown, and in records without `usage_complete` a zero count is. The estimate (`cost_usd`, from the prices
+unknown, and in records without `usage_complete` a zero count is.
+`INCOMPLETE USAGE` (`incomplete_usage_attempts`, `incomplete_usage_tokens`)
+counts attempts recorded with `usage_complete: false`, which failed because an
+input or output total was missing or invalid (no usage at all included), and
+the tokens they still counted against the run's token limit: the same lower
+bound the runtime charged, the known totals plus, for a missing total, its
+known details (cache reads and writes for input, reasoning for output).
+Complete attempts are never counted. Records without `usage_complete` cannot
+say, so they are left out rather than guessed; `incomplete_usage_coverage`
+(the table's `(known/of)`) counts the attempts that could be classified. The estimate (`cost_usd`, from the prices
 configured at the time) and the provider-reported cost (with its unit) stay in
 separate columns and are never mixed or repriced. `--by billing` separates `plan`
 attempts (tokens and time, no cost) from `api` ones and from `unknown` ones (plan-provider

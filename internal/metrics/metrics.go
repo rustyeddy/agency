@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/internal/journal"
+	"github.com/rustyeddy/agency/internal/llm"
 )
 
 // Grouping dimensions.
@@ -92,6 +93,17 @@ type Row struct {
 	OutputTokenCoverage Coverage `json:"output_token_coverage"`
 	TokenCoverage       Coverage `json:"token_coverage"`
 
+	// IncompleteUsageAttempts are attempts whose record says usage was not
+	// complete (usage_complete false): the input or output total was missing or
+	// invalid, so the attempt failed. IncompleteUsageTokens is what those
+	// attempts counted against the run's token limit: the known totals plus,
+	// for a missing total, its known details (the runtime's lower bound).
+	// IncompleteUsageCoverage counts the attempts whose record has
+	// usage_complete; older records without it are left out, never guessed.
+	IncompleteUsageAttempts int      `json:"incomplete_usage_attempts"`
+	IncompleteUsageTokens   int64    `json:"incomplete_usage_tokens"`
+	IncompleteUsageCoverage Coverage `json:"incomplete_usage_coverage"`
+
 	EstimatedUSD     *float64 `json:"estimated_cost_usd"`
 	EstimateCoverage Coverage `json:"estimated_cost_coverage"`
 
@@ -128,29 +140,33 @@ type run struct {
 }
 
 type call struct {
-	RunID          string    `json:"run_id"`
-	AgentID        string    `json:"agent_id"`
-	Role           string    `json:"role"`
-	Provider       string    `json:"provider"`
-	Model          string    `json:"model"`
-	Call           int       `json:"call"`
-	Attempt        int       `json:"attempt"`
-	AttemptKind    string    `json:"attempt_kind"` // Absent in older records: see attemptKind.
-	Status         string    `json:"status"`
-	UsageReported  *bool     `json:"usage_reported"` // Absent in old records.
-	UsageComplete  *bool     `json:"usage_complete"` // Present when a 0 count is a reported 0.
-	InputTokens    *int64    `json:"input_tokens"`
-	OutputTokens   *int64    `json:"output_tokens"`
-	CostUSD        *float64  `json:"cost_usd"`
-	ServedModel    string    `json:"served_model"`
-	ServedProvider string    `json:"served_provider"`
-	ReportedCost   *float64  `json:"reported_cost"`
-	CostUnit       string    `json:"reported_cost_unit"`
-	Billing        string    `json:"billing"`       // "plan", or absent for metered API use.
-	FallbackFrom   string    `json:"fallback_from"` // The plan this attempt replaced.
-	StartedAt      time.Time `json:"started_at"`
-	FinishedAt     time.Time `json:"finished_at"`
-	ElapsedNS      *int64    `json:"elapsed_ns"` // Absent in older records.
+	RunID         string `json:"run_id"`
+	AgentID       string `json:"agent_id"`
+	Role          string `json:"role"`
+	Provider      string `json:"provider"`
+	Model         string `json:"model"`
+	Call          int    `json:"call"`
+	Attempt       int    `json:"attempt"`
+	AttemptKind   string `json:"attempt_kind"` // Absent in older records: see attemptKind.
+	Status        string `json:"status"`
+	UsageReported *bool  `json:"usage_reported"` // Absent in old records.
+	UsageComplete *bool  `json:"usage_complete"` // Present when a 0 count is a reported 0.
+	InputTokens   *int64 `json:"input_tokens"`
+	OutputTokens  *int64 `json:"output_tokens"`
+	// Parts of the totals, recorded even when a total is unknown.
+	CacheReadTokens  *int64    `json:"cache_read_tokens"`
+	CacheWriteTokens *int64    `json:"cache_write_tokens"`
+	ReasoningTokens  *int64    `json:"reasoning_tokens"`
+	CostUSD          *float64  `json:"cost_usd"`
+	ServedModel      string    `json:"served_model"`
+	ServedProvider   string    `json:"served_provider"`
+	ReportedCost     *float64  `json:"reported_cost"`
+	CostUnit         string    `json:"reported_cost_unit"`
+	Billing          string    `json:"billing"`       // "plan", or absent for metered API use.
+	FallbackFrom     string    `json:"fallback_from"` // The plan this attempt replaced.
+	StartedAt        time.Time `json:"started_at"`
+	FinishedAt       time.Time `json:"finished_at"`
+	ElapsedNS        *int64    `json:"elapsed_ns"` // Absent in older records.
 }
 
 type tool struct {
@@ -464,6 +480,14 @@ func (a *acc) addCall(c call) {
 	if inKnown && outKnown {
 		r.TokenCoverage.Known++
 	}
+	r.IncompleteUsageCoverage.Of++
+	if c.UsageComplete != nil {
+		r.IncompleteUsageCoverage.Known++
+		if !*c.UsageComplete {
+			r.IncompleteUsageAttempts++
+			r.IncompleteUsageTokens += chargedLowerBound(c)
+		}
+	}
 	r.EstimateCoverage.Of++
 	if c.CostUSD != nil && !(old && *c.CostUSD == 0) {
 		a.est += *c.CostUSD
@@ -489,6 +513,25 @@ func (a *acc) addCall(c call) {
 			r.ModelFromTimestamps++
 		}
 	}
+}
+
+// chargedLowerBound is what the runtime counted against the token limit for a
+// record with usage_complete, computed the same way: llm.Usage.LowerBound on
+// sanitized counts.
+func chargedLowerBound(c call) int64 {
+	u, _ := llm.Usage{
+		InputTokens: toInt(c.InputTokens), OutputTokens: toInt(c.OutputTokens),
+		CacheReadTokens: toInt(c.CacheReadTokens), CacheWriteTokens: toInt(c.CacheWriteTokens),
+		ReasoningTokens: toInt(c.ReasoningTokens),
+	}.Sanitize()
+	return int64(u.LowerBound())
+}
+
+func toInt(n *int64) *int {
+	if n == nil {
+		return nil
+	}
+	return llm.Count(int(*n))
 }
 
 // countKnown reports whether a recorded token count is known: present, and,

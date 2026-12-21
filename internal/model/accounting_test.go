@@ -167,6 +167,15 @@ func TestUsagePresenceFromAdapterToJournalToMetrics(t *testing.T) {
 			if i64(row.InputTokens) != wantIn || i64(row.OutputTokens) != wantOut || f64(row.EstimatedUSD) != tc.cost {
 				t.Errorf("amounts: in %v out %v est %v", i64(row.InputTokens), i64(row.OutputTokens), f64(row.EstimatedUSD))
 			}
+			// The report's incomplete-usage figures match what the runtime
+			// charged for the attempt.
+			wantInc, wantIncTokens := 0, int64(0)
+			if !tc.complete {
+				wantInc, wantIncTokens = 1, int64(tc.tokens)
+			}
+			if row.IncompleteUsageAttempts != wantInc || row.IncompleteUsageTokens != wantIncTokens || cov(row.IncompleteUsageCoverage) != 1 {
+				t.Errorf("incomplete usage: %d attempts, %d tokens, %+v", row.IncompleteUsageAttempts, row.IncompleteUsageTokens, row.IncompleteUsageCoverage)
+			}
 			if tc.charge != nil && (len(row.Reported) != 1 || row.Reported[0].Total != tc.charge || row.Reported[0].Unit != llm.CostUnitCredits) {
 				t.Errorf("reported = %+v", row.Reported)
 			}
