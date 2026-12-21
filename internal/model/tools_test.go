@@ -25,8 +25,8 @@ func script(steps ...step) *fakeAgent {
 	return &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
 		s := steps[min(i, len(steps)-1)]
 		i++
-		if s.res.Usage.Total() == 0 && s.err == nil {
-			s.res.Usage = llm.Usage{InputTokens: 100, OutputTokens: 50}
+		if !s.res.Usage.Reported() && s.err == nil {
+			s.res.Usage = llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50)}
 		}
 		return s.res, s.err
 	}}

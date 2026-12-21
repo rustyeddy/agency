@@ -23,7 +23,7 @@ func TestServedFactsAndGatewayUsage(t *testing.T) {
 	}
 	u := got.Usage
 	// Cache tokens are added to the input total, exactly once.
-	if u.InputTokens != 150 || u.OutputTokens != 50 || *u.CacheReadTokens != 30 || *u.CacheWriteTokens != 20 {
+	if (u.InputTokens == nil || *u.InputTokens != 150) || (u.OutputTokens == nil || *u.OutputTokens != 50) || *u.CacheReadTokens != 30 || *u.CacheWriteTokens != 20 {
 		t.Fatalf("usage = %+v", u)
 	}
 	if c, ok := u.TrustedCost(); !ok || c != 0.0123 {
@@ -37,7 +37,7 @@ func TestDirectClaudeResponseHasNoProviderOrCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := got.Usage
-	if got.Served != (llm.Served{Model: "served-model", ID: "msg_1"}) || u.InputTokens != 4 || u.CacheReadTokens != nil || u.ReportedCost != nil || u.CostUnit != "" {
+	if got.Served != (llm.Served{Model: "served-model", ID: "msg_1"}) || (u.InputTokens == nil || *u.InputTokens != 4) || u.CacheReadTokens != nil || u.ReportedCost != nil || u.CostUnit != "" {
 		t.Fatalf("got %+v", got)
 	}
 }

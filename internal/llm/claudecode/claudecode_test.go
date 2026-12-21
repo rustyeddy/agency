@@ -98,7 +98,7 @@ func TestRunReturnsTextUsageAndPlanBilling(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := res.Usage
-	if res.Text != "hello" || res.Billing != llm.BillingPlan || u.InputTokens != 44 || u.OutputTokens != 20 || *u.CacheReadTokens != 30 ||
+	if res.Text != "hello" || res.Billing != llm.BillingPlan || (u.InputTokens == nil || *u.InputTokens != 44) || (u.OutputTokens == nil || *u.OutputTokens != 20) || *u.CacheReadTokens != 30 ||
 		u.ReportedCost != nil || u.NotionalCost == nil || *u.NotionalCost != 0.5 {
 		t.Fatalf("res = %+v", res)
 	}
@@ -421,5 +421,14 @@ func TestLastCallsWindowsAreTheNextCallsQuota(t *testing.T) {
 	a.now = func() time.Time { return time.Unix(reset+3601, 0) }
 	if _, err = a.Quota(context.Background()); !errors.Is(err, llm.ErrQuotaUnknown) {
 		t.Fatalf("all windows reset: %v", err)
+	}
+}
+
+// A negative input_tokens stays negative, for the runtime to reject, rather
+// than being masked by the cache counts added to it.
+func TestNegativeInputIsNotMaskedByCache(t *testing.T) {
+	ev := parse([]byte(strings.Replace(resultOK, `"input_tokens":10`, `"input_tokens":-100`, 1)))
+	if u := ev.usage; u.InputTokens == nil || *u.InputTokens != -100 || *u.CacheReadTokens != 30 {
+		t.Fatalf("usage = %+v", u)
 	}
 }

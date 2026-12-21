@@ -140,7 +140,7 @@ func TestOpenRouterErrorResponses(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "openrouter: upstream failed") {
 		t.Fatalf("err = %v", err)
 	}
-	if c, ok := got.Usage.TrustedCost(); !ok || c != 0.002 || got.Usage.InputTokens != 4 || got.Served.Provider != "P" {
+	if c, ok := got.Usage.TrustedCost(); !ok || c != 0.002 || (got.Usage.InputTokens == nil || *got.Usage.InputTokens != 4) || got.Served.Provider != "P" {
 		t.Fatalf("got %+v", got)
 	}
 	// HTTP errors name the provider and are classified as usual.

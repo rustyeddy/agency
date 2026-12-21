@@ -151,8 +151,8 @@ func (a *Agent) Run(ctx context.Context, input llm.Request) (llm.Response, error
 // cached and cache-write tokens, and output_tokens INCLUDES reasoning tokens,
 // so the details are recorded but never added.
 type wireUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens  *int `json:"input_tokens"` // Nil when absent; never read as 0.
+	OutputTokens *int `json:"output_tokens"`
 	InputDetails *struct {
 		CachedTokens     *int `json:"cached_tokens"`
 		CacheWriteTokens *int `json:"cache_write_tokens"`

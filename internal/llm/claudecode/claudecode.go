@@ -373,10 +373,11 @@ func parse(out []byte) events {
 			TotalCost    *float64       `json:"total_cost_usd"`
 			Info         *rateLimitInfo `json:"rate_limit_info"`
 			Usage        *struct {
-				Input      int `json:"input_tokens"`
-				Output     int `json:"output_tokens"`
-				CacheRead  int `json:"cache_read_input_tokens"`
-				CacheWrite int `json:"cache_creation_input_tokens"`
+				// Pointers: an absent count is unknown, never 0.
+				Input      *int `json:"input_tokens"`
+				Output     *int `json:"output_tokens"`
+				CacheRead  *int `json:"cache_read_input_tokens"`
+				CacheWrite *int `json:"cache_creation_input_tokens"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(sc.Bytes(), &e) != nil {
@@ -413,11 +414,24 @@ func parse(out []byte) events {
 				}
 			}
 			if u := e.Usage; u != nil {
-				// Claude reports cache reads and writes outside input_tokens.
-				ev.usage = llm.Usage{InputTokens: u.Input + u.CacheRead + u.CacheWrite, OutputTokens: u.Output,
-					CacheReadTokens: &u.CacheRead, CacheWriteTokens: &u.CacheWrite, NotionalCost: e.TotalCost}
+				// Claude reports cache reads and writes outside input_tokens. An
+				// absent input_tokens leaves the input total unknown.
+				ev.usage = llm.Usage{OutputTokens: u.Output,
+					CacheReadTokens: u.CacheRead, CacheWriteTokens: u.CacheWrite, NotionalCost: e.TotalCost}
+				// A negative input_tokens stays as is, invalid, rather than
+				// being masked by the cache counts added to it.
+				if ev.usage.InputTokens = u.Input; u.Input != nil && *u.Input >= 0 {
+					ev.usage.InputTokens = llm.Count(*u.Input + max(deref(u.CacheRead), 0) + max(deref(u.CacheWrite), 0))
+				}
 			}
 		}
 	}
 	return ev
+}
+
+func deref(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
 }

@@ -42,9 +42,14 @@ type Run struct {
 	Status     string    `json:"status"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
-	Results    []Result  `json:"results"`
-	Error      string    `json:"error,omitempty"`
-	StopReason string    `json:"stop_reason,omitempty"`
+	// ElapsedNS is the run's wall time measured on a monotonic clock, in
+	// nanoseconds, set when the run finishes. Nil while it runs and in records
+	// written before it existed, whose duration can only be derived from the
+	// timestamps above.
+	ElapsedNS  *int64   `json:"elapsed_ns,omitempty"`
+	Results    []Result `json:"results"`
+	Error      string   `json:"error,omitempty"`
+	StopReason string   `json:"stop_reason,omitempty"`
 }
 
 type CallTool func(context.Context, string, json.RawMessage) (json.RawMessage, error)
@@ -78,6 +83,9 @@ type Step struct {
 	Error      string     `json:"error,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt time.Time  `json:"finished_at"`
+	// ElapsedNS is the step's duration on a monotonic clock, in nanoseconds;
+	// nil when not measured (older records).
+	ElapsedNS *int64 `json:"elapsed_ns,omitempty"`
 }
 
 // Observer receives durable notifications as a run progresses so that evidence,
@@ -96,6 +104,14 @@ type Engine struct {
 	tools    map[string]ToolFunc
 	mode     string
 	observer Observer
+	clock    Clock
+}
+
+// WithClock sets the clock runs and steps are timed on (the SystemClock by
+// default) and returns the engine. Call it before the engine is used.
+func (e *Engine) WithClock(c Clock) *Engine {
+	e.clock = c
+	return e
 }
 
 // WithObserver sets the run observer and returns the engine. Call it before
@@ -163,19 +179,21 @@ func (e *Engine) Run(ctx context.Context, id, objective string) (run Run, err er
 	if err != nil {
 		return run, err
 	}
-	run = Run{ID: rand.Text(), Workflow: id, Objective: objective, Mode: e.mode, Status: "running", StartedAt: time.Now().UTC(), Results: []Result{}}
+	sw := StartStopwatch(e.clock)
+	run = Run{ID: rand.Text(), Workflow: id, Objective: objective, Mode: e.mode, Status: "running", StartedAt: sw.Started, Results: []Result{}}
 	if f, ok := e.runtime.(RunFinisher); ok {
 		defer f.FinishRun(run.ID)
 	}
 	if e.observer != nil {
 		if oerr := e.observer.RunStarted(run); oerr != nil {
 			err = fmt.Errorf("journal: %w", oerr)
-			run.FinishedAt, run.Status, run.Error = time.Now().UTC(), "failed", err.Error()
+			run.FinishedAt, run.ElapsedNS = sw.Stop()
+			run.Status, run.Error = "failed", err.Error()
 			return run, err
 		}
 	}
 	defer func() {
-		run.FinishedAt = time.Now().UTC()
+		run.FinishedAt, run.ElapsedNS = sw.Stop()
 		run.Status = "succeeded"
 		if run.StopReason != "" {
 			run.Status = "stopped"
@@ -204,7 +222,7 @@ func (e *Engine) Run(ctx context.Context, id, objective string) (run Run, err er
 			Objective: objective,
 			Previous:  slices.Clone(run.Results),
 		}
-		started := time.Now().UTC()
+		stepSW := StartStopwatch(e.clock)
 		var output string
 		output, err = e.runtime.Execute(ctx, task, e.toolCaller(agent))
 		if err == nil {
@@ -220,7 +238,7 @@ func (e *Engine) Run(ctx context.Context, id, objective string) (run Run, err er
 			run.Results = append(run.Results, Result{AgentID: agent.ID, Output: output})
 		}
 		if e.observer != nil {
-			step := newStep(task, started, output, err, stopped)
+			step := newStep(task, stepSW, output, err, stopped)
 			if oerr := e.observer.StepFinished(run.ID, step); oerr != nil {
 				// The step's evidence is not durable: fail closed.
 				run.StopReason = ""
@@ -240,8 +258,9 @@ func (e *Engine) Run(ctx context.Context, id, objective string) (run Run, err er
 
 // newStep describes one finished agent step for an Observer. err is nil for a
 // success; stopped marks a deliberate stop (err then carries the reason).
-func newStep(task Task, started time.Time, output string, err error, stopped bool) Step {
-	s := Step{AgentID: task.Agent.ID, Role: task.Agent.Role, Skills: []SkillRef{}, Status: "succeeded", Output: output, StartedAt: started, FinishedAt: time.Now().UTC()}
+func newStep(task Task, sw Stopwatch, output string, err error, stopped bool) Step {
+	s := Step{AgentID: task.Agent.ID, Role: task.Agent.Role, Skills: []SkillRef{}, Status: "succeeded", Output: output, StartedAt: sw.Started}
+	s.FinishedAt, s.ElapsedNS = sw.Stop()
 	for _, sk := range task.Skills {
 		sum := sha256.Sum256([]byte(sk.Instructions))
 		s.Skills = append(s.Skills, SkillRef{ID: sk.ID, SHA256: hex.EncodeToString(sum[:])})

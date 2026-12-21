@@ -47,9 +47,18 @@ const toolInstructions = `You may call the provided tools to gather evidence bef
 // The run fails; no further model calls are made.
 var ErrBudgetExceeded = errors.New("model usage limit reached")
 
-// ErrNoUsage is returned when a provider reports no token usage, because usage
-// limits cannot be enforced without it.
-var ErrNoUsage = errors.New("provider reported no token usage; cannot enforce limits")
+// ErrNoUsage is returned when a provider does not report both token counts,
+// because usage limits cannot be enforced without them. A reported 0 is a
+// count; a missing one is not.
+var ErrNoUsage = errors.New("provider did not report complete token usage; cannot enforce limits")
+
+// Attempt kinds, recorded on every model_call so reports can tell a same-route
+// retry from a switch to the fallback.
+const (
+	attemptFirst    = "first"           // The first attempt of a logical call.
+	attemptRetry    = "retry"           // The same route again after a retryable error.
+	attemptFallback = "fallback_switch" // The fallback, after the plan hit its limit during the call.
+)
 
 // Artifact is the only form of agent output the runtime accepts. Model prose is
 // never interpreted as a decision, and the model has no way to report a
@@ -123,6 +132,8 @@ type Runtime struct {
 	Journal journal.Journal
 	// backoff is the first retry delay; it doubles per retry up to maxBackoff.
 	backoff time.Duration
+	// Clock times model attempts and tool calls; nil means the SystemClock.
+	Clock workflow.Clock
 
 	mu      sync.Mutex
 	ledgers map[string]*ledger // Keyed by run ID; removed by FinishRun.
@@ -351,6 +362,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 			cur, note = e.fallback, e.switchNote(reason)
 		}
 	}
+	kind := attemptFirst
 	for attempt := 0; ; attempt++ {
 		// A plan provider has no agency tools: agency reads the pinned evidence
 		// itself, through those tools, and hands it over with the prompt.
@@ -372,11 +384,11 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		if err != nil {
 			return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, err)
 		}
-		started := time.Now().UTC()
+		sw := workflow.StartStopwatch(r.Clock)
 		if capped := r.fallbackCapped(task, *cur); capped != nil {
 			// The fallback's own dollar cap is spent: record why, fail the call.
 			res := llm.Response{}
-			if jerr := r.journalCall(task, *cur, n, attempt, started, res, nil, capped, note, qs); jerr != nil {
+			if jerr := r.journalCall(task, *cur, n, attempt, kind, sw, res, nil, nil, capped, note, qs); jerr != nil {
 				return llm.Response{}, n, errors.Join(capped, jerr)
 			}
 			return llm.Response{}, n, capped
@@ -384,18 +396,27 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		rq := r.requestFor(task, *cur, req)
 		rq.Prompt += extra
 		res, err := r.attempt(ctx, *cur, rq)
+		// An invalid (negative) count is unknown, never a credit: it is dropped
+		// before anything is counted, so it cannot lower the run's totals and
+		// a call whose total was invalid lacks complete usage.
+		var invalid []string
+		if res.Usage, invalid = res.Usage.Sanitize(); len(invalid) > 0 {
+			slog.Warn("provider reported invalid token counts; treating them as unknown", "run", task.RunID, "agent", task.Agent.ID, "fields", invalid)
+		}
 		// What the provider reported is billed whether or not the response was
 		// accepted, so it counts once here and the error stays as is. A charge
-		// counts even without token counts, which are still required.
+		// counts even without token counts, and so does a partial count or a
+		// detail count alone; both totals are still required for the call to
+		// succeed.
 		var cost *float64
 		_, charged := res.Usage.TrustedCost()
-		if res.Usage.Reported() || charged {
+		if res.Usage.Reported() || res.Usage.Detailed() || charged {
 			cost = r.record(task, *cur, res, attempt)
 		}
-		if err == nil && !res.Usage.Reported() {
+		if err == nil && !res.Usage.Complete() {
 			err = ErrNoUsage
 		}
-		if jerr := r.journalCall(task, *cur, n, attempt, started, res, cost, err, note, qs); jerr != nil {
+		if jerr := r.journalCall(task, *cur, n, attempt, kind, sw, res, cost, invalid, err, note, qs); jerr != nil {
 			return llm.Response{}, n, errors.Join(err, jerr)
 		}
 		if err == nil {
@@ -403,18 +424,18 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		}
 		// The plan ran out during the call: switch, once, without a retry.
 		if cur == &e && e.plan && e.fallback != nil && errors.Is(err, llm.ErrQuota) && !errors.Is(err, llm.ErrRefused) && ctx.Err() == nil {
-			cur, note, tries = e.fallback, e.switchNote(err.Error()), 0
+			cur, note, tries, kind = e.fallback, e.switchNote(err.Error()), 0, attemptFallback
 			slog.Warn("plan limit reached; switching to the fallback", "run", task.RunID, "agent", task.Agent.ID)
 			continue
 		}
 		if tries >= cur.retries || ctx.Err() != nil || !llm.Retryable(err) {
 			return llm.Response{}, n, err
 		}
-		slog.Warn("model call failed; retrying", "run", task.RunID, "agent", task.Agent.ID, "attempt", attempt+1, "of", cur.retries+1, "error", llm.Redact(err.Error()))
+		slog.Warn("model call failed; retrying", "run", task.RunID, "agent", task.Agent.ID, "attempt", tries+1, "of", cur.retries+1, "error", llm.Redact(err.Error()))
 		if err := sleep(ctx, min(r.backoff<<tries, maxBackoff)); err != nil {
 			return llm.Response{}, n, err
 		}
-		tries++
+		tries, kind = tries+1, attemptRetry
 	}
 }
 
@@ -522,8 +543,9 @@ func (r *Runtime) reserve(runID string, plan bool) (call int, err error) {
 func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt int) *float64 {
 	u := res.Usage
 	var cost *float64
-	if u.Reported() && !e.plan && (u.InputTokens == 0 || e.llm.InputUSDPerMTok > 0) && (u.OutputTokens == 0 || e.llm.OutputUSDPerMTok > 0) {
-		c := (float64(u.InputTokens)*e.llm.InputUSDPerMTok + float64(u.OutputTokens)*e.llm.OutputUSDPerMTok) / tokensPerMillion
+	// An estimate needs both counts: a missing count is unknown, not free.
+	if u.Complete() && !e.plan && (*u.InputTokens == 0 || e.llm.InputUSDPerMTok > 0) && (*u.OutputTokens == 0 || e.llm.OutputUSDPerMTok > 0) {
+		c := (float64(*u.InputTokens)*e.llm.InputUSDPerMTok + float64(*u.OutputTokens)*e.llm.OutputUSDPerMTok) / tokensPerMillion
 		cost = &c
 	}
 	counted := cost
@@ -532,7 +554,9 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 	}
 	r.mu.Lock()
 	l := r.ledgerLocked(task.RunID)
-	l.tokens += u.Total()
+	// The reported totals, or for a missing total the details known to be
+	// part of it: a lower bound, never counted twice.
+	l.tokens += u.LowerBound()
 	if counted != nil {
 		l.costUSD += *counted
 		if l.roleCostUSD == nil {
@@ -542,12 +566,9 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 	}
 	calls, tokens, total := l.calls, l.tokens, l.costUSD
 	r.mu.Unlock()
-	var logged any = "unknown"
-	if cost != nil {
-		logged = *cost
-	}
 	args := []any{"run", task.RunID, "agent", task.Agent.ID, "attempt", attempt + 1,
-		"usage_reported", u.Reported(), "input_tokens", u.InputTokens, "output_tokens", u.OutputTokens, "cost_usd", logged}
+		"usage_reported", u.Reported(), "usage_complete", u.Complete(),
+		"input_tokens", orUnknown(u.InputTokens), "output_tokens", orUnknown(u.OutputTokens), "cost_usd", orUnknown(cost)}
 	// Served facts and the reported cost appear only when the provider said them.
 	for _, kv := range []struct {
 		k string
@@ -565,26 +586,46 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 	return cost
 }
 
+// orUnknown is a log value: the number, or "unknown" when it is not known.
+func orUnknown[T int | int64 | float64](p *T) any {
+	if p == nil {
+		return "unknown"
+	}
+	return *p
+}
+
 // journalCall records one model call attempt, whether it succeeded or not.
-func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, started time.Time, res llm.Response, cost *float64, callErr error, sw switchNote, qs quotaState) error {
+func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, kind string, timer workflow.Stopwatch, res llm.Response, cost *float64, invalid []string, callErr error, sw switchNote, qs quotaState) error {
 	u := res.Usage
+	finished, elapsed := timer.Stop()
 	if r.Journal == nil {
 		return nil
 	}
 	p := struct {
-		RunID         string   `json:"run_id"`
-		AgentID       string   `json:"agent_id"`
-		Role          string   `json:"role"`
-		Provider      string   `json:"provider"`
-		Model         string   `json:"model"`
-		Call          int      `json:"call"`    // Nth call of the run.
-		Attempt       int      `json:"attempt"` // 1-based attempt within the logical call.
-		Status        string   `json:"status"`  // ok or error.
-		Error         string   `json:"error,omitempty"`
-		UsageReported bool     `json:"usage_reported"`
-		InputTokens   *int     `json:"input_tokens,omitempty"`
-		OutputTokens  *int     `json:"output_tokens,omitempty"`
-		CostUSD       *float64 `json:"cost_usd,omitempty"` // The estimate from the prices below.
+		RunID    string `json:"run_id"`
+		AgentID  string `json:"agent_id"`
+		Role     string `json:"role"`
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		Call     int    `json:"call"`    // Nth call of the run.
+		Attempt  int    `json:"attempt"` // 1-based attempt within the logical call.
+		// AttemptKind is first, retry (the same route again) or
+		// fallback_switch (the fallback, after the plan hit its limit
+		// during the call). Absent in older records.
+		AttemptKind   string `json:"attempt_kind"`
+		Status        string `json:"status"` // ok or error.
+		Error         string `json:"error,omitempty"`
+		UsageReported bool   `json:"usage_reported"` // At least one token count reported.
+		// UsageComplete is true when both counts were reported. Its presence
+		// also marks a record in which an absent count is unknown and a 0 is a
+		// reported 0; older records cannot tell those apart.
+		UsageComplete bool `json:"usage_complete"`
+		// UsageInvalid names the counts the provider reported as negative;
+		// they were dropped as unknown and are absent below.
+		UsageInvalid []string `json:"usage_invalid,omitempty"`
+		InputTokens  *int     `json:"input_tokens,omitempty"`
+		OutputTokens *int     `json:"output_tokens,omitempty"`
+		CostUSD      *float64 `json:"cost_usd,omitempty"` // The estimate from the prices below.
 		// The prices behind cost_usd, per million tokens, when configured.
 		InputUSDPerMTok  *float64 `json:"estimate_input_usd_per_mtok,omitempty"`
 		OutputUSDPerMTok *float64 `json:"estimate_output_usd_per_mtok,omitempty"`
@@ -603,6 +644,9 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 		BYOK             *bool     `json:"byok,omitempty"`
 		StartedAt        time.Time `json:"started_at"`
 		FinishedAt       time.Time `json:"finished_at"`
+		// ElapsedNS is the attempt's duration on a monotonic clock; older
+		// records have only the timestamps.
+		ElapsedNS *int64 `json:"elapsed_ns,omitempty"`
 
 		// Billing is "plan" for a call on a subscription plan through a CLI:
 		// no per-token charge, never counted against a dollar limit. Absent
@@ -619,8 +663,8 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 		// FallbackFrom is the plan this call replaced, and FallbackReason why.
 		switchNote
 	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Provider: e.llm.Provider, Model: e.llm.Model,
-		Call: call, Attempt: attempt + 1, Status: "ok", UsageReported: u.Reported(), CostUSD: cost,
-		StartedAt: started, FinishedAt: time.Now().UTC(), switchNote: sw}
+		Call: call, Attempt: attempt + 1, AttemptKind: kind, Status: "ok", UsageReported: u.Reported(), UsageComplete: u.Complete(), UsageInvalid: invalid, CostUSD: cost,
+		StartedAt: timer.Started, FinishedAt: finished, ElapsedNS: elapsed, switchNote: sw}
 	// What the adapter classified, not what the entry hoped for: a call it
 	// refused (an API login, an unconfirmed subscription) is not a plan call.
 	switch {
@@ -638,9 +682,11 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 	p.ServedModel, p.ServedProvider, p.ResponseID = res.Served.Model, res.Served.Provider, res.Served.ID
 	// A charge is recorded with or without token counts; nil is unknown, 0 is 0.
 	p.ReportedCost, p.ReportedCostUnit, p.BYOK = u.ReportedCost, u.CostUnit, u.BYOK
+	// Each count as reported: nil (omitted) is unknown, 0 is 0. Details are
+	// kept even when neither total was reported.
+	p.InputTokens, p.OutputTokens = u.InputTokens, u.OutputTokens
+	p.CacheReadTokens, p.CacheWriteTokens, p.ReasoningTokens = u.CacheReadTokens, u.CacheWriteTokens, u.ReasoningTokens
 	if p.UsageReported {
-		p.InputTokens, p.OutputTokens = &u.InputTokens, &u.OutputTokens
-		p.CacheReadTokens, p.CacheWriteTokens, p.ReasoningTokens = u.CacheReadTokens, u.CacheWriteTokens, u.ReasoningTokens
 		if in, out := e.llm.InputUSDPerMTok, e.llm.OutputUSDPerMTok; in > 0 || out > 0 {
 			p.InputUSDPerMTok, p.OutputUSDPerMTok = &in, &out
 		}
@@ -654,7 +700,7 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, st
 	}
 	id := fmt.Sprintf("%s/%s/call-%d", task.RunID, task.Agent.ID, call)
 	return r.Journal.Append(journal.Record{ID: id, Kind: "model_call", Revision: 1, RevisionID: journal.RevisionID(id, 1),
-		SchemaVersion: journal.SchemaVersion, CreatedAt: started, Payload: data})
+		SchemaVersion: journal.SchemaVersion, CreatedAt: timer.Started, Payload: data})
 }
 
 func (r *Runtime) ledgerLocked(runID string) *ledger {

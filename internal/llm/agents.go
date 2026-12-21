@@ -92,14 +92,15 @@ const maxReportedCost = 1000.0
 //
 // InputTokens is every input token billed, cached or not, and OutputTokens is
 // every output token billed, reasoning included. The optional details are
-// subsets of those totals and are never added to them. A nil detail was not
-// reported (unknown), which is different from a reported 0. Adapters convert
+// subsets of those totals and are never added to them. Every count is a
+// pointer: nil was not reported (unknown), which is different from a reported
+// 0, and a missing count is never read as 0. Adapters convert
 // each provider's convention: Claude reports cache reads and writes outside
 // its input_tokens, so its adapter adds them in; OpenAI already includes
 // cached tokens in input_tokens and reasoning tokens in output_tokens.
 type Usage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens  *int `json:"input_tokens,omitempty"`
+	OutputTokens *int `json:"output_tokens,omitempty"`
 
 	CacheReadTokens  *int `json:"cache_read_tokens,omitempty"`  // Part of InputTokens.
 	CacheWriteTokens *int `json:"cache_write_tokens,omitempty"` // Part of InputTokens.
@@ -119,11 +120,69 @@ type Usage struct {
 	NotionalCost *float64 `json:"notional_cost_usd,omitempty"`
 }
 
-// Total returns input plus output tokens.
-func (u Usage) Total() int { return u.InputTokens + u.OutputTokens }
+// Total returns the reported input plus output tokens. A count that was not
+// reported adds nothing, so with partial usage Total is a lower bound.
+func (u Usage) Total() int { return deref(u.InputTokens) + deref(u.OutputTokens) }
 
-// Reported reports whether the provider reported any token usage.
-func (u Usage) Reported() bool { return u.Total() > 0 }
+// Reported reports whether the provider reported at least one token count. An
+// explicit 0 is reported.
+func (u Usage) Reported() bool { return u.InputTokens != nil || u.OutputTokens != nil }
+
+// Complete reports whether the provider reported both the input and the output
+// count, zeros included. Token limits can only be enforced on complete usage.
+func (u Usage) Complete() bool { return u.InputTokens != nil && u.OutputTokens != nil }
+
+// Detailed reports whether the provider reported any optional detail count.
+func (u Usage) Detailed() bool {
+	return u.CacheReadTokens != nil || u.CacheWriteTokens != nil || u.ReasoningTokens != nil
+}
+
+// Sanitize returns u with every invalid (negative) count removed, and the JSON
+// names of the counts it removed. A removed count is unknown, never 0, so a
+// call whose total was invalid lacks complete usage, and an invalid count can
+// never subtract from a run's totals. The charge and the valid counts stay.
+func (u Usage) Sanitize() (Usage, []string) {
+	var dropped []string
+	for _, f := range []struct {
+		name string
+		p    **int
+	}{
+		{"input_tokens", &u.InputTokens}, {"output_tokens", &u.OutputTokens},
+		{"cache_read_tokens", &u.CacheReadTokens}, {"cache_write_tokens", &u.CacheWriteTokens},
+		{"reasoning_tokens", &u.ReasoningTokens},
+	} {
+		if *f.p != nil && **f.p < 0 {
+			*f.p, dropped = nil, append(dropped, f.name)
+		}
+	}
+	return u, dropped
+}
+
+// LowerBound returns the fewest tokens the reported counts prove were used:
+// Total, plus, for a total that was not reported, its reported details (cache
+// tokens are part of the input total and reasoning tokens part of the output
+// total, so they are added only when that total is unknown, never twice). Call
+// it on sanitized usage.
+func (u Usage) LowerBound() int {
+	n := u.Total()
+	if u.InputTokens == nil {
+		n += deref(u.CacheReadTokens) + deref(u.CacheWriteTokens)
+	}
+	if u.OutputTokens == nil {
+		n += deref(u.ReasoningTokens)
+	}
+	return n
+}
+
+// Count returns a pointer to n, for building a reported count.
+func Count(n int) *int { return &n }
+
+func deref(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
 
 // TrustedCost returns the reported cost in US dollars when it can be relied on
 // for a cost limit: present, finite, not negative, not absurd, in a known unit

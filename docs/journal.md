@@ -40,32 +40,57 @@ revision, and old revisions are never rewritten.
   with the final status. A run whose process died stays at revision 1, so
   interrupted runs remain visible. The payload is the engine's `Run`: `id`,
   `workflow`, `objective`, `mode`, `status`, `started_at`, `finished_at`,
-  `results`, and `error` or `stop_reason` when present.
+  `elapsed_ns` (revision 2 only), `results`, and `error` or `stop_reason` when
+  present.
 - `step`, ID `<run id>/<agent id>`: one per agent step, including failures and
   stops. The payload has `run_id`, `agent_id`, `role`, `status` (`succeeded`,
   `stopped`, `failed` or `canceled`), `output`, `error`, the start and finish
-  times, and `skills`: each skill's `id` and the `sha256` of the instructions
-  the agent was given.
+  times, `elapsed_ns`, and `skills`: each skill's `id` and the `sha256` of the
+  instructions the agent was given.
 - `repo_check`, ID `<run id>/repo-check`: written by `agency run --repo` after
   the run: the repository (`host/owner/repo`), base branch and commit, pinned
   and current head, `stale`, the review `verdict`, why it is incomplete, and the
   number of truncated reads. See [sdlc.md](sdlc.md).
 - `model_call`, ID `<run id>/<agent id>/call-<n>`: one per provider attempt,
-  written by the model runtime. The payload has the provider, model, call and
-  attempt numbers, `status` (`ok` or `error`), `error`, `usage_reported`, and
-  `input_tokens`, `output_tokens` and `cost_usd` when known.
+  written by the model runtime. `<n>` counts attempts across the run, so
+  `call` is the run's Nth attempt and `attempt` the 1-based attempt within its
+  logical call. The payload has the provider, model, call and attempt numbers,
+  `attempt_kind`, `status` (`ok` or `error`), `error`, `usage_reported`,
+  `usage_complete`, and `input_tokens`, `output_tokens` and `cost_usd` when
+  known.
 
-  `usage_reported` is `true` when the provider reported token usage for the
-  attempt, including a response `agency` refused (cut off, refusal, pause,
-  invalid tool calls, no text): that usage is billed, counts against the run's
-  limits, and is recorded with `status: error`. It is `false` for a connection
-  failure, timeout, HTTP error or response with no usage; the token counts and
-  `cost_usd` are then omitted, meaning unknown, not zero. `cost_usd` is also
-  omitted when the role's `input_usd_per_mtok` and `output_usd_per_mtok` do not
-  cover the tokens used. A successful response with no usage still fails
-  (`status: error`, `usage_reported: false`). Usage counts
-  as reported when there is at least one token; if the provider gave only one of
-  the two counts, the other reads as 0.
+  **Usage presence.** Each token count is recorded exactly as the provider
+  stated it: present (a reported `0` is recorded as `0`) or omitted (unknown).
+  A missing count is never filled in as 0, and one count never stands in for
+  the other. `usage_reported` is `true` when the provider reported at least one
+  count; `usage_complete` is `true` when it reported both. This holds whether
+  or not `agency` accepted the response: a refused response (cut off, refusal,
+  pause, invalid tool calls, no text) keeps its counts, which are billed, count
+  against the run's limits, and are recorded with `status: error`. A connection
+  failure, timeout, HTTP error or response with no usage has
+  `usage_reported: false` and no counts.
+
+  Token limits can only be enforced on complete usage, so a response that is
+  otherwise acceptable but lacks either count fails (`status: error`). Whatever
+  was reported still counts: a partial count is added to the run's token total
+  and recorded. An explicit `0` for both counts is complete usage: the call
+  succeeds and counts 0 tokens (it still counts as a call). `cost_usd` needs
+  both counts, and is omitted when either is unknown or when the role's
+  `input_usd_per_mtok` and `output_usd_per_mtok` do not cover the tokens used.
+
+  Records written before `usage_complete` existed could not tell a missing
+  count from 0: a count was written only when the total was positive, and a
+  count the provider left out was written as 0. Reports therefore read a 0
+  count in such a record as unknown. `usage_complete` is always written in
+  newer records, so its presence marks a record whose zeros are real.
+
+  **Invalid counts.** A negative count is invalid. It is dropped before
+  anything is counted and recorded as unknown (omitted), and
+  `usage_invalid` names the dropped fields. It never lowers the run's token or
+  dollar totals, and a call whose `input_tokens` or `output_tokens` was
+  invalid lacks complete usage and fails. A stated charge and the valid counts
+  of the same response are kept. Reports never count a negative count as
+  known.
 
   **Served model.** `provider` and `model` are what was asked for. When the
   provider says what answered, the record also has `served_model`,
@@ -83,7 +108,11 @@ revision, and old revisions are never rewritten.
   includes `reasoning_tokens`. The optional `cache_read_tokens`,
   `cache_write_tokens` and `reasoning_tokens` are parts of those totals, shown
   for information and never added again. Each is omitted when not reported
-  (unknown), and a reported 0 is recorded as 0.
+  (unknown), and a reported 0 is recorded as 0. They are recorded even when
+  neither total was reported. When a total is unknown, its reported parts are
+  a lower bound on it, and the run's token limit counts that lower bound
+  (cache reads and writes for input, reasoning for output); a known total
+  already contains its parts, so they are not counted again.
 
   **Cost.** `cost_usd` is the *estimate*: tokens times the role's
   `input_usd_per_mtok` and `output_usd_per_mtok`, recorded as
@@ -114,6 +143,24 @@ revision, and old revisions are never rewritten.
   as "zero or unknown": a failed call recorded 0 even when the provider had
   billed for it. The change is additive, so `schema_version` stays 1.
 
+  **Attempts, retries and fallback.** `attempt_kind` is `first` for the first
+  attempt of a logical call, `retry` for the same route again after a
+  retryable error, and `fallback_switch` for the first attempt on the fallback
+  after the plan hit its limit during the call. A switch is not a retry: the
+  plan is never retried, and the retry count starts again on the fallback, so
+  later retries there are `retry`. A call switched to the fallback before its
+  first attempt (quota read at or over the threshold) is `first`, with
+  `fallback_from`. Older records have no `attempt_kind`; reports infer it (a
+  later attempt with `fallback_from` whose previous attempt, call `<n-1>` of the
+  same agent, has none is a switch; any other later attempt is a retry).
+
+  **Timing.** `started_at` and `finished_at` are UTC wall-clock times; the
+  wall clock can be corrected while a call runs, so their difference can be
+  wrong, even negative. `elapsed_ns` is the attempt's duration in nanoseconds,
+  measured on a monotonic clock that such corrections do not affect; a measured
+  0 is recorded as 0. The same holds for runs, steps and tool calls. Records
+  written before `elapsed_ns` existed have only the timestamps.
+
   **Plan billing and fallback.** A call on a subscription plan (providers `codex`
   and `claude-code`) has `billing: "plan"` when the adapter confirmed it (a call by a plan provider that did not confirm it, for example for lack of
   subscription evidence or because the limit was hit before the login was shown, has
@@ -142,7 +189,9 @@ revision, and old revisions are never rewritten.
   `arguments` as the model sent them, `status` (`ok`, `failed`, `refused` or
   `canceled`), `error`, `exit_code` (commands), `output_sha256` and
   `output_bytes` (of the result returned to the model), `truncated`,
-  `started_at`, `finished_at` and `duration_ms`. Environment values are never
+  `started_at`, `finished_at`, `elapsed_ns` and `duration_ms` (`elapsed_ns` in
+  whole milliseconds, `null` if unknown; in records without `elapsed_ns` it
+  is the difference of the timestamps). Environment values are never
   recorded. A refused call has no output. A call is recorded after it
   finishes, so a process that dies mid-call leaves no record of it.
 
@@ -193,15 +242,43 @@ and `--until` (UTC dates, inclusive, by the run's start); `--json` (or
 It reads the latest revision of each record, so revisions and `revisions/` links
 never count twice. Every attempt counts, failed, retried and refused ones
 included: `ATTEMPTS` are provider attempts, `CALLS` are logical calls (first
-attempts) and `RETRIES` are the rest. A figure is shown with its coverage, as in
+attempts), `RETRIES` are same-route attempts after a retryable error and
+`SWITCHES` are attempts that moved a call from its plan to the fallback when the
+plan hit its limit during the call. Every attempt is exactly one of these, so
+`ATTEMPTS = CALLS + RETRIES + SWITCHES` (`calls`, `retries` and
+`fallback_switches` in JSON). `FALLBACK` (`fallback_attempts`) counts every
+attempt a fallback served in place of a plan, whatever its kind, and overlaps
+the other columns by design. A figure is shown with its coverage, as in
 `162 (5/8)`: the sum covers the 5 of 8 attempts that recorded it, and unknown
-values are left out, never added as 0. In records without `usage_reported`, a
-zero count or cost is read as unknown. The estimate (`cost_usd`, from the prices
+values are left out, never added as 0. Input and output tokens each have their
+own coverage (`input_token_coverage`, `output_token_coverage`), so a partial
+report adds the count it has; `token_coverage` counts attempts that recorded
+both. In records without `usage_reported`, a zero count or cost is read as
+unknown, and in records without `usage_complete` a zero count is.
+`INCOMPLETE USAGE` (`incomplete_usage_attempts`, `incomplete_usage_tokens`)
+counts attempts recorded with `usage_complete: false`, which failed because an
+input or output total was missing or invalid (no usage at all included), and
+the tokens they still counted against the run's token limit: the same lower
+bound the runtime charged, the known totals plus, for a missing total, its
+known details (cache reads and writes for input, reasoning for output).
+Complete attempts are never counted. Records without `usage_complete` cannot
+say, so they are left out rather than guessed; `incomplete_usage_coverage`
+(the table's `(known/of)`) counts the attempts that could be classified. The estimate (`cost_usd`, from the prices
 configured at the time) and the provider-reported cost (with its unit) stay in
 separate columns and are never mixed or repriced. `--by billing` separates `plan`
 attempts (tokens and time, no cost) from `api` ones and from `unknown` ones (plan-provider
 attempts whose plan billing was not confirmed), and the `PLAN` and `FALLBACK`
-columns count attempts billed to a plan and attempts that replaced a used-up plan. Model and tool time are sums
-of recorded call timestamps and can overlap; wall time is a finished run's start
-to finish, and an unfinished run is counted as such with no duration. Prompts,
-outputs, tool arguments and errors are never printed.
+columns count attempts billed to a plan and attempts that replaced a used-up plan.
+
+Durations come from each record's `elapsed_ns` (monotonic), and a recorded 0
+is a known 0. Older records without it fall back to the difference of their
+timestamps; those values can be distorted by a clock correction, and the
+report counts them (`model_time_from_timestamps`, `tool_time_from_timestamps`,
+`wall_time_from_timestamps`; the table adds "N from timestamps"). A record with
+neither, or whose timestamps run backwards, is unknown. Model and tool time are
+sums over attempts and tool calls: cumulative work, which can overlap and can
+add up to more than the wall time. Wall time is each finished run's own
+measured duration, never derived from its children; an unfinished run is
+counted as such with no duration. Times are reported in milliseconds, summed in
+nanoseconds and truncated once. Prompts, outputs, tool arguments and errors are
+never printed.

@@ -17,7 +17,7 @@ func TestServedFactsAndTokenDetails(t *testing.T) {
 	}
 	u := got.Usage
 	// Cached tokens are already inside input_tokens, reasoning inside output_tokens.
-	if u.InputTokens != 120 || u.OutputTokens != 80 || *u.CacheReadTokens != 40 || *u.CacheWriteTokens != 10 || *u.ReasoningTokens != 60 {
+	if (u.InputTokens == nil || *u.InputTokens != 120) || (u.OutputTokens == nil || *u.OutputTokens != 80) || *u.CacheReadTokens != 40 || *u.CacheWriteTokens != 10 || *u.ReasoningTokens != 60 {
 		t.Fatalf("usage = %+v", u)
 	}
 	if got.Served != (llm.Served{Model: "served-model-2026", ID: "resp_1"}) || u.ReportedCost != nil {

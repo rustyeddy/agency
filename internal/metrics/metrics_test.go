@@ -434,3 +434,85 @@ func TestEvidenceReadsAreAttributedToThePlanCallTheyServed(t *testing.T) {
 		t.Errorf("by model = %v", got)
 	}
 }
+
+// A negative count in a journal is invalid: never known, never summed.
+func TestNegativeCountIsNeverKnown(t *testing.T) {
+	neg, zero := int64(-10), int64(0)
+	if countKnown(&neg, true) || countKnown(&neg, false) {
+		t.Error("a negative count must not be known")
+	}
+	if !countKnown(&zero, true) || countKnown(&zero, false) {
+		t.Error("a 0 is known only in records that tell it apart from missing")
+	}
+}
+
+// Attempts with usage_complete false are counted with the tokens the runtime
+// charged for them (its lower bound); complete attempts and older records that
+// cannot say are not.
+func TestIncompleteUsageAttempts(t *testing.T) {
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := time.Second
+	putRun(t, j, "r1", t0, 10*s)
+	inc := map[string]any{"status": "error", "usage_reported": false, "usage_complete": false}
+	with := func(m map[string]any, kv ...any) map[string]any {
+		out := map[string]any{}
+		for k, v := range m {
+			out[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			out[kv[i].(string)] = kv[i+1]
+		}
+		return out
+	}
+	// Cache-only failed call: both totals missing, cache details charged.
+	putCall(t, j, "r1", "a", 1, 1, t0, s, with(inc, "cache_read_tokens", 100, "cache_write_tokens", 20, "reasoning_tokens", 7))
+	// Negative input dropped (usage_invalid): output plus the input's cache
+	// detail; the output's reasoning is already inside the output total.
+	putCall(t, j, "r1", "a", 2, 1, t0, s, with(inc, "usage_reported", true, "usage_invalid", []string{"input_tokens"},
+		"output_tokens", 5, "cache_read_tokens", 30, "reasoning_tokens", 3))
+	// No usage at all: incomplete, nothing charged.
+	putCall(t, j, "r1", "a", 3, 1, t0, s, inc)
+	// Complete call with details: not counted.
+	putCall(t, j, "r1", "b", 4, 1, t0, s, map[string]any{"usage_reported": true, "usage_complete": true,
+		"input_tokens": 50, "output_tokens": 10, "cache_read_tokens": 40})
+	// Older record without usage_complete: left out, not guessed.
+	putCall(t, j, "r1", "b", 5, 1, t0, s, map[string]any{"status": "error", "usage_reported": true, "input_tokens": 9, "cache_read_tokens": 9})
+
+	rep, err := Collect(j, Filter{By: ByAgent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tot := rep.Totals
+	if tot.IncompleteUsageAttempts != 3 || tot.IncompleteUsageTokens != 127+35 || tot.IncompleteUsageCoverage != (Coverage{4, 5}) {
+		t.Errorf("totals: %d attempts, %d tokens, %+v", tot.IncompleteUsageAttempts, tot.IncompleteUsageTokens, tot.IncompleteUsageCoverage)
+	}
+	a, b := rep.Groups[0], rep.Groups[1]
+	if a.IncompleteUsageAttempts != 3 || a.IncompleteUsageTokens != 162 || a.IncompleteUsageCoverage != (Coverage{3, 3}) {
+		t.Errorf("a: %+v", a)
+	}
+	if b.IncompleteUsageAttempts != 0 || b.IncompleteUsageTokens != 0 || b.IncompleteUsageCoverage != (Coverage{1, 2}) {
+		t.Errorf("b: %+v", b)
+	}
+
+	var out bytes.Buffer
+	if err := rep.WriteTable(&out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"INCOMPLETE USAGE", "3, 162 tokens (3/3)", "0, 0 tokens (1/2)", "3, 162 tokens (4/5)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("table lacks %q:\n%s", want, out.String())
+		}
+	}
+	data, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"incomplete_usage_attempts":3`, `"incomplete_usage_tokens":162`, `"incomplete_usage_coverage":{"known":4,"of":5}`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("JSON lacks %s", want)
+		}
+	}
+}

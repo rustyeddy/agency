@@ -29,7 +29,7 @@ func (p *planAgent) Quota(context.Context) (llm.Quota, error) { p.reads++; retur
 func newPlan(text string, q llm.Quota) *planAgent {
 	p := &planAgent{quota: q}
 	p.fakeAgent = &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
-		return llm.Response{Text: text, Billing: llm.BillingPlan, Usage: llm.Usage{InputTokens: 100, OutputTokens: 50}}, nil
+		return llm.Response{Text: text, Billing: llm.BillingPlan, Usage: llm.Usage{InputTokens: llm.Count(100), OutputTokens: llm.Count(50)}}, nil
 	}}
 	return p
 }
@@ -166,7 +166,7 @@ func TestWithoutAFallbackOnlyAReachedLimitStopsTheRun(t *testing.T) {
 func TestTheDollarCapAppliesToFallbackCalls(t *testing.T) {
 	plan, fb := newPlan(goodJSON, used(95, 0)), reply(goodJSON)
 	fb.run = func(context.Context, llm.Request) (llm.Response, error) {
-		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: 1_000_000, OutputTokens: 0}}, nil // $3.
+		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: llm.Count(1_000_000), OutputTokens: llm.Count(0)}}, nil // $3.
 	}
 	r, _ := planRT(t, plan, fb)
 	r.limits.MaxCostUSDPerRun = 2
@@ -263,7 +263,7 @@ func TestRefusedCallIsNotJournaledAsPlanAndErrorsAreRedacted(t *testing.T) {
 	plan := newPlan("", used(1, 1))
 	plan.run = func(context.Context, llm.Request) (llm.Response, error) {
 		// An adapter that refused: no Billing, usage still reported.
-		return llm.Response{Usage: llm.Usage{InputTokens: 5, OutputTokens: 5}}, errors.New("refused: ANTHROPIC_API_KEY=sk-ant-abcdef123456")
+		return llm.Response{Usage: llm.Usage{InputTokens: llm.Count(5), OutputTokens: llm.Count(5)}}, errors.New("refused: ANTHROPIC_API_KEY=sk-ant-abcdef123456")
 	}
 	plan.qerr = errors.New("quota: Bearer abcdef123456789")
 	r, j := planRT(t, plan, nil)
@@ -287,9 +287,9 @@ func toolsRT(t *testing.T, plan *planAgent) (*Runtime, *fakeAgent, journal.Journ
 	fb := &fakeAgent{run: func(context.Context, llm.Request) (llm.Response, error) {
 		if n++; n == 1 {
 			return llm.Response{Calls: []llm.ToolCall{{ID: "c1", Name: "reader", Input: json.RawMessage(`{}`)}}, State: json.RawMessage(`{}`),
-				Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}, nil
+				Usage: llm.Usage{InputTokens: llm.Count(10), OutputTokens: llm.Count(5)}}, nil
 		}
-		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}, nil
+		return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: llm.Count(10), OutputTokens: llm.Count(5)}}, nil
 	}}
 	r, j := planRT(t, plan, fb)
 	r.tools = map[string]llm.ToolDef{"reader": {Name: "reader", Description: "reads", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}}
@@ -364,7 +364,7 @@ func capRT(t *testing.T, runCap float64) (*Runtime, journal.Journal) {
 		plan := newPlan(goodJSON, used_(99))
 		fb := reply(goodJSON)
 		fb.run = func(context.Context, llm.Request) (llm.Response, error) {
-			return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: 1_000_000}}, nil // $3 at $3/MTok.
+			return llm.Response{Text: goodJSON, Usage: llm.Usage{InputTokens: llm.Count(1_000_000), OutputTokens: llm.Count(0)}}, nil // $3 at $3/MTok.
 		}
 		e := ent(plan)
 		e.plan, e.quota, e.llm = true, plan, workflow.LLM{Provider: "codex", Model: "plan-model"}
