@@ -35,7 +35,9 @@ func Open(ctx context.Context, path string) (*Repo, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("--repo: a path is required")
 	}
-	abs, err := filepath.Abs(path)
+	// Not cleaned first: EvalSymlinks follows a symlink before "..", as the
+	// system does, while cleaning would drop both and open another directory.
+	abs, err := absolute(path)
 	if err != nil {
 		return nil, err
 	}
@@ -274,13 +276,32 @@ func cleanPath(p string) error {
 	return nil
 }
 
+// absolute makes path absolute without cleaning it. A relative path starts at
+// the real working directory, as it does for the system; filepath.Abs would use
+// the symlink that $PWD may name.
+func absolute(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if wd, err = filepath.EvalSymlinks(wd); err != nil {
+		return "", err
+	}
+	return wd + string(filepath.Separator) + path, nil
+}
+
 // insideRepo reports whether dir, which may not exist yet, is inside the
 // checkout once symlinks are resolved. The journal must not be.
 func (r *Repo) insideRepo(dir string) (bool, error) {
-	abs, err := filepath.Abs(dir)
+	// Cleaned first, unlike in Open, because the journal cleans its paths too.
+	abs, err := absolute(filepath.Clean(dir))
 	if err != nil {
 		return false, err
 	}
+	abs = filepath.Clean(abs)
 	rest := ""
 	for {
 		real, err := filepath.EvalSymlinks(abs)

@@ -55,6 +55,51 @@ func TestOpenValidation(t *testing.T) {
 	}
 }
 
+// The system follows a symlink before "..", so link/../checkout is not the
+// checkout beside link. Cleaning the path as text would open that one.
+func TestOpenFollowsSymlinksBeforeDotDot(t *testing.T) {
+	root := t.TempDir()
+	checkout := func(dir, name string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		git(t, dir, "init", "-q")
+		git(t, dir, "remote", "add", "origin", "https://example.com/acme/"+name+".git")
+	}
+	checkout(filepath.Join(root, "checkout"), "beside-link")
+	checkout(filepath.Join(root, "other", "checkout"), "real")
+	if err := os.Mkdir(filepath.Join(root, "other", "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(root, "other", "child"), link); err != nil {
+		t.Fatal(err)
+	}
+	open := func(t *testing.T, path, want string) {
+		t.Helper()
+		r, err := Open(context.Background(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Remote != "example.com/acme/"+want {
+			t.Errorf("%s opened %s at %s, want %s", path, r.Remote, r.Root, want)
+		}
+	}
+	// Not filepath.Join, which would clean the paths.
+	t.Run("absolute", func(t *testing.T) { open(t, link+"/../checkout", "real") })
+	t.Run("relative", func(t *testing.T) {
+		t.Chdir(root)
+		open(t, "link/../checkout", "real")
+		open(t, "other/../checkout", "beside-link")
+	})
+	// $PWD names the symlink here, but the system resolves ".." from its target.
+	t.Run("from a symlinked directory", func(t *testing.T) {
+		t.Chdir(link)
+		open(t, "../checkout", "real")
+	})
+}
+
 func TestNormalizeRemote(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://github.com/o/r.git":                 "github.com/o/r",
@@ -195,6 +240,31 @@ func TestJournalMustBeOutsideTheRepository(t *testing.T) {
 		if err := s.CheckJournal(dir); err != nil {
 			t.Errorf("%q: %v", dir, err)
 		}
+	}
+}
+
+// The journal is written relative to the real working directory, not to the
+// symlink that $PWD may name.
+func TestJournalCheckUsesTheRealWorkingDirectory(t *testing.T) {
+	f := newFixture(t, fixtureOpts{lang: "go"})
+	s, err := Prepare(context.Background(), Options{Path: f.Dir, Issue: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(f.Dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(link)
+	if err := s.CheckJournal("../journal"); err == nil {
+		t.Error("a journal inside the repository was accepted")
+	}
+	if err := s.CheckJournal("../../journal"); err != nil {
+		t.Errorf("a journal outside the repository: %v", err)
 	}
 }
 
