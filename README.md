@@ -19,9 +19,10 @@ Workflows can live in other repositories: pass their file with `--config`.
 
 | Path | Contents |
 | --- | --- |
-| `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `version`. |
+| `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `version`. |
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
+| `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
 | `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md), [plan and review](docs/sdlc.md) and the proposed [workflow state machine](docs/workflow-state-machine.md). |
@@ -40,6 +41,7 @@ build/agency validate         # uses examples/document-review/workflow.json
 build/agency plan --workflow review
 build/agency run --workflow review --objective "Review the release notes" --journal /tmp/agency-journal
 build/agency serve --listen 127.0.0.1:8090
+build/agency resolve example 72   # needs a repository map, see below
 build/agency version
 ```
 
@@ -49,6 +51,10 @@ calls the LLMs named in the configuration, which costs money. It needs a
 journal (`journal_dir` in the configuration or `--journal`) and
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the API providers (the `codex` and `claude-code` plan providers use the CLIs' own logins). `serve` always uses the dry-run
 runtime and has no authentication, so keep it on a loopback address.
+
+`resolve` confirms one issue or pull request and prints it as JSON. It takes a
+shortcut from the operator's [repository map](launcher/README.md#repository-map)
+(`example 72`, `example pr 72`) or an exact GitHub URL. It is read-only.
 
 ### OpenRouter
 

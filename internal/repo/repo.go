@@ -67,6 +67,30 @@ func Open(ctx context.Context, path string) (*Repo, error) {
 	return r, nil
 }
 
+// OnlyOrigin fails unless want (host/owner/repo) is the checkout's only origin URL.
+func (r *Repo) OnlyOrigin(ctx context.Context, want string) error {
+	out, err := r.git(ctx, "remote", "get-url", "--all", "origin")
+	if err != nil {
+		return err
+	}
+	if r.Remote != want || strings.Contains(out, "\n") {
+		return fmt.Errorf("the local origin must be exactly %s", want)
+	}
+	return nil
+}
+
+// GitHub runs gh for a read, with the operator's login and the fixed environment
+// every other process gets, and returns its output.
+func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
+	gh, err := exec.LookPath("gh")
+	if err != nil {
+		return "", errNoGH
+	}
+	return run(ctx, r.Root, gh, r.ghEnv(), args...)
+}
+
+var errNoGH = errors.New("gh is required to read GitHub: install it and run `gh auth login`")
+
 // refusePartialClone fails for a partial clone. There a missing object makes
 // git fetch it from the promisor remote, writing to the checkout and running
 // transport programs; GIT_NO_LAZY_FETCH stops that only from git 2.44 on.
