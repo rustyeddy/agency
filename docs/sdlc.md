@@ -103,12 +103,16 @@ the session turns them into successful reads so they never count as failed
 ones:
 
 - A `repo-file` or `repo-tree` read of a path that does not exist at the
-  commit. Git exits 128 for that, but its message is identical when the
-  *commit* does not exist, so the session believes "the path is absent" only
-  after checking that the commit is in the checkout. The model then sees
+  commit, including one the checkout still has on disk, such as a file the pull
+  request deletes. Git exits 128 for that, but its message is identical when the
+  *commit* does not exist or a tree above the path cannot be read, so the
+  session believes "the path is absent" only after walking the commit's trees
+  itself and finding, in one it could read, that the next name is missing or is
+  not a directory. The model then sees
   `path '<path>' does not exist at commit <sha>` as the read's output. A bad
-  object name, a bad commit, a timeout or any other git error still counts as
-  a failed read.
+  object name, a bad commit, a missing or damaged tree, a path with empty, `.`
+  or `..` components, a timeout or any other git error still counts as a failed
+  read.
 - `pr-checks` on a pull request with no CI checks. `gh pr checks` exits 1 and
   says `no checks reported on the '<branch>' branch` (nothing on stdout); that
   exact outcome — exit 1, empty stdout, those words — becomes a successful

@@ -460,6 +460,206 @@ func TestObserveResolvesARepeatedRead(t *testing.T) {
 	}
 }
 
+// A clean negative answer is a successful read, not a failed one: a path that
+// does not exist at a commit that does, and a pull request with no CI checks,
+// leave a ready review NO BLOCKERS and the model sees a clear result.
+func TestAbsentReadsAreAnswersNotFailedReads(t *testing.T) {
+	f := newFixture(t, fixtureOpts{lang: "go"})
+	write(t, f.NoChecks, "x")
+	var file, rtree, checks string
+	out := runShipped(t, f, Options{PR: 3}, "review", func(ctx context.Context, c workflow.CallTool) (string, error) {
+		call(t, c, "pr-diff", `{}`)
+		file = call(t, c, "repo-file", fmt.Sprintf(`{"object":"%s:.github"}`, f.Head))
+		rtree = call(t, c, "repo-tree", fmt.Sprintf(`{"object":"%s:.github","recursive":true}`, f.Head))
+		checks = call(t, c, "pr-checks", `{}`)
+		return readyArtifact, nil
+	})
+	for name, got := range map[string]string{"repo-file": file, "repo-tree": rtree, "pr-checks": checks} {
+		if strings.HasPrefix(got, "ERROR") {
+			t.Errorf("%s counted as failed: %s", name, got)
+		}
+	}
+	if want := "path '.github' does not exist at commit " + f.Head; !strings.Contains(file, want) || !strings.Contains(rtree, want) {
+		t.Errorf("the missing path is not a clear result:\n%s\n%s", file, rtree)
+	}
+	if !strings.Contains(checks, "no checks reported on the 'feature' branch") {
+		t.Errorf("no checks is not a clear result: %s", checks)
+	}
+	rep, err := out.session.Finish(context.Background(), out.run, out.journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Verdict != "NO BLOCKERS" || len(rep.Incomplete) != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+}
+
+// A path the checkout has but the commit lacks, such as a file the pull request
+// deletes, is absent too: git only words it differently ("exists on disk, but not
+// in"). At a commit that does not exist the same words stay a failed read.
+func TestAPathOnDiskButNotInTheCommitIsAbsent(t *testing.T) {
+	zeros := strings.Repeat("0", 40)
+	for name, tc := range map[string]struct {
+		commit  func(fixture) string
+		verdict string
+	}{
+		"deleted by the pull request":  {func(f fixture) string { return f.Head }, "NO BLOCKERS"},
+		"a commit that does not exist": {func(fixture) string { return zeros }, "INCOMPLETE"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, fixtureOpts{lang: "go"})
+			git(t, f.Dir, "checkout", "-q", "feature")
+			git(t, f.Dir, "rm", "-q", "go.mod")
+			git(t, f.Dir, "commit", "-q", "-m", "delete a file")
+			f.Head = git(t, f.Dir, "rev-parse", "HEAD")
+			write(t, f.HeadFile, f.Head)
+			git(t, f.Dir, "checkout", "-q", "main") // go.mod is on disk again.
+			var file, tree string
+			out := runShipped(t, f, Options{PR: 3}, "review", func(ctx context.Context, c workflow.CallTool) (string, error) {
+				call(t, c, "pr-diff", `{}`)
+				file = call(t, c, "repo-file", fmt.Sprintf(`{"object":"%s:go.mod"}`, tc.commit(f)))
+				tree = call(t, c, "repo-tree", fmt.Sprintf(`{"object":"%s:go.mod"}`, tc.commit(f)))
+				return readyArtifact, nil
+			})
+			rep, err := out.session.Finish(context.Background(), out.run, out.journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Verdict != tc.verdict {
+				t.Fatalf("report = %+v\n%s\n%s", rep, file, tree)
+			}
+			want := "path 'go.mod' does not exist at commit " + f.Head
+			if absent := strings.Contains(file, want) && strings.Contains(tree, want); absent != (tc.verdict == "NO BLOCKERS") {
+				t.Errorf("the reads said:\n%s\n%s", file, tree)
+			}
+		})
+	}
+}
+
+// Messages that look like the clean answers are not confused with them: a
+// path missing at a commit that does not exist, a gh error, and gh's
+// no-checks words with the wrong exit code all stay failed reads.
+func TestLookalikeFailuresStayFailedReads(t *testing.T) {
+	zeros := strings.Repeat("0", 40)
+	for name, tc := range map[string]struct {
+		opts   fixtureOpts
+		script func(fixture, workflow.CallTool) string
+	}{
+		"missing file at a commit that does not exist": {fixtureOpts{lang: "go"}, func(f fixture, c workflow.CallTool) string {
+			call(t, c, "pr-diff", `{}`)
+			return call(t, c, "repo-file", fmt.Sprintf(`{"object":"%s:missing.go"}`, zeros))
+		}},
+		"missing tree at a commit that does not exist": {fixtureOpts{lang: "go"}, func(f fixture, c workflow.CallTool) string {
+			call(t, c, "pr-diff", `{}`)
+			return call(t, c, "repo-tree", fmt.Sprintf(`{"object":"%s:.github"}`, zeros))
+		}},
+		"a gh error": {fixtureOpts{lang: "go"}, func(f fixture, c workflow.CallTool) string {
+			call(t, c, "pr-diff", `{}`)
+			write(t, f.FailChecks, "x")
+			return call(t, c, "pr-checks", `{}`)
+		}},
+		"no checks with the wrong exit code": {fixtureOpts{lang: "go"}, func(f fixture, c workflow.CallTool) string {
+			call(t, c, "pr-diff", `{}`)
+			write(t, f.WrongExit, "x")
+			return call(t, c, "pr-checks", `{}`)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, tc.opts)
+			var read string
+			out := runShipped(t, f, Options{PR: 3}, "review", func(ctx context.Context, c workflow.CallTool) (string, error) {
+				read = tc.script(f, c)
+				return readyArtifact, nil
+			})
+			if !strings.HasPrefix(read, "ERROR") {
+				t.Errorf("the read was not a failed one: %s", read)
+			}
+			rep, err := out.session.Finish(context.Background(), out.run, out.journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Verdict != "INCOMPLETE" || !strings.Contains(strings.Join(rep.Incomplete, ";"), "failed") {
+				t.Fatalf("report = %+v", rep)
+			}
+		})
+	}
+}
+
+// git words a path behind a tree it cannot read exactly as it words a missing
+// one, though the commit itself reads fine. Absence counts only when a readable
+// tree shows it.
+func TestAPathBehindAnUnreadableTreeIsNotAbsent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		damaged string // The tree object removed after the diff is read.
+		path    string
+		absent  bool
+	}{
+		"an existing file behind a missing tree":      {"HEAD:nested", "nested/child/exists.txt", false},
+		"an existing directory behind a missing tree": {"HEAD:nested", "nested/child", false},
+		"a missing path behind a missing tree":        {"HEAD:nested", "nested/nope", false},
+		"a missing deeper tree":                       {"HEAD:nested/child", "nested/child/exists.txt", false},
+		"a missing root tree":                         {"HEAD^{tree}", "nope", false},
+		"a missing path beside a damaged tree":        {"HEAD:nested", "nope", true},
+		"a missing path in readable directories":      {"", "nested/child/nope", true},
+		"a missing directory in a readable tree":      {"", "nested/nope/exists.txt", true},
+		"a path through a file":                       {"", "nested/child/exists.txt/nope", true},
+		// A malformed path is a bad object name, however early it goes missing.
+		"a .. after a missing name":        {"", "missing/../main.go", false},
+		"a . after a missing name":         {"", "missing/./main.go", false},
+		"an empty part after missing name": {"", "missing//main.go", false},
+		"a trailing slash":                 {"", "missing/", false},
+		"a .. after a file":                {"", "main.go/nope/..", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, fixtureOpts{lang: "go"})
+			git(t, f.Dir, "checkout", "-q", "feature")
+			write(t, filepath.Join(f.Dir, "nested", "child", "exists.txt"), "here\n")
+			git(t, f.Dir, "add", "-A")
+			git(t, f.Dir, "commit", "-q", "-m", "nested")
+			f.Head = git(t, f.Dir, "rev-parse", "HEAD")
+			write(t, f.HeadFile, f.Head)
+			var object string
+			if tc.damaged != "" {
+				object = git(t, f.Dir, "rev-parse", tc.damaged)
+			}
+			git(t, f.Dir, "checkout", "-q", "main")
+			var file, tree string
+			out := runShipped(t, f, Options{PR: 3}, "review", func(ctx context.Context, c workflow.CallTool) (string, error) {
+				call(t, c, "pr-diff", `{}`)
+				if object != "" {
+					if err := os.Remove(filepath.Join(f.Dir, ".git", "objects", object[:2], object[2:])); err != nil {
+						t.Fatal(err)
+					}
+				}
+				args := fmt.Sprintf(`{"object":"%s:%s"}`, f.Head, tc.path)
+				file = call(t, c, "repo-file", args)
+				tree = call(t, c, "repo-tree", args)
+				return readyArtifact, nil
+			})
+			want := "path '" + tc.path + "' does not exist at commit " + f.Head
+			for id, got := range map[string]string{"repo-file": file, "repo-tree": tree} {
+				if tc.absent && !strings.Contains(got, want) {
+					t.Errorf("%s is not a clear absence: %s", id, got)
+				}
+				if !tc.absent && !strings.HasPrefix(got, "ERROR") {
+					t.Errorf("%s was not a failed read: %s", id, got)
+				}
+			}
+			rep, err := out.session.Finish(context.Background(), out.run, out.journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verdict := "INCOMPLETE"
+			if tc.absent {
+				verdict = "NO BLOCKERS"
+			}
+			if rep.Verdict != verdict {
+				t.Fatalf("report = %+v", rep)
+			}
+		})
+	}
+}
+
 // A partial clone could fetch missing objects, so it is refused.
 func TestOpenRefusesPartialClones(t *testing.T) {
 	for name, cfg := range map[string][2]string{

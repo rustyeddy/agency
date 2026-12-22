@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -180,10 +181,24 @@ func (s *Session) CheckJournal(dir string) error {
 }
 
 // Observe wraps a tool so the session sees whether each read worked and whether
-// its output was cut off. It changes neither the result nor the error.
+// its output was cut off. A read that failed with a clean negative answer — see
+// absentRead — is turned back into a successful read with a clear result, so
+// the model is told a fact instead of missing evidence. Every other outcome is
+// passed through unchanged.
 func (s *Session) Observe(id string, fn workflow.ToolFunc) workflow.ToolFunc {
 	return func(ctx context.Context, in json.RawMessage) (json.RawMessage, error) {
 		out, err := fn(ctx, in)
+		if err != nil && !errors.Is(err, workflow.ErrToolRefused) {
+			var res workflow.CommandResult
+			if json.Unmarshal(out, &res) == nil {
+				if msg, ok := s.absentRead(ctx, id, in, res); ok {
+					res.Stdout, res.StdoutBytes = msg+"\n", int64(len(msg)+1)
+					if b, e := json.Marshal(res); e == nil {
+						out, err = b, nil
+					}
+				}
+			}
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		n := s.seen[id]
@@ -212,6 +227,67 @@ func (s *Session) Observe(id string, fn workflow.ToolFunc) workflow.ToolFunc {
 		}
 		return out, err
 	}
+}
+
+// catFileAbsent and lsTreeAbsent are git's refusals for a path that is not in a
+// commit: cat-file says it does not exist, or, when the checkout has that path
+// (a file the pull request deletes), that it exists on disk but not in the
+// commit; ls-tree says the object name is not valid. The same messages appear
+// for a commit that does not exist and for a tree git cannot read, which
+// absentRead tells apart by walking the commit's trees.
+var (
+	catFileAbsent = regexp.MustCompile(`^fatal: path '(.*)' (?:does not exist in|exists on disk, but not in) '([0-9a-f]{40}|[0-9a-f]{64})'$`)
+	lsTreeAbsent  = regexp.MustCompile(`^fatal: Not a valid object name ([0-9a-f]{40}|[0-9a-f]{64}):(.*)$`)
+	ghNoChecks    = regexp.MustCompile(`^no checks reported on the '.+' branch$`)
+)
+
+// absentRead reports whether a failed command was in fact a clean negative
+// answer about the target, and the clear text that should say so. A path
+// absent at a commit counts only when the commit's trees can be read and show
+// it, so git's identical bad-commit and unreadable-tree messages cannot pass
+// for it. gh's no-checks reply
+// is matched exactly: exit 1, nothing on stdout, those words on stderr. A
+// timeout, any other exit code, any output, a truncation or a lookalike
+// message stays a failed read.
+func (s *Session) absentRead(ctx context.Context, id string, in json.RawMessage, res workflow.CommandResult) (string, bool) {
+	if res.TimedOut || res.Stdout != "" || res.StdoutTruncated || res.StderrTruncated {
+		return "", false
+	}
+	stderr := strings.TrimSuffix(res.Stderr, "\n")
+	switch id {
+	case "repo-file", "repo-tree":
+		if res.ExitCode != 128 {
+			return "", false
+		}
+		var args struct {
+			Object string `json:"object"`
+		}
+		if json.Unmarshal(in, &args) != nil {
+			return "", false
+		}
+		sha, path, ok := strings.Cut(args.Object, ":")
+		if !ok || !hexSHA.MatchString(sha) {
+			return "", false // A bare commit: its root always lists.
+		}
+		m := catFileAbsent.FindStringSubmatch(stderr)
+		if id == "repo-tree" {
+			m = lsTreeAbsent.FindStringSubmatch(stderr)
+		}
+		// The message must be about exactly the object asked for, and the
+		// commit's trees must show the path is not there: otherwise it is a bad
+		// object name or unreadable evidence, not a missing path.
+		if m == nil || (id == "repo-file" && (m[1] != path || m[2] != sha)) ||
+			(id == "repo-tree" && (m[1] != sha || m[2] != path)) || !s.Repo.pathAbsent(ctx, sha, path) {
+			return "", false
+		}
+		return fmt.Sprintf("path '%s' does not exist at commit %s", path, sha), true
+	case "pr-checks":
+		if res.ExitCode != 1 || !ghNoChecks.MatchString(stderr) {
+			return "", false
+		}
+		return stderr, true
+	}
+	return "", false
 }
 
 // Report is the outcome the run is judged by, beyond what the model said.
