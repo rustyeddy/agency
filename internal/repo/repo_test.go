@@ -603,6 +603,12 @@ func TestAPathBehindAnUnreadableTreeIsNotAbsent(t *testing.T) {
 		"a missing path in readable directories":      {"", "nested/child/nope", true},
 		"a missing directory in a readable tree":      {"", "nested/nope/exists.txt", true},
 		"a path through a file":                       {"", "nested/child/exists.txt/nope", true},
+		// A malformed path is a bad object name, however early it goes missing.
+		"a .. after a missing name":        {"", "missing/../main.go", false},
+		"a . after a missing name":         {"", "missing/./main.go", false},
+		"an empty part after missing name": {"", "missing//main.go", false},
+		"a trailing slash":                 {"", "missing/", false},
+		"a .. after a file":                {"", "main.go/nope/..", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, fixtureOpts{lang: "go"})

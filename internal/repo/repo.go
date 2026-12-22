@@ -190,12 +190,15 @@ func (r *Repo) pathAbsent(ctx context.Context, sha, path string) bool {
 	if !r.hasCommit(ctx, sha) {
 		return false
 	}
-	tree := sha + "^{tree}"
 	parts := strings.Split(path, "/")
-	for i, name := range parts {
+	// Check every component first: the walk stops at the first missing name.
+	for _, name := range parts {
 		if name == "" || name == "." || name == ".." {
 			return false
 		}
+	}
+	tree := sha + "^{tree}"
+	for i, name := range parts {
 		out, err := r.gitRaw(ctx, "ls-tree", "-z", tree)
 		if err != nil {
 			return false
