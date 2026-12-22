@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 
-from sdlc_develop import JOB_NAME, command, owned_worktree, registered
+from sdlc_develop import JOB_NAME, OLDER_RUN, command, owned_worktree, registered, repository_checks
 from sdlc_launch import LaunchError, resolve_target, sdlc_home
 
 SHA = re.compile(r'[a-f0-9]{40}')
@@ -24,14 +24,19 @@ class Evidence:
     digest: str
     verdict: str
     checks: tuple
+    required: tuple  # The check commands the base commit names.
     job: Path | None = None
 
     @property
     def checks_passed(self):
-        """Every recorded repository check ran on this base and exited 0."""
-        return bool(self.checks) and all(
-            isinstance(c, dict) and isinstance(c.get('command'), str) and c.get('exit_code') == 0
-            and c.get('base_sha') == self.base for c in self.checks)
+        """Every check the base commit requires ran, in order, on this base and exited 0."""
+        return (bool(self.required) and all(isinstance(c, dict) for c in self.checks)
+                and tuple(c.get('command') for c in self.checks) == self.required
+                and all(c.get('exit_code') == 0 and c.get('base_sha') == self.base for c in self.checks))
+
+    def checks_ran_on(self, tree_sha):
+        """Every recorded check names this exact git tree."""
+        return bool(self.checks) and all(c.get('tree') == tree_sha for c in self.checks)
 
 
 def publish(target, evidence, apply=None, *, gh, closes=False):
@@ -68,6 +73,8 @@ def publish(target, evidence, apply=None, *, gh, closes=False):
         if not diff or sha256(diff.encode()).hexdigest() != e.digest:
             raise LaunchError('The staged diff no longer matches the reviewed and tested content.')
         read('diff', '--cached', '--check', e.base, '--')
+        if not e.checks_ran_on(read('write-tree')):
+            raise LaunchError('The recorded repository checks did not run on the reviewed tree; nothing was published.')
         if head != e.base and read('diff', '--cached', '--name-only', 'HEAD', '--'):
             raise LaunchError('The existing commit does not contain the full reviewed candidate.')
         return head
@@ -191,6 +198,8 @@ def load_evidence(target):
     if path.is_symlink():
         raise LaunchError('Review record must be local to this run.')
     r = json.loads(path.read_text(encoding='utf-8'))
+    if 'checks' not in r and r.get('worktree') == str(job / 'tree'):
+        raise LaunchError(f'The run in {job} {OLDER_RUN}')
     tree = Path(r.get('worktree') or '')
     branch = f'sdlc/{job.name}'
     if (r.get('url') != target.url or r.get('branch') != branch or not owned_worktree(target.checkout, target.number, tree, job)
@@ -216,7 +225,11 @@ def load_evidence(target):
         log = job / str(check.get('log', '')) if isinstance(check, dict) else None
         if log is None or not re.fullmatch(r'[a-z-]+-check-[0-9]+\.log', log.name) or not log.is_file() or log.is_symlink():
             raise LaunchError('Required local repository-check logs are missing.')
-    return Evidence(tree, branch, r['base_sha'], r['diff_sha256'], verdict, tuple(checks), job)
+    base = r.get('base_sha')
+    if not isinstance(base, str) or not SHA.fullmatch(base):
+        raise LaunchError('Invalid pinned review evidence.')
+    required = repository_checks(git, base)[1]
+    return Evidence(tree, branch, base, r['diff_sha256'], verdict, tuple(checks), tuple(required), job)
 
 
 def main():

@@ -5,7 +5,8 @@ Agency, not the developer model, runs the repository's own checks: the `checks`
 list in `.agency.json` at the base commit, else `make check` when the Makefile
 has that target. The worktree is a sibling of the operator's checkout, on a new
 branch from the verified base. Checks run directly in that worktree unless a
-container image is explicitly opted into.
+container image is explicitly opted into. A worktree is not a security boundary: see
+launcher/README.md for what those checks can reach.
 """
 
 import argparse
@@ -187,9 +188,12 @@ def require_container_runtime(image):
 def run_checks(tree, checks, evidence_dir, stage, *, base, container=None, timeout=CHECK_TIMEOUT, run=command):
     """Run each check in order and record command, exit code and the exact commit/content it ran on.
 
-    Stops at the first failing check; the records of what ran are returned either way.
+    Stops at the first failing check; the records of what ran are returned either way. A check
+    that passes but changes HEAD, the index or the working tree is refused: its result would
+    not describe the recorded tree.
     """
-    candidate_tree = command(['git', '-C', str(tree), 'write-tree']).stdout.strip()
+    before = candidate_state(tree)
+    candidate_tree = before[1].strip()
     records = []
     for index, check in enumerate(checks, 1):
         argv = check_argv(check)
@@ -201,6 +205,9 @@ def run_checks(tree, checks, evidence_dir, stage, *, base, container=None, timeo
                         'tree': candidate_tree, 'container': container})
         if done.returncode:
             break
+        if candidate_state(tree) != before:
+            raise LaunchError(f'`{check}` changed tracked files or the index, or left untracked files that are not '
+                              f'ignored; its result was discarded. See {log}.')
     return records
 
 
@@ -384,6 +391,12 @@ def status_snapshot(tree):
     return command(['git', '-C', str(tree), 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames']).stdout
 
 
+def candidate_state(tree):
+    """HEAD, the exact index tree and the working tree's differences from them."""
+    git = ['git', '-C', str(tree)]
+    return (command(git + ['rev-parse', 'HEAD']).stdout, command(git + ['write-tree']).stdout, status_snapshot(tree))
+
+
 def tests_changed(paths):
     return sorted(p for p in paths if TEST_PATH.search(p))
 
@@ -419,12 +432,9 @@ def implement_candidate(target, cp, job, tree, intent, source, route, *, resume=
     git = ['git', '-C', str(tree), '-c', 'core.hooksPath=/dev/null']
     command(git + ['add', '-A', '--', *paths])
     command(git + ['diff', '--cached', '--check', cp['base'], '--'])
-    before = status_snapshot(tree)
     records = run_checks(tree, cp['checks'], job, 'candidate', base=cp['base'], container=cp.get('container'))
     (job / 'checks.json').write_text(json.dumps(records, indent=2) + '\n', encoding='utf-8')
     require_passed(records, cp['checks'], 'candidate')
-    if status_snapshot(tree) != before:
-        raise LaunchError('The repository checks changed tracked files or left untracked files that are not ignored.')
     # The worktree is ours: drop only the ignored build outputs the checks wrote, so cleanup later sees a clean tree.
     command(git + ['clean', '-ffdqX'])
     diff_args = git + ['diff', '--cached', '--no-ext-diff', '--no-textconv', cp['base'], '--']
@@ -456,7 +466,20 @@ def implement_candidate(target, cp, job, tree, intent, source, route, *, resume=
 
 # Recovery of an interrupted run.
 
-def saved_checkpoints(repos):
+OLDER_RUN = ('was made by an older launcher that recorded no repository checks; this version cannot resume or '
+             'publish it. Finish it with a checkout of that launcher. Its worktree and record were left unchanged.')
+
+
+def made_by_older_launcher(checkpoint):
+    """Earlier checkpoints name Go packages and a red test, and no worktree or check list."""
+    try:
+        cp = json.loads(checkpoint.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False  # Unreadable is not older: validation rejects it.
+    return isinstance(cp, dict) and 'test_sha256' in cp and 'checks' not in cp
+
+
+def saved_checkpoints(repos, *, older=False):
     jobs = sdlc_home() / 'worktrees'
     for job in sorted(jobs.glob('*')):
         match = JOB_NAME.fullmatch(job.name)
@@ -465,7 +488,7 @@ def saved_checkpoints(repos):
                 or checkpoint.is_symlink() or (job / 'result.json').exists()):
             continue
         alias, number = match.groups()
-        if alias in repos:
+        if alias in repos and made_by_older_launcher(checkpoint) == older:
             yield alias, int(number), job
 
 
@@ -478,11 +501,17 @@ def list_resumable(repos=None):
             by_target[url] = None  # Do not offer an ambiguous recovery.
         else:
             by_target[url] = {'url': url, 'repo': repos[alias].repo, 'number': number, 'branch': f'sdlc/{job.name}'}
+    for _, _, job in saved_checkpoints(repos, older=True):
+        print(f'Not resumable: the run in {job} {OLDER_RUN}')
     return {'items': [item for item in by_target.values() if item is not None]}
 
 
 def find_checkpoint(target, repos):
     matches = [job for alias, number, job in saved_checkpoints(repos) if (alias, number) == (target.alias, target.number)]
+    if not matches:
+        for alias, number, job in saved_checkpoints(repos, older=True):
+            if (alias, number) == (target.alias, target.number):
+                raise LaunchError(f'The run in {job} {OLDER_RUN}')
     if len(matches) != 1:
         raise LaunchError('Expected one unfinished implementation checkpoint for this issue. No new worktree was created.')
     return matches[0]
@@ -596,8 +625,6 @@ def launch(value, *, resume=False, check_only=False, container=None, repos=None)
             fresh = True
             baseline = run_checks(tree, checks, job, 'baseline', base=base, container=image)
             require_passed(baseline, checks, 'baseline')
-            if changed_paths(tree):
-                raise LaunchError('The repository checks left untracked files that are not ignored on the base commit.')
             command(['git', '-C', str(tree), 'clean', '-ffdqX'])
             cp = {'url': target.url, 'base': base, 'branch': branch, 'worktree': str(tree), 'plan': plan,
                   'read': read, 'write': write, 'instructions': instruction_paths, 'checks': checks,

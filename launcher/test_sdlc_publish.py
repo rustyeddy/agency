@@ -41,8 +41,9 @@ class PublishTests(unittest.TestCase):
         (self.tree / 'README').write_text('reviewed\n')
         git(self.tree, 'add', 'README')
         diff = subprocess.check_output(['git', '-C', str(self.tree), 'diff', '--cached', '--no-ext-diff', '--no-textconv', self.base, '--'])
-        self.checks = ({'command': 'make check', 'exit_code': 0, 'log': 'candidate-check-1.log', 'base_sha': self.base},)
-        self.evidence = Evidence(self.tree, self.branch, self.base, sha256(diff).hexdigest(), 'NO BLOCKERS', self.checks)
+        self.checks = ({'command': 'make check', 'exit_code': 0, 'log': 'candidate-check-1.log', 'base_sha': self.base,
+                        'tree': git(self.tree, 'write-tree')},)
+        self.evidence = Evidence(self.tree, self.branch, self.base, sha256(diff).hexdigest(), 'NO BLOCKERS', self.checks, ('make check',))
         self.target = SimpleNamespace(url='https://github.com/owner/example/issues/73', repo='owner/example', number=73, title='Test issue')
         self.writes = []
         self.pr = None
@@ -87,7 +88,9 @@ class PublishTests(unittest.TestCase):
         for evidence, confirmation in ((self.evidence, 'a' * 64), (replace(self.evidence, verdict='BLOCKED'), self.evidence.digest),
                                        (replace(self.evidence, checks=failed), self.evidence.digest),
                                        (replace(self.evidence, checks=other_base), self.evidence.digest),
-                                       (replace(self.evidence, checks=()), self.evidence.digest)):
+                                       (replace(self.evidence, checks=()), self.evidence.digest),
+                                       # A required command that never ran.
+                                       (replace(self.evidence, required=('make check', 'make lint')), self.evidence.digest)):
             with self.assertRaises(LaunchError):
                 publish(self.target, evidence, confirmation, gh=self.gh)
         (self.tree / 'README').write_text('not reviewed\n')
@@ -96,6 +99,15 @@ class PublishTests(unittest.TestCase):
             publish(self.target, self.evidence, self.evidence.digest, gh=self.gh)
         self.assertEqual(self.base, git(self.tree, 'rev-parse', 'HEAD'))
         self.assertEqual(self.remote_head(), '')
+        self.assertEqual(self.writes, [])
+
+    def test_checks_recorded_on_another_tree_refuse_publication(self):
+        for tree in (git(self.tree, 'rev-parse', self.base + '^{tree}'), None):
+            stale = replace(self.evidence, checks=({**self.checks[0], 'tree': tree},))
+            for confirmation in (None, self.evidence.digest):
+                with self.subTest(tree=tree, apply=bool(confirmation)), self.assertRaisesRegex(LaunchError, 'reviewed tree'):
+                    publish(self.target, stale, confirmation, gh=self.gh)
+        self.assertEqual(self.base, git(self.tree, 'rev-parse', 'HEAD'))
         self.assertEqual(self.writes, [])
 
     def test_changed_remote_base_refuses_publication(self):
@@ -117,7 +129,11 @@ class LoadEvidenceTests(unittest.TestCase):
         self.checkout = root / 'src' / 'example'
         self.checkout.mkdir(parents=True)
         git(self.checkout, 'init', '-q', '-b', 'main')
-        git(self.checkout, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'base')
+        (self.checkout / '.agency.json').write_text(json.dumps(
+            {'version': 1, 'default_branch': 'main', 'checks': ['npm test']}))
+        git(self.checkout, 'add', '-A')
+        git(self.checkout, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false',
+            'commit', '-q', '-m', 'base')
         git(self.checkout, 'remote', 'add', 'origin', 'https://github.com/owner/example')
         self.base = git(self.checkout, 'rev-parse', 'HEAD')
         self.home = root / 'state'
@@ -152,3 +168,15 @@ class LoadEvidenceTests(unittest.TestCase):
         (self.job / 'candidate-check-1.log').unlink()
         with self.assertRaisesRegex(LaunchError, 'logs are missing'):
             self.load()
+
+    def test_required_checks_come_from_the_base_commit(self):
+        self.result['checks'][0]['command'] = 'true'
+        self.assertFalse(self.load().checks_passed)
+
+    def test_a_result_from_an_older_launcher_is_identified(self):
+        del self.result['checks']
+        self.result['worktree'] = str(self.job / 'tree')
+        git(self.checkout, 'worktree', 'move', str(self.tree), str(self.job / 'tree'))
+        with self.assertRaisesRegex(LaunchError, 'older launcher'):
+            self.load()
+

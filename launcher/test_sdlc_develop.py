@@ -1,3 +1,4 @@
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -293,12 +294,54 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(LaunchError, 'changed tracked files'):
             self.develop({'app.py': 'answer = 42\n'})
 
+    def test_checks_may_not_restage_a_different_candidate(self):
+        # Status stays "M  app.py" throughout, so only the index tree shows the change.
+        restage = (f'{PY} -c "import pathlib,subprocess; p = pathlib.Path(\'app.py\'); assert \'42\' in p.read_text(); '
+                   'p.write_text(\'answer = 7\\n\'); subprocess.check_call([\'git\', \'add\', \'app.py\'])"')
+        self.cp['checks'] = [restage]
+        with self.assertRaisesRegex(LaunchError, 'changed tracked files'):
+            self.develop({'app.py': 'answer = 42\n'})
+        self.review.assert_not_called()
+
     def test_ignored_build_outputs_are_removed_so_cleanup_sees_a_clean_tree(self):
         builder = f'{PY} -c "import pathlib; pathlib.Path(\'build\').mkdir(); pathlib.Path(\'build/out\').write_text(\'x\')"'
         self.cp['checks'] = [builder]
         self.develop({'app.py': 'answer = 42\n'})
         self.assertFalse((self.tree / 'build').exists())
         self.assertEqual(git(self.tree, 'status', '--porcelain', '--ignored', '--untracked-files=all'), 'M  app.py')
+
+
+class LegacyCheckpointTests(unittest.TestCase):
+    """Records from the launcher before repository checks are reported, never resumed or altered."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        env = patch.dict('os.environ', {'SDLC_HOME': str(home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.job = home / 'worktrees/example-5-abcdefabcdef'
+        (self.job / 'tree').mkdir(parents=True)
+        self.saved = json.dumps({'url': 'https://github.com/owner/example/issues/5', 'base': 'a' * 40,
+                                 'packages': ['./x'], 'path': 'x/x_test.go', 'test': 'TestX', 'test_sha256': 'b' * 64,
+                                 'claude_session': '00000000-0000-4000-8000-000000000001'})
+        (self.job / 'checkpoint.json').write_text(self.saved)
+        self.repos = parse_repos(json.dumps({'version': 1, 'repos': [
+            {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/src/example'}]}))
+        self.target = SimpleNamespace(alias='example', number=5)
+
+    def test_is_not_listed_as_resumable_and_the_operator_is_told_why(self):
+        with patch('sys.stdout', new_callable=StringIO) as out:
+            self.assertEqual(d.list_resumable(self.repos), {'items': []})
+        self.assertIn('older launcher', out.getvalue())
+        self.assertIn(str(self.job), out.getvalue())
+
+    def test_resume_directs_to_the_older_launcher_and_preserves_the_run(self):
+        with self.assertRaisesRegex(LaunchError, 'older launcher'):
+            d.recover(self.target, {}, self.repos, check_only=True)
+        self.assertEqual((self.job / 'checkpoint.json').read_text(), self.saved)
+        self.assertEqual(sorted(p.name for p in self.job.iterdir()), ['checkpoint.json', 'tree'])
 
 
 class DeveloperCallTests(unittest.TestCase):

@@ -96,15 +96,21 @@ these scripts; the skills in `skills/sdlc-*` are the operating procedures.
   shell; put pipelines in a Makefile target. The launcher, not the model, runs
   them on the base before any change and on the candidate. For each check it
   records the command, exit code, base commit, index tree and log. Checks get
-  the operator environment minus variables that look like credentials. They
-  must not change tracked files or leave untracked files that are not ignored.
-  Ignored build outputs are removed afterwards so the worktree stays clean for
-  cleanup.
-- **Container: off by default.** Checks run directly in the worktree, so
-  candidate code runs as you, with your network access. To run them offline in
-  Podman instead, pass `--container IMAGE` or set `container` for the
-  repository in the map. `--no-container` overrides the map. Podman is only
-  needed when opted in.
+  the operator environment minus variables that look like credentials. After
+  each check, HEAD, the index tree and the working tree must be as they were: a
+  check that changes or restages tracked files, commits, or leaves untracked
+  files that are not ignored stops the run. Ignored build outputs are removed
+  afterwards so the worktree stays clean for cleanup.
+- **Container: off by default.** A worktree separates git state; it is **not a
+  security boundary**. Checks run candidate code, before any independent review,
+  as you: it can use your network and read or change any file you can, including
+  saved `gh`, SSH and cloud credentials (so it can have GitHub write access),
+  your original checkout and the run records under `$SDLC_HOME`. Removing
+  credential variables from the environment does not prevent this. Develop
+  repositories and issues directly only if you trust them that far. To run the
+  checks offline in Podman with only the worktree writable, pass
+  `--container IMAGE` or set `container` for the repository in the map.
+  `--no-container` overrides the map. Podman is only needed when opted in.
 - **Scope.** A tool-free planner picks up to 64 files to read and up to 32
   paths the developer may write, all from the pinned file list. Agency rejects
   any write outside that scope, under `.git`, or through a symlink. The overall
@@ -114,7 +120,13 @@ these scripts; the skills in `skills/sdlc-*` are the operating procedures.
   change, so no red gate is enforced. The changed test files are reported to
   the reviewer and in the result.
 - Develop never commits, pushes or opens a PR. `sdlc_publish.py` does that
-  after review, and only with an explicit digest.
+  after review, and only with an explicit digest. Publish and finalize require
+  every check the base commit names to have passed, in order, on the exact tree
+  being published or merged.
+- **Older runs.** Checkpoints and results saved by the earlier Go-only launcher
+  recorded no repository checks. They are not offered for resume, and resume,
+  publish and finalize refuse them without changing their worktrees or records.
+  Finish them with a checkout of that launcher (commit `c7385c8`).
 
 ## Checks
 
