@@ -54,7 +54,9 @@ runtime and has no authentication, so keep it on a loopback address.
 
 `resolve` confirms one issue or pull request and prints it as JSON. It takes a
 shortcut from the operator's [repository map](launcher/README.md#repository-map)
-(`example 72`, `example pr 72`) or an exact GitHub URL. It is read-only.
+(`example 72`, `example pr 72`) or an exact GitHub URL. It is read-only. The
+checkout's only `origin` must be an HTTPS or SSH URL of that repository, and its
+path in the map must not contain `..`.
 
 ### OpenRouter
 

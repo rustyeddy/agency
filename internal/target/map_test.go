@@ -75,6 +75,9 @@ func TestDecodeMapIsStrict(t *testing.T) {
 		"another host":              {list(one("a", "https://example.invalid/o/a", "/a")), "github must"},
 		"dots in the repository":    {list(one("a", "o/a..b", "/a")), "github must"},
 		"relative checkout":         {list(one("a", "o/a", "src/a")), "checkout must be absolute"},
+		"dot-dot in a checkout":     {list(one("a", "o/a", "/work/link/../a")), `checkout must not contain ".."`},
+		"dot-dot after ~":           {list(one("a", "o/a", "~/link/../a")), `checkout must not contain ".."`},
+		"a checkout ending in ..":   {list(one("a", "o/a", "/work/a/..")), `checkout must not contain ".."`},
 		"another user's home":       {list(one("a", "o/a", "~other/a")), "checkout must be absolute"},
 		"empty checkout":            {list(one("a", "o/a", " ")), "directory path"},
 		"checkout not a string":     {list(`{"shortcut":"a","github":"o/a","checkout":1}`), "directory path"},
@@ -117,5 +120,36 @@ func TestLoadMap(t *testing.T) {
 		if err != nil || m.Repos[0].Shortcut != want || m.Repos[0].Checkout != filepath.Join(home, "a") {
 			t.Errorf("%s=%q: %+v %v", MapEnv, env, m, err)
 		}
+	}
+}
+
+// The system follows a symlink before the ".." after it, so cleaning such a path
+// as text would name another directory: here root/checkout, not the operator's
+// root/other/checkout.
+func TestDotDotAfterASymlinkIsNotCleanedAway(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"checkout", "other/checkout", "other/child"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(root, "other", "child"), filepath.Join(root, "link")); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	m, err := DecodeMap([]byte(list(one("a", "o/a", root+"/link/../checkout"))), "repos.json", "")
+	if err == nil {
+		t.Errorf("the checkout was taken as %s", m.Repos[0].Checkout)
+	}
+
+	// A map named with ~ is read from where the system says it is.
+	for path, shortcut := range map[string]string{"repos.json": "wrong", "other/repos.json": "right"} {
+		if err := os.WriteFile(filepath.Join(root, path), []byte(list(one(shortcut, "o/a", "/a"))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", root)
+	t.Setenv(MapEnv, "~/link/../repos.json")
+	if m, err := LoadMap(); err != nil || m.Repos[0].Shortcut != "right" {
+		t.Errorf("map = %+v, %v; want other/repos.json", m, err)
 	}
 }

@@ -67,14 +67,23 @@ func Open(ctx context.Context, path string) (*Repo, error) {
 	return r, nil
 }
 
-// OnlyOrigin fails unless want (host/owner/repo) is the checkout's only origin URL.
+// originURL matches the transports GitHub serves, HTTPS and SSH, and captures
+// the path as it is written. A user, password and port are allowed.
+var originURL = regexp.MustCompile(`^(?:(?:https|ssh)://(?:[^/?#\\\s]*@)?[^/?#@:\\\s]+(?::[0-9]+)?/|(?:[^@/:\s]+@)?[^@/:\s]+:)([^?#]+)$`)
+
+// OnlyOrigin fails unless the checkout's only origin URL is an HTTPS or SSH URL
+// of want (host/owner/repo), with nothing added to its path but .git. Git's own
+// transport and path are checked, which NormalizeRemote drops.
 func (r *Repo) OnlyOrigin(ctx context.Context, want string) error {
 	out, err := r.git(ctx, "remote", "get-url", "--all", "origin")
 	if err != nil {
 		return err
 	}
-	if r.Remote != want || strings.Contains(out, "\n") {
-		return fmt.Errorf("the local origin must be exactly %s", want)
+	// The URL itself may hold a credential, so it is never part of the message.
+	_, path, _ := strings.Cut(want, "/")
+	m := originURL.FindStringSubmatch(out)
+	if r.Remote != want || m == nil || strings.TrimSuffix(m[1], ".git") != path {
+		return fmt.Errorf("the local origin must be exactly %s, as one HTTPS or SSH URL", want)
 	}
 	return nil
 }

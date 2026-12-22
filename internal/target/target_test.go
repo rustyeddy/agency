@@ -142,6 +142,23 @@ func TestResolveRefusesWhatGitHubDoesNotConfirm(t *testing.T) {
 	}
 }
 
+func TestResolveAcceptsGitHubOrigins(t *testing.T) {
+	for _, origin := range []string{
+		"https://github.com/owner/example",
+		"https://github.com/owner/example.git",
+		"https://someone:hidden@github.com:443/owner/example.git",
+		"git@github.com:owner/example.git",
+		"github.com:owner/example",
+		"ssh://git@github.com/owner/example.git",
+		"ssh://git@github.com:22/owner/example",
+	} {
+		dir, _ := clone(t, record("issues", "open", ""), origin)
+		if _, err := Resolve(context.Background(), ref(dir, "")); err != nil {
+			t.Errorf("%s: %v", origin, err)
+		}
+	}
+}
+
 func TestResolveStopsBeforeGitHubForTheWrongCheckout(t *testing.T) {
 	const right = "https://github.com/owner/example.git"
 	for name, tc := range map[string]struct {
@@ -152,6 +169,14 @@ func TestResolveStopsBeforeGitHubForTheWrongCheckout(t *testing.T) {
 		"another repository":     {[]string{"https://github.com/someone/other"}, "", "must be exactly github.com/owner/example"},
 		"another host":           {[]string{"https://example.com/owner/example"}, "", "must be exactly"},
 		"a second origin URL":    {[]string{right, "https://github.com/someone/other"}, "", "must be exactly"},
+		"a file URL":             {[]string{"file://github.com/owner/example"}, "", "must be exactly"},
+		"an FTP URL":             {[]string{"ftp://github.com/owner/example"}, "", "must be exactly"},
+		"plain HTTP":             {[]string{"http://github.com/owner/example"}, "", "must be exactly"},
+		"a query":                {[]string{"https://github.com/owner/example?different=1"}, "", "must be exactly"},
+		"an empty query":         {[]string{"https://github.com/owner/example.git?"}, "", "must be exactly"},
+		"a fragment":             {[]string{"ssh://git@github.com/owner/example#other"}, "", "must be exactly"},
+		"an escaped separator":   {[]string{"https://github.com/owner%2Fexample"}, "", "must be exactly"},
+		"a longer path":          {[]string{"git@github.com:/owner/example/"}, "", "must be exactly"},
 		"below the checkout top": {[]string{right}, "sub", "not the top of its checkout"},
 		"a missing directory":    {[]string{right}, "missing", "checkout of example"},
 	} {

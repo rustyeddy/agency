@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -69,7 +70,7 @@ func MapPath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "agency", "repos.json"), nil
+	return expandHome("~/.config/agency/repos.json", home), nil
 }
 
 // LoadMap reads the operator's repository map.
@@ -148,6 +149,11 @@ func decodeRepo(data []byte, home string) (Repo, error) {
 	if r.Checkout = expandHome(checkout, home); !filepath.IsAbs(r.Checkout) {
 		return r, errors.New("checkout must be absolute or start with ~/")
 	}
+	// Cleaning a path as text drops a ".." together with what precedes it, but
+	// the system follows a symlink there first: they can be different clones.
+	if slices.Contains(strings.Split(filepath.ToSlash(r.Checkout), "/"), "..") {
+		return r, errors.New(`checkout must not contain ".."`)
+	}
 	r.Checkout = filepath.Clean(r.Checkout)
 	if raw, ok := row["container"]; ok && string(raw) != "null" {
 		if json.Unmarshal(raw, &r.Container) != nil || !imageName.MatchString(r.Container) {
@@ -193,7 +199,8 @@ func (m Map) Lookup(shortcut string) (Repo, error) {
 
 func expandHome(p, home string) string {
 	if home != "" && (p == "~" || strings.HasPrefix(p, "~/")) {
-		return filepath.Join(home, p[1:])
+		// Not filepath.Join, which would clean away a "..": see decodeRepo.
+		return strings.TrimSuffix(home, "/") + p[1:]
 	}
 	return p
 }
