@@ -130,7 +130,7 @@
     },
     {
       "id": "pr-checks",
-      "description": "Print the CI checks of the pull request under review as JSON (name, state, bucket, link). They describe the head right now, which may not be the pinned head.",
+      "description": "Print the CI checks of the pull request under review as JSON (name, state, bucket, link). They describe the head right now, which may not be the pinned head. A pull request with no checks reads as 'no checks reported on the '<branch>' branch': that is a valid answer, not a failed read.",
       "command": {
         "read_only": true,
         "executable": "gh",
@@ -175,7 +175,7 @@
     },
     {
       "id": "repo-file",
-      "description": "Print a file as it is at one commit: the object is <full commit SHA>:<path>, for example the pinned head or base commit. Reads the stored file, never the working tree; a symlink prints its target text and is not followed. If stdout_truncated is true the file is incomplete.",
+      "description": "Print a file as it is at one commit: the object is <full commit SHA>:<path>, for example the pinned head or base commit. Reads the stored file, never the working tree; a symlink prints its target text and is not followed. If stdout_truncated is true the file is incomplete. A path that does not exist at the commit reads as 'path '<path>' does not exist at commit <SHA>': that is a valid answer, not a failed read.",
       "command": {
         "read_only": true,
         "executable": "git",
@@ -202,7 +202,7 @@
     },
     {
       "id": "repo-tree",
-      "description": "List one directory (or, with recursive, everything below it) at one commit with mode, type, object and size: <full commit SHA> for the root, or <full commit SHA>:<directory>. Mode 120000 is a symlink.",
+      "description": "List one directory (or, with recursive, everything below it) at one commit with mode, type, object and size: <full commit SHA> for the root, or <full commit SHA>:<directory>. Mode 120000 is a symlink. A directory that does not exist at the commit reads as 'path '<path>' does not exist at commit <SHA>': that is a valid answer, not a failed read.",
       "command": {
         "read_only": true,
         "executable": "git",
