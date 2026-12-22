@@ -81,7 +81,7 @@ func Prepare(ctx context.Context, o Options) (*Session, error) {
 	}
 	if o.Resolve {
 		if s.gh, err = exec.LookPath("gh"); err != nil {
-			return nil, errors.New("gh is required to read GitHub: install it and run `gh auth login`")
+			return nil, errNoGH
 		}
 	}
 	if o.PR != 0 && o.Resolve {
@@ -148,12 +148,29 @@ func (s *Session) objective(files map[string]string, note string) string {
 	return b.String()
 }
 
+// toolEnv is the fixed environment of a tool that runs in this repository:
+// everything but LC_ALL and PATH, which the tool declaration decides.
+func (r *Repo) toolEnv() []string {
+	return append(gitEnv()[2:],
+		"GH_REPO="+r.Remote, "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat", "NO_COLOR=1")
+}
+
+// ghEnv is the environment of a gh process this program starts itself.
+func (r *Repo) ghEnv() []string {
+	env := append(gitEnv()[:2:2], r.toolEnv()...)
+	for _, n := range GHEnv {
+		if v, ok := os.LookupEnv(n); ok {
+			env = append(env, n+"="+v)
+		}
+	}
+	return env
+}
+
 // ToolRepo is what tool.BuildIn needs for tools that declare in_repo. The
 // variables listed by a tool's own env (PATH, HOME, GH_CONFIG_DIR and so on)
 // are added first; the entries here come last and win.
 func (s *Session) ToolRepo() *tool.Repo {
-	env := append(gitEnv()[2:], // Everything but LC_ALL and PATH, which the tool declaration decides.
-		"GH_REPO="+s.Repo.Remote, "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat", "NO_COLOR=1")
+	env := s.Repo.toolEnv()
 	vars := map[string]string{"base": s.Base, "head": s.Head}
 	if s.PR != 0 {
 		vars["pr"] = fmt.Sprint(s.PR)
@@ -411,13 +428,7 @@ type prInfo struct {
 // find that login: PATH, HOME, GH_CONFIG_DIR and XDG_CONFIG_HOME.
 func (s *Session) readPR(ctx context.Context) (prInfo, error) {
 	var p prInfo
-	env := append(gitEnv(), s.ToolRepo().Env...)
-	for _, n := range GHEnv {
-		if v, ok := os.LookupEnv(n); ok {
-			env = append(env, n+"="+v)
-		}
-	}
-	out, err := run(ctx, s.Repo.Root, s.gh, env, "pr", "view", fmt.Sprint(s.PR), "--json", "baseRefName,headRefOid,state")
+	out, err := run(ctx, s.Repo.Root, s.gh, s.Repo.ghEnv(), "pr", "view", fmt.Sprint(s.PR), "--json", "baseRefName,headRefOid,state")
 	if err != nil {
 		return p, fmt.Errorf("read pull request #%d: %w", s.PR, err)
 	}

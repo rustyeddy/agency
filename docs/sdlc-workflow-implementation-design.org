@@ -9,6 +9,15 @@
 :STATUS: Draft for review
 :END:
 
+*** Decision, 2026-12-22: port the launcher, no separate service
+The Python launcher is replaced by Go code inside the existing =agency= module, one command at a time: targets, develop, publish, finalize and cleanup, then the Hermes panel (rustyeddy/agency#33). Each Python script is removed only after its Go version has worked on real issues and the removal is agreed.
+
+Where this document differs, the decision wins:
+- No =sdlcd= service, =sdlcctl= command, SQLite database, outbox or webhooks for now. The operator runs =agency= commands; run records stay in files, as in the launcher and the journal.
+- The package layout, persistence and milestone sections below are kept as background, not as a plan.
+- The state definitions, phase contracts, gates and acceptance tests remain the reference for behavior.
+- Checks run in a container, or on the host only for repositories the operator trusts in the repository map.
+
 This document translates =sdlc-workflow.md= into an implementable design. It is a proposal, not a record of decisions already made.
 
 ** Goals
@@ -28,12 +37,12 @@ This document translates =sdlc-workflow.md= into an implementable design. It is 
 ** Assumptions and proposed defaults
 | Concern | Initial choice | Status |
 |---------+----------------+--------|
-| Implementation | Go service with CLI | Proposed |
+| Implementation | Commands in the existing =agency= program | Decided 2026-12-22 |
 | VCS / issue tracker | GitHub | Given |
-| State storage | SQLite, transactional | Proposed |
-| GitHub integration | Webhooks plus periodic reconciliation | Proposed |
+| State storage | Files, as today; SQLite only if needed later | Decided 2026-12-22 |
+| GitHub integration | Reads and writes through =gh= when a command runs | Decided 2026-12-22 |
 | Agent execution | Pluggable subprocess adapters | Proposed |
-| Workspaces | Per-issue Git worktree; optional container | Proposed |
+| Workspaces | Per-issue Git worktree; container optional | Decided 2026-12-21 |
 | CI | GitHub Actions and required checks | Proposed |
 | Human gates | Approval for complex plans and merges initially | Proposed |
 | Release | Separate, opt-in workflow | Proposed |
@@ -338,7 +347,7 @@ Parallel issues, richer model routing, merge queues, releases, and operational t
 - [ ] Which CI checks and test coverage requirements are mandatory?
 - [ ] Where will artifacts and secrets live, and what retention periods apply?
 - [ ] What cost/time budgets and escalation thresholds are appropriate?
-- [ ] Is the first deployment local-only or a persistent server process?
+- [X] Is the first deployment local-only or a persistent server process? Local commands only (2026-12-22).
 - [ ] Which actions, if any, may target tester VMs and under what explicit authorization?
 
 * Design Summary

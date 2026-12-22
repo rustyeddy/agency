@@ -127,7 +127,7 @@ conservative `INCOMPLETE` rule.
 ## What reaches `gh`
 
 Only the operator's existing `gh` login is used. Every `gh` process (the tools,
-and the program's own pull request reads) gets exactly: `LC_ALL=C`; the fixed
+and the program's own reads of pull requests and `agency resolve` targets) gets exactly: `LC_ALL=C`; the fixed
 git and gh settings above (`GH_REPO`, `GH_PROMPT_DISABLED`,
 `GH_NO_UPDATE_NOTIFIER`, `GH_PAGER`, `NO_COLOR`); and `PATH`, `HOME`,
 `GH_CONFIG_DIR` and `XDG_CONFIG_HOME` from the operator's environment, so `gh`

@@ -67,6 +67,39 @@ func Open(ctx context.Context, path string) (*Repo, error) {
 	return r, nil
 }
 
+// originURL matches the transports GitHub serves, HTTPS and SSH, and captures
+// the path as it is written. A user, password and port are allowed.
+var originURL = regexp.MustCompile(`^(?:(?:https|ssh)://(?:[^/?#\\\s]*@)?[^/?#@:\\\s]+(?::[0-9]+)?/|(?:[^@/:\s]+@)?[^@/:\s]+:)([^?#]+)$`)
+
+// OnlyOrigin fails unless the checkout's only origin URL is an HTTPS or SSH URL
+// of want (host/owner/repo), with nothing added to its path but .git. Git's own
+// transport and path are checked, which NormalizeRemote drops.
+func (r *Repo) OnlyOrigin(ctx context.Context, want string) error {
+	out, err := r.git(ctx, "remote", "get-url", "--all", "origin")
+	if err != nil {
+		return err
+	}
+	// The URL itself may hold a credential, so it is never part of the message.
+	_, path, _ := strings.Cut(want, "/")
+	m := originURL.FindStringSubmatch(out)
+	if r.Remote != want || m == nil || strings.TrimSuffix(m[1], ".git") != path {
+		return fmt.Errorf("the local origin must be exactly %s, as one HTTPS or SSH URL", want)
+	}
+	return nil
+}
+
+// GitHub runs gh for a read, with the operator's login and the fixed environment
+// every other process gets, and returns its output.
+func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
+	gh, err := exec.LookPath("gh")
+	if err != nil {
+		return "", errNoGH
+	}
+	return run(ctx, r.Root, gh, r.ghEnv(), args...)
+}
+
+var errNoGH = errors.New("gh is required to read GitHub: install it and run `gh auth login`")
+
 // refusePartialClone fails for a partial clone. There a missing object makes
 // git fetch it from the promisor remote, writing to the checkout and running
 // transport programs; GIT_NO_LAZY_FETCH stops that only from git 2.44 on.
