@@ -96,6 +96,30 @@ Why they stay read-only and inside the repository:
 - `gh` is pinned to the target with `GH_REPO` (so it reads no repository
   configuration to choose one) and runs the same fixed environment.
 
+## Clean negative answers
+
+Two command failures are answers about the target, not missing evidence, and
+the session turns them into successful reads so they never count as failed
+ones:
+
+- A `repo-file` or `repo-tree` read of a path that does not exist at the
+  commit. Git exits 128 for that, but its message is identical when the
+  *commit* does not exist, so the session believes "the path is absent" only
+  after checking that the commit is in the checkout. The model then sees
+  `path '<path>' does not exist at commit <sha>` as the read's output. A bad
+  object name, a bad commit, a timeout or any other git error still counts as
+  a failed read.
+- `pr-checks` on a pull request with no CI checks. `gh pr checks` exits 1 and
+  says `no checks reported on the '<branch>' branch` (nothing on stdout); that
+  exact outcome — exit 1, empty stdout, those words — becomes a successful
+  read carrying the same message. Any other gh failure (authentication,
+  network, an unknown pull request, the same words with a different exit
+  code) still counts as a failed read.
+
+So a review that reads the whole diff, probes a path that is absent and finds
+no CI can still be `NO BLOCKERS`; reads that truly failed keep the
+conservative `INCOMPLETE` rule.
+
 ## What reaches `gh`
 
 Only the operator's existing `gh` login is used. Every `gh` process (the tools,
@@ -134,7 +158,8 @@ is needed first). After the run the program judges it again, and records the
   incomplete), if a read ran and failed and was not later repeated successfully
   with the same arguments, if the diff was never read, or if the head could not
   be checked again. A call refused for invalid arguments asked for nothing and
-  does not count. Missing evidence is never `NO BLOCKERS`.
+  does not count. The clean negative answers above are successful reads, not
+  failed ones. Missing evidence is never `NO BLOCKERS`.
 - The journal's run record holds the task: repository, base branch and commit,
   pinned head, settings and instructions.
 

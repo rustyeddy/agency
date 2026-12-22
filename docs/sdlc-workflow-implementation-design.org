@@ -1,0 +1,345 @@
+#+TITLE: Agentic SDLC Workflow - Implementation Design
+#+SUBTITLE: Go Orchestrator, GitHub Integration, and Agent Execution Contracts
+#+AUTHOR: Rusty Eddy
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never-export
+
+* Status and Scope
+:PROPERTIES:
+:STATUS: Draft for review
+:END:
+
+This document translates =sdlc-workflow.md= into an implementable design. It is a proposal, not a record of decisions already made.
+
+** Goals
+- Coordinate issue intake, planning, development, validation, review, merge, and completion using a durable state machine.
+- Run interchangeable agents and models for each logical role; optimize verified correctness first, then cost and latency.
+- Use GitHub as the source of truth for issues, pull requests, commits, approvals, and checks.
+- Preserve evidence, recover from interruption, and require explicit authorization for consequential actions.
+- Start with a single repository and one active issue; support parallel execution later.
+
+** Non-goals for the first increment
+- Building a general-purpose autonomous software engineer.
+- Automatically deploying to production or modifying the developer host.
+- Multi-repository dependency orchestration, distributed scheduling, or adaptive model selection.
+- Replacing GitHub branch protection or CI with an LLM judgment.
+- Automatically tagging or releasing every merged PR.
+
+** Assumptions and proposed defaults
+| Concern | Initial choice | Status |
+|---------+----------------+--------|
+| Implementation | Go service with CLI | Proposed |
+| VCS / issue tracker | GitHub | Given |
+| State storage | SQLite, transactional | Proposed |
+| GitHub integration | Webhooks plus periodic reconciliation | Proposed |
+| Agent execution | Pluggable subprocess adapters | Proposed |
+| Workspaces | Per-issue Git worktree; optional container | Proposed |
+| CI | GitHub Actions and required checks | Proposed |
+| Human gates | Approval for complex plans and merges initially | Proposed |
+| Release | Separate, opt-in workflow | Proposed |
+
+* System Architecture
+** Components
+- =github=: API client, webhook verification, issue/PR/check reconciliation, idempotent comments and labels.
+- =engine=: transition rules, persisted state, timers, retry limits, and recovery.
+- =scheduler=: selects the next eligible workflow and acquires a lease.
+- =router=: chooses role-specific agent adapter, model, and limits from configuration.
+- =runner=: executes agents, captures stdout/stderr, enforces timeout, validates results.
+- =workspace=: creates/removes worktrees and checks permitted filesystem/host targets.
+- =artifacts=: writes immutable run records, plans, logs, validation evidence, and checksums.
+- =policy=: authorization, approvals, budgets, allowed tools/targets, and branch rules.
+- =metrics=: emits per-invocation and per-workflow measurements.
+- =cli=: inspect, start, resume, pause, retry, approve, and diagnose workflows.
+
+The workflow engine must never infer completion solely from agent prose. It reconciles agent claims against Git state, GitHub API responses, and CI checks.
+
+** Suggested Go package layout
+#+begin_example
+cmd/sdlcd/                 # service and webhook receiver
+cmd/sdlcctl/               # operator CLI
+internal/engine/           # state transitions and guards
+internal/store/            # SQLite persistence and migrations
+internal/github/           # API, webhook ingestion, reconciliation
+internal/agents/           # runner interface and adapters
+internal/router/           # role/model policy
+internal/workspace/        # Git worktrees and isolation
+internal/policy/           # approvals and authorization
+internal/artifacts/        # run artifacts and provenance
+internal/metrics/          # structured events and counters
+configs/                   # example policies, no secrets
+migrations/                # schema changes
+#+end_example
+
+** Trust boundaries
+1. GitHub is authoritative for repository state, PR approval, and required checks.
+2. The orchestrator is authoritative for its execution history, leases, and transitions.
+3. Agents are untrusted task executors: their output is evidence to verify, not authorization.
+4. A worktree is not a security sandbox. For untrusted commands, use a container/VM with restricted mounts, credentials, network, and user privileges.
+5. The authorized target machine must be explicit. For tester work, the Fedora tester VM is a target only when specifically configured; the development workstation is never an implicit target.
+
+* Workflow State Machine
+** State definitions
+| State | Meaning | Normal next state |
+|-------+---------+-------------------|
+| READY | Issue accepted for orchestration | PLANNING |
+| PLANNING | Clarification and optional plan | DEVELOPING |
+| WAITING_INPUT | Issue creator must answer | PLANNING |
+| WAITING_APPROVAL | Plan or action requires human approval | Previous phase continuation |
+| DEVELOPING | Worktree, implementation, tests, PR | VALIDATING |
+| VALIDATING | Independent acceptance and regression checks | REVIEWING |
+| REVIEWING | Code, test, docs, and security review | PRE_MERGE |
+| PRE_MERGE | GitHub checks and merge authorization | MERGED |
+| MERGED | Merge confirmed; post-merge checks pending | VERIFYING_MAIN |
+| VERIFYING_MAIN | Check resulting target-branch commit | COMPLETED |
+| COMPLETED | Terminal success | None |
+| BLOCKED | Recoverable issue needs operator action | Resume previous phase |
+| FAILED | Retry policy exhausted or terminal failure | Manual recovery |
+| CANCELLED | Explicit operator cancellation | None |
+
+=WAITING_INPUT=, =WAITING_APPROVAL=, and =BLOCKED= retain a =resume_state= and reason. Release is an independent optional workflow, not an implicit transition from =COMPLETED=.
+
+** Transition rules and feedback
+| From | Event / guard | To |
+|------+---------------+----|
+| READY | Issue meets intake contract | PLANNING |
+| PLANNING | Missing requirements | WAITING_INPUT |
+| WAITING_INPUT | New answer recorded | PLANNING |
+| PLANNING | Plan requires approval | WAITING_APPROVAL |
+| WAITING_APPROVAL | Authorized approval received | Resume saved state |
+| PLANNING | Scope actionable, approvals satisfied | DEVELOPING |
+| DEVELOPING | PR exists, changes pushed, local evidence attached | VALIDATING |
+| VALIDATING | All required acceptance checks pass | REVIEWING |
+| VALIDATING | Blocking validation finding | DEVELOPING |
+| REVIEWING | Blocking review finding | DEVELOPING |
+| REVIEWING | Required review approvals satisfied | PRE_MERGE |
+| PRE_MERGE | Stale checks, conflict, or failed CI | DEVELOPING |
+| PRE_MERGE | Required checks, approvals, and policy pass; merge confirmed | MERGED |
+| MERGED | Target commit observed on main | VERIFYING_MAIN |
+| VERIFYING_MAIN | Post-merge checks pass | COMPLETED |
+| VERIFYING_MAIN | Checks fail | BLOCKED (recovery) |
+| Any nonterminal | Retryable failure within budget | Same state after backoff |
+| Any nonterminal | Human action required | BLOCKED |
+| Any nonterminal | Attempts exhausted | FAILED |
+
+Re-entry from =DEVELOPING= invalidates validation/review evidence tied to the old commit SHA. A change to the PR head must trigger re-evaluation of checks and approvals under repository policy.
+
+** Transition implementation
+Each transition executes inside a database transaction:
+1. Load workflow and current state/version.
+2. Confirm event is applicable and guards pass.
+3. Append an immutable transition event.
+4. Update state and increment version using compare-and-swap.
+5. Enqueue an outbox command for external side effects.
+
+A worker executes outbox commands and records completion. Retried commands must reconcile existing GitHub objects before creating new ones. Webhook delivery is at-least-once; deduplicate using delivery ID and resource identity.
+
+* Phase Contracts
+** Intake
+Input: GitHub issue number, repository, title, description, references, acceptance criteria.
+Output: validated issue snapshot and missing-information list.
+Gate: acceptance criteria are observable; unresolved ambiguity moves to =WAITING_INPUT=.
+
+** Planning
+Input: issue snapshot, =AGENTS.md=, relevant repository context.
+Output: plan artifact with scope, files/components, test strategy, risks, dependencies, and approval requirement.
+Gate: plan approved if policy requires it; simple issues may proceed without a separate plan.
+
+** Development
+Input: approved scope/plan, workspace location, allowed commands, limits.
+Output: branch, worktree, commit SHA, PR number, local test evidence, docs changes.
+Gate: PR head matches recorded commit; issue linked with =Closes #123= or =Refs #123= as appropriate.
+
+** Validation
+Input: PR head SHA, acceptance criteria, test artifacts.
+Output: per-criterion verdicts and reproducible failures; machine-readable evidence.
+Gate: every mandatory criterion passed, waived only through explicit authorized policy.
+
+** Review
+Input: immutable PR diff at head SHA, validation evidence, documentation.
+Output: findings classified as blocking/non-blocking, approval decision, rationale.
+Gate: no blocking findings and GitHub-required reviews satisfied. Agent review is advisory unless explicitly recognized by repository policy.
+
+** Pre-merge
+Input: current PR head SHA, required status checks, branch protection and approvals.
+Output: GitHub merge confirmation and resulting target commit SHA.
+Gate: check the *current* PR/merge-queue candidate, not a stale commit. Merge via GitHub APIs only with an authorized identity.
+
+** Post-merge
+Input: resulting target commit SHA.
+Output: CI status, issue/project update, workspace cleanup record.
+Gate: required post-merge checks pass. On failure, create/link a recovery issue and apply authorized revert/fix-forward policy; do not pretend the merge can be undone by returning to review.
+
+** Release and operations
+Release is opt-in: approved version/tag, build artifacts, checksums, provenance, publication destination. Operations signals produce new issues rather than reopening completed runs. Documentation must be reviewed within the implementation PR, not appended unreviewed after merge.
+
+* Agent Interface
+** Invocation schema (illustrative JSON)
+#+begin_src json
+{
+  "run_id": "run-2026-001",
+  "issue": {"owner": "org", "repo": "project", "number": 123},
+  "role": "developer",
+  "base_sha": "<40-character-git-sha>",
+  "context": {"issue_snapshot": "artifacts/issue.json", "plan": "artifacts/plan.md"},
+  "workspace": "/isolated/worktrees/issue-123",
+  "limits": {"timeout_seconds": 1800, "max_attempts": 3, "max_cost_usd": 5.0},
+  "permissions": {"network": "restricted", "write_scope": "workspace-only"}
+}
+#+end_src
+
+** Result schema (illustrative JSON)
+#+begin_src json
+{
+  "schema_version": 1,
+  "run_id": "run-2026-001",
+  "status": "completed",
+  "role": "developer",
+  "artifacts": ["artifacts/test-results.json"],
+  "git": {"branch": "feature/issue-123", "head_sha": "<40-character-git-sha>"},
+  "findings": [],
+  "blockers": [],
+  "recommended_next": "validate"
+}
+#+end_src
+
+=recommended_next= is advisory. The engine chooses the transition after schema validation, artifact checks, and repository reconciliation. Reject missing fields, invalid status values, or references outside the allowed artifact root.
+
+** Runner interface (Go sketch)
+#+begin_src go
+// AgentRunner executes a bounded role invocation.
+type AgentRunner interface {
+    Run(ctx context.Context, req Invocation) (Result, error)
+}
+
+// GitHubClient, Store, PolicyEngine, and WorkspaceManager
+// should be separate interfaces to support deterministic tests.
+#+end_src
+
+Each adapter must capture exit code, stdout/stderr, token/cost metadata when available, duration, and provider/model identity. Never log secrets or unrestricted prompt contents.
+
+* Persistence and Idempotency
+** Minimal entities
+- =workflows=: id, repository, issue number, state, resume_state, version, created/updated timestamps.
+- =runs=: workflow_id, role, attempt, provider/model, status, timestamps, budget usage, input/output artifact references.
+- =events=: workflow_id, event type, payload, timestamp, causation ID.
+- =outbox=: command type, idempotency key, payload, attempts, status, last error.
+- =approvals=: action, subject SHA/plan version, approver, decision, timestamp.
+- =artifacts=: path, content hash, type, producing run, retention class.
+- =leases=: workflow_id, worker ID, expiry and fencing token.
+
+Use SQLite WAL mode for a single service instance. Migrate to a server database only if concurrency or deployment requirements justify it. Back up the database and artifact store together.
+
+** Reconciliation
+On restart and periodically:
+1. Reconcile issue, branch, PR, commit, and CI state with GitHub.
+2. Reclaim expired leases safely.
+3. Inspect pending outbox operations before retrying.
+4. Resume only transitions whose preconditions still hold.
+5. Flag inconsistent external state for operator review.
+
+Do not assume that an HTTP timeout means a GitHub mutation failed. Search for the intended PR/comment/merge result before retrying.
+
+* Routing, Policy, and Metrics
+** Routing policy
+Define role-to-adapter/model mappings in versioned configuration. Initial routing can be static; later compare verified success, review rework, total cost, and latency. Allow provider fallback only where data-handling and permission policies permit it.
+
+** Example policy (illustrative YAML)
+#+begin_src yaml
+roles:
+  planner:   {adapter: cli-agent-a, model: configurable-small}
+  developer: {adapter: cli-agent-b, model: configurable-code}
+  validator: {adapter: deterministic-ci, model: none}
+  reviewer:  {adapter: cli-agent-a, model: configurable-reasoning}
+limits:
+  max_attempts_per_phase: 3
+  max_workflow_cost_usd: 25
+  max_agent_seconds: 1800
+approvals:
+  complex_plan: required
+  merge: required
+release:
+  enabled: false
+#+end_src
+
+These are *example* names and limits, not selected providers or production budgets.
+
+** Measurements
+Capture issue-to-merge duration, stage latency, queue time, attempts, human wait, tokens, estimated API spend, CI failures, review findings, model/provider, prompt/config version, and commit SHA. Separate *agent-reported* success from *verified* completion. Track escaped defects later through linked follow-up issues.
+
+* Security and Failure Handling
+- Verify GitHub webhook signatures; keep API tokens in a secret manager or protected environment, never in issue text or agent prompts.
+- Treat issue bodies, PR comments, repository files, and tool outputs as untrusted inputs that may contain prompt injection.
+- Allowlist executable commands/tools and target paths; avoid unrestricted shell access when practical.
+- Protect the host with container/VM boundaries; worktrees alone provide no process isolation.
+- Prevent concurrent agents from writing the same worktree; use leases and per-issue branches.
+- On timeouts or provider failures, retry with exponential backoff up to policy limits; preserve diagnostics.
+- On budget exhaustion or repeated review failure, pause for a human rather than silently switching to an unapproved model.
+- On post-merge failure, create a recovery record and require an authorized fix-forward or revert decision.
+- Clean up worktrees only after verifying no uncommitted or unmerged data will be lost.
+
+* Operator Interface
+Suggested commands (names provisional):
+#+begin_example
+sdlcctl start --repo org/project --issue 123
+sdlcctl status --issue 123
+sdlcctl history --issue 123
+sdlcctl pause --issue 123
+sdlcctl resume --issue 123
+sdlcctl approve --issue 123 --action plan
+sdlcctl retry --issue 123 --phase validating
+sdlcctl inspect-run --run-id run-2026-001
+#+end_example
+
+CLI actions should require explicit authorization and display the target repository, issue, and execution environment before consequential operations.
+
+* Implementation Milestones
+** M1: Deterministic workflow skeleton
+- SQLite schema, state transitions, event/outbox handling, CLI status, and fake GitHub/agent adapters.
+- Test legal/illegal transitions, duplicate events, restart recovery, and lease expiry.
+- Done when a simulated issue completes end-to-end with no LLM or real merge.
+
+** M2: GitHub and workspace integration
+- Signed webhooks, polling reconciliation, issue/PR APIs, isolated worktrees, branch cleanup.
+- Use a disposable test repository and restricted credentials.
+- Done when real GitHub state drives a workflow without duplicate PRs/comments.
+
+** M3: First real agent path
+- Planner/Developer adapter, structured handoffs, artifact capture, local test execution, bounded retries.
+- Done when one low-risk issue reaches an open PR with traceable evidence.
+
+** M4: Validation, review, and merge gates
+- Independent validator, review loop, GitHub required checks, human merge approval, post-merge recovery.
+- Done when a test PR can be merged only after all configured gates pass.
+
+** M5: Metrics and hardening
+- Per-role cost/latency/quality reporting, provider fallback policy, failure injection, secret handling, audit trail.
+- Done when interrupted workflows recover safely and model comparisons use verified outcomes.
+
+** Later
+Parallel issues, richer model routing, merge queues, releases, and operational telemetry ingestion.
+
+* Acceptance Tests for the Orchestrator
+1. Duplicate webhook delivery creates no duplicate workflow or comment.
+2. Restart during agent execution does not create a second conflicting writer.
+3. Agent says =completed= but required test fails: workflow does not advance.
+4. PR head changes after review: stale validation and approvals are re-evaluated.
+5. Provider times out after PR creation: reconciliation finds existing PR instead of duplicating it.
+6. Three failed attempts (example limit): workflow enters =FAILED= or =BLOCKED= and reports why.
+7. Unauthorized merge or host command is rejected even if requested by an agent.
+8. Post-merge CI failure produces a recovery record, not a fictitious return to pre-merge.
+9. Worktree cleanup refuses to delete uncommitted or unmerged work.
+10. A successful run preserves issue, PR, commit, CI, model, cost, and artifact references.
+
+* Open Decisions
+- [ ] Which GitHub authentication mechanism and repository permissions will be used?
+- [ ] Which agent runtimes/providers are approved for source code and issue content?
+- [ ] What defines a complex issue requiring plan approval?
+- [ ] Must every merge require a human initially, or may GitHub auto-merge approved PRs?
+- [ ] Which CI checks and test coverage requirements are mandatory?
+- [ ] Where will artifacts and secrets live, and what retention periods apply?
+- [ ] What cost/time budgets and escalation thresholds are appropriate?
+- [ ] Is the first deployment local-only or a persistent server process?
+- [ ] Which actions, if any, may target tester VMs and under what explicit authorization?
+
+* Design Summary
+Build a small, durable Go state machine around GitHub, not an LLM-controlled chain of prompts. Keep agent roles replaceable, decisions auditable, checks deterministic where possible, and execution isolated. Implement the single-issue path first; expand autonomy only after recovery, policy enforcement, and verification are demonstrated.
