@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 
-from sdlc_develop import command
+from sdlc_develop import JOB_NAME, OLDER_RUN, command, owned_worktree, registered, repository_checks
 from sdlc_launch import LaunchError, resolve_target, sdlc_home
 
 SHA = re.compile(r'[a-f0-9]{40}')
@@ -23,14 +23,26 @@ class Evidence:
     base: str
     digest: str
     verdict: str
-    check: str
-    coverage: list[str]
+    checks: tuple
+    required: tuple  # The check commands the base commit names.
+    job: Path | None = None
+
+    @property
+    def checks_passed(self):
+        """Every check the base commit requires ran, in order, on this base and exited 0."""
+        return (bool(self.required) and all(isinstance(c, dict) for c in self.checks)
+                and tuple(c.get('command') for c in self.checks) == self.required
+                and all(c.get('exit_code') == 0 and c.get('base_sha') == self.base for c in self.checks))
+
+    def checks_ran_on(self, tree_sha):
+        """Every recorded check names this exact git tree."""
+        return bool(self.checks) and all(c.get('tree') == tree_sha for c in self.checks)
 
 
 def publish(target, evidence, apply=None, *, gh, closes=False):
     e = evidence
-    if e.verdict != 'NO BLOCKERS' or e.check != 'make check':
-        raise LaunchError('Publication requires a complete independent NO BLOCKERS review and the repository gate.')
+    if e.verdict != 'NO BLOCKERS' or not e.checks_passed:
+        raise LaunchError('Publication requires a complete independent NO BLOCKERS review and passing repository checks.')
     if not SHA.fullmatch(e.base) or not DIGEST.fullmatch(e.digest):
         raise LaunchError('Invalid pinned review evidence.')
     if apply is not None and apply != e.digest:
@@ -61,6 +73,8 @@ def publish(target, evidence, apply=None, *, gh, closes=False):
         if not diff or sha256(diff.encode()).hexdigest() != e.digest:
             raise LaunchError('The staged diff no longer matches the reviewed and tested content.')
         read('diff', '--cached', '--check', e.base, '--')
+        if not e.checks_ran_on(read('write-tree')):
+            raise LaunchError('The recorded repository checks did not run on the reviewed tree; nothing was published.')
         if head != e.base and read('diff', '--cached', '--name-only', 'HEAD', '--'):
             raise LaunchError('The existing commit does not contain the full reviewed candidate.')
         return head
@@ -88,8 +102,8 @@ def publish(target, evidence, apply=None, *, gh, closes=False):
     if prior is not None:
         validate_pr(prior, head, link)
     report = {'state': 'preview', 'issue': target.url, 'branch': e.branch, 'worktree': str(e.tree),
-              'base_sha': e.base, 'diff_sha256': e.digest, 'repository_check': e.check,
-              'review': e.verdict, 'coverage': e.coverage, 'issue_reference': link}
+              'base_sha': e.base, 'diff_sha256': e.digest, 'checks': [c['command'] for c in e.checks],
+              'review': e.verdict, 'issue_reference': link}
     if apply is None:
         return report
     try:
@@ -110,11 +124,11 @@ def publish(target, evidence, apply=None, *, gh, closes=False):
         if prior is None:
             if remote_ref('refs/heads/main') != e.base:
                 raise LaunchError('Remote main changed after push; no PR was opened.')
-            coverage = '\n'.join('- ' + c for raw in e.coverage if re.fullmatch(
-                r'(?:ok [a-zA-Z0-9_./-]+ [0-9.]+s )?coverage: [0-9.]+% of statements', c := ' '.join(raw.split())))
+            # Check commands come from the base commit's settings, not from the issue; keep them on one line each.
+            checks = '\n'.join(f'- Local `{" ".join(c["command"].split()).replace("`", "")}` passed (exit 0).' for c in e.checks)
             body = (f'{link}\n\n## Summary\n- Implements the independently reviewed issue candidate.\n\n## Verification\n'
-                    f'- Local `{e.check}` passed.\n- Independent review: **NO BLOCKERS** on the tested diff.\n'
-                    f'- Reviewed diff SHA-256: `{e.digest}`.\n{coverage}\n')
+                    f'{checks}\n- Independent review: **NO BLOCKERS** on the tested diff.\n'
+                    f'- Reviewed diff SHA-256: `{e.digest}`.\n')
             try:
                 gh('create', title, body, e.branch)
             except LaunchError:
@@ -172,8 +186,8 @@ def github_adapter(target, tree):
 
 def load_evidence(target):
     root = sdlc_home() / 'worktrees'
-    pattern = re.compile(rf'{re.escape(target.alias)}-{target.number}-[a-f0-9]{{12}}')
-    jobs = [job for job in root.glob(f'{target.alias}-{target.number}-*') if pattern.fullmatch(job.name)
+    jobs = [job for job in root.glob(f'{target.alias}-{target.number}-*')
+            if (m := JOB_NAME.fullmatch(job.name)) and m.groups() == (target.alias, str(target.number))
             and job.is_dir() and not job.is_symlink() and (job / 'result.json').is_file()]
     if len(jobs) != 1:
         raise LaunchError('Expected exactly one completed SDLC candidate for this issue.')
@@ -184,15 +198,15 @@ def load_evidence(target):
     if path.is_symlink():
         raise LaunchError('Review record must be local to this run.')
     r = json.loads(path.read_text(encoding='utf-8'))
-    tree = job / 'tree'
+    if 'checks' not in r and r.get('worktree') == str(job / 'tree'):
+        raise LaunchError(f'The run in {job} {OLDER_RUN}')
+    tree = Path(r.get('worktree') or '')
     branch = f'sdlc/{job.name}'
-    if (r.get('url') != target.url or r.get('branch') != branch or r.get('worktree') != str(tree)
+    if (r.get('url') != target.url or r.get('branch') != branch or not owned_worktree(target.checkout, target.number, tree, job)
             or tree.resolve() != tree or not tree.is_dir()):
         raise LaunchError('The review record does not belong to this issue and worktree.')
     git = ['git', '-C', str(tree)]
-    listing = command(['git', '-C', str(target.checkout), 'worktree', 'list', '--porcelain']).stdout
-    if not any({f'worktree {tree}', f'branch refs/heads/{branch}'} <= set(block.splitlines())
-               for block in listing.split('\n\n')):
+    if not registered(target.checkout, tree, branch):
         raise LaunchError('The isolated worktree is not registered to the verified checkout.')
     for flags in ([], ['--push']):
         url = command(git + ['remote', 'get-url', '--all', *flags, 'origin']).stdout.strip().removesuffix('.git')
@@ -204,16 +218,18 @@ def load_evidence(target):
     if (r.get('developer_model') != 'claude-sonnet-5-5' or r.get('reviewer_model', r.get('model')) != 'gpt-6.2-sol'
             or not r.get('reviewer_session_id', r.get('session_id'))):
         raise LaunchError('The review record does not identify the expected developer and independent reviewer.')
-    log_path = job / ('review-revision-check.log' if path.name == 'review-revision-result.json' else 'repository-check.log')
-    if not log_path.is_file() or log_path.is_symlink():
+    checks = r.get('checks')
+    if not isinstance(checks, list) or not checks:
         raise LaunchError('Required local repository-check evidence is missing.')
-    logs = set(log_path.read_text(encoding='utf-8').splitlines())
-    if 'go vet ./...' not in logs or 'go test -race ./...' not in logs:
-        raise LaunchError('The local evidence does not show the required repository gate.')
-    coverage = r.get('coverage', [])
-    if not isinstance(coverage, list) or not all(isinstance(item, str) for item in coverage):
-        raise LaunchError('Invalid coverage evidence.')
-    return Evidence(tree, branch, r['base_sha'], r['diff_sha256'], verdict, r.get('repository_check', ''), coverage)
+    for check in checks:
+        log = job / str(check.get('log', '')) if isinstance(check, dict) else None
+        if log is None or not re.fullmatch(r'[a-z-]+-check-[0-9]+\.log', log.name) or not log.is_file() or log.is_symlink():
+            raise LaunchError('Required local repository-check logs are missing.')
+    base = r.get('base_sha')
+    if not isinstance(base, str) or not SHA.fullmatch(base):
+        raise LaunchError('Invalid pinned review evidence.')
+    required = repository_checks(git, base)[1]
+    return Evidence(tree, branch, base, r['diff_sha256'], verdict, tuple(checks), tuple(required), job)
 
 
 def main():
@@ -232,7 +248,7 @@ def main():
             result = publish(target, evidence, gh=gh, closes=args.closes)
         else:
             # Lock the run's existing lock; preview never writes, and apply never races a resume.
-            with (evidence.tree.parent / '.run.lock').open('r', encoding='utf-8') as lock:
+            with (evidence.job / '.run.lock').open('r', encoding='utf-8') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 result = publish(target, evidence, args.apply, gh=gh, closes=args.closes)
         print(json.dumps(result, indent=2))

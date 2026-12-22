@@ -11,7 +11,7 @@ import re
 import subprocess
 import tempfile
 
-from sdlc_launch import LaunchError, REPOS, parse_target
+from sdlc_launch import LaunchError, load_repos, parse_target
 
 
 class CleanupError(LaunchError):
@@ -49,11 +49,12 @@ def oid(value):
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}', value) is not None
 
 
-def github_pr(text):
-    alias, number, kind = parse_target(text)
+def github_pr(text, repos=None):
+    repos = load_repos() if repos is None else repos
+    alias, number, kind = parse_target(text, repos)
     if kind == 'issue':
         raise CleanupError('Local cleanup requires a pull request, not an issue.')
-    repo = REPOS[alias]
+    repo = repos[alias].repo
     fields = 'url,state,baseRefName,headRefName,headRefOid,mergeCommit,headRepository,headRepositoryOwner,isCrossRepository'
     row = json.loads(checked(['gh', 'pr', 'view', str(number), '-R', repo, '--json', fields]))
     url = f'https://github.com/{repo}/pull/{number}'
@@ -64,7 +65,7 @@ def github_pr(text):
         raise CleanupError('Cannot verify a same-repository PR and its identity.')
     pr = PR(repo, number, url, row['state'], row['baseRefName'], row['headRefName'], row['headRefOid'],
             (row.get('mergeCommit') or {}).get('oid'))
-    return pr, Path.home() / 'src' / alias
+    return pr, repos[alias].checkout
 
 
 class Cleanup:

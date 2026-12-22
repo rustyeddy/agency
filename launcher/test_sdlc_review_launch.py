@@ -11,7 +11,7 @@ class ReviewLaunchTests(unittest.TestCase):
         patcher = patch.dict('os.environ', env)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.pr = s.Target('strategies', 'rustyeddy/strategies', Path('/checkout'), 72, 'pr', 'title', 'https://github.com/rustyeddy/strategies/pull/72')
+        self.pr = s.Target('example', 'owner/example', Path('/checkout'), 72, 'pr', 'title', 'https://github.com/owner/example/pull/72')
         self.meta = dict(state='OPEN', headRefOid='a'*40, baseRefOid='b'*40, body='criteria', closingIssuesReferences=[], reviews=[], statusCheckRollup=[])
 
     def read(self, args):
@@ -31,7 +31,7 @@ class ReviewLaunchTests(unittest.TestCase):
         self.assertIn('INCOMPLETE', result['summary'])
 
     def test_review_refuses_issue(self):
-        issue = s.Target('strategies', self.pr.repo, self.pr.checkout, 72, 'issue', 'title', 'url')
+        issue = s.Target('example', self.pr.repo, self.pr.checkout, 72, 'issue', 'title', 'url')
         with self.assertRaisesRegex(s.LaunchError, 'existing open PR'):
             s.review_pr(issue, read=lambda _: self.fail('no I/O expected'))
 

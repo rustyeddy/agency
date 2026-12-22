@@ -31,7 +31,7 @@ class CleanupTests(unittest.TestCase):
         self.merge = self.git('rev-parse', 'HEAD')
         self.git('push', 'origin', 'HEAD:main')
         self.git('switch', 'main')
-        self.pr = PR('rustyeddy/strategies', 77, 'https://github.com/rustyeddy/strategies/pull/77',
+        self.pr = PR('owner/example', 77, 'https://github.com/owner/example/pull/77',
                      'MERGED', 'main', 'test/owned', self.head, self.merge)
         self.cleanup = Cleanup(self.repo, self.pr, expected_origins={str(self.remote)})
 
@@ -130,3 +130,23 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(self.work.exists())
         self.assertEqual(self.git('rev-parse', 'main'), self.base)
         self.assertEqual(local.read_text(), 'my file\n')
+
+
+
+class MappedPRTests(unittest.TestCase):
+    def test_pr_repository_and_checkout_come_from_the_repository_map(self):
+        import json
+        from unittest.mock import patch
+        import sdlc_cleanup
+        from sdlc_launch import parse_repos
+        repos = parse_repos(json.dumps({'version': 1, 'repos': [
+            {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/work/example'}]}))
+        row = {'url': 'https://github.com/owner/example/pull/7', 'state': 'MERGED', 'baseRefName': 'main',
+               'headRefName': 'sdlc/example-7-abcdefabcdef', 'headRefOid': 'a' * 40, 'mergeCommit': {'oid': 'b' * 40},
+               'headRepository': {'name': 'example'}, 'headRepositoryOwner': {'login': 'owner'}, 'isCrossRepository': False}
+        with patch.object(sdlc_cleanup, 'checked', return_value=json.dumps(row)) as call:
+            pr, checkout = sdlc_cleanup.github_pr('example pr 7', repos)
+        self.assertEqual((pr.repo, checkout), ('owner/example', Path('/work/example')))
+        self.assertIn('owner/example', call.call_args.args[0])
+        with self.assertRaises(CleanupError):
+            sdlc_cleanup.github_pr('example issue 7', repos)
