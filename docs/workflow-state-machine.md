@@ -245,7 +245,7 @@ behavior; almost no logic is wasted:
 | Launcher today                                                    | Becomes                                                                   |
 |-------------------------------------------------------------------|---------------------------------------------------------------------------|
 | `sdlc_launch.py` target resolution + review pinning               | reconcile + `in-review` guards                                            |
-| `sdlc_develop.py` checkpoints, file scope, checks, opt-in Podman  | `developing`/`candidate` transitions + `create_worktree`, resume pointers |
+| `sdlc_develop.py` checkpoints, file scope, checks, Podman or trusted host | `developing`/`candidate` transitions + `create_worktree`, resume pointers |
 | `sdlc_publish.py` preview/apply, diff digest, draft PR            | `commit_candidate`, `push_topic`, `open_pr`                               |
 | review prompt + `sdlc-reviewer`                                   | `in-review`/`revising` sub-runs                                           |
 | `gh-pr-merge.py`                                                  | `merge_pr` verb                                                           |

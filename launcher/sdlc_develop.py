@@ -4,9 +4,9 @@
 Agency, not the developer model, runs the repository's own checks: the `checks`
 list in `.agency.json` at the base commit, else `make check` when the Makefile
 has that target. The worktree is a sibling of the operator's checkout, on a new
-branch from the verified base. Checks run directly in that worktree unless a
-container image is explicitly opted into. A worktree is not a security boundary: see
-launcher/README.md for what those checks can reach.
+branch from the verified base. Checks run in a container when one is named, and
+directly on the host only for a repository the operator's map trusts to. A worktree is
+not a security boundary: see launcher/README.md for what host checks can reach.
 """
 
 import argparse
@@ -19,13 +19,14 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import unicodedata
 from uuid import UUID, uuid4
 
-from sdlc_launch import (LaunchError, load_repos, lookup_repo, read_command, resolve_target, result_for,
-                         run_pinned_prompt, sdlc_home)
+from sdlc_launch import (LaunchError, load_repos, lookup_repo, read_command, repos_path, resolve_target,
+                         result_for, run_pinned_prompt, sdlc_home)
 
 CLAUDE = 'claude-sonnet-5-5'
 LIMIT = 160_000
@@ -163,13 +164,17 @@ def check_env(environ=os.environ):
 
 
 def container_command(image, tree, argv, seconds):
-    """Opt-in offline Podman wrapper. The worktree is mounted read-write so builds can write ignored outputs."""
+    """Offline Podman wrapper. The worktree is mounted read-write so builds can write ignored outputs.
+
+    Its .git is read-only: the host's git reads it afterwards, and would obey whatever a check put there.
+    """
     cache = Path.home() / 'go/pkg/mod'
     mounts = ['--mount', f'type=bind,source={cache},target=/mod,ro', '-e', 'GOMODCACHE=/mod'] if cache.is_dir() else []
     return ['podman', 'run', '--rm', '--pull=never', '--network=none', '--read-only',
             '--cap-drop=ALL', '--security-opt=no-new-privileges', '--http-proxy=false',
             '--userns=keep-id', '--pids-limit=512', '--memory=4g', '--cpus=2', f'--timeout={seconds}',
             '--tmpfs', '/tmp:rw,exec,mode=1777', '--mount', f'type=bind,source={tree},target=/src',
+            '--mount', f'type=bind,source={tree}/.git,target=/src/.git,ro',
             *mounts, '-w', '/src', '-e', 'HOME=/tmp', '-e', 'GOCACHE=/tmp/go-cache', '-e', 'GOPROXY=off',
             '-e', 'GOFLAGS=-buildvcs=false', image, *argv]
 
@@ -177,6 +182,55 @@ def container_command(image, tree, argv, seconds):
 def select_container(repo, flag):
     """Off unless opted in: the --container flag wins, '' (--no-container) forces none, else the map's setting."""
     return repo.container if flag is None else (flag or None)
+
+
+def require_check_permission(repo, image):
+    """Checks run candidate code before any review: only in a container, or where the operator trusts them on the host."""
+    if image:
+        require_container_runtime(image)
+    elif not repo.trust_host_checks:
+        raise LaunchError(f'Checks for {repo.shortcut} would run unreviewed code on this host with your files, network and '
+                          f'saved credentials. Name a container (--container IMAGE, or "container" in {repos_path()}), or '
+                          'set "trust_host_checks": true for this repository there to allow that. Nothing was run.')
+
+
+def accessible_walk(top):
+    """os.walk that first gives the owner access to every directory, so a check cannot hide one, and never skips errors."""
+    def stop(error):
+        raise error
+
+    def open_up(path):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode) and mode & 0o700 != 0o700:
+            path.chmod(stat.S_IMODE(mode) | 0o700)
+
+    open_up(Path(top))
+    for folder, dirs, files in os.walk(top, onerror=stop):
+        for name in dirs:
+            open_up(Path(folder) / name)
+        yield Path(folder), dirs, files
+
+
+def remove_planted_repositories(tree):
+    """Remove any nested .git from the run's own worktree and return their paths.
+
+    A new worktree has none. The host's git enters a submodule and obeys its configuration, which can name a
+    program to run, so one written by a container check must be gone before git is used here again.
+    """
+    planted = []
+    for folder, dirs, files in accessible_walk(tree):
+        if '.git' in dirs + files and folder != Path(tree):
+            path = folder / '.git'
+            if path.is_dir() and not path.is_symlink():
+                for _ in accessible_walk(path):
+                    pass
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            planted.append(str(path.relative_to(tree)))
+        if '.git' in dirs:
+            dirs.remove('.git')
+    return planted
 
 
 def require_container_runtime(image):
@@ -192,17 +246,29 @@ def run_checks(tree, checks, evidence_dir, stage, *, base, container=None, timeo
     that passes but changes HEAD, the index or the working tree is refused: its result would
     not describe the recorded tree.
     """
+    if container:
+        print(f'Running the {stage} checks in container {container} (Podman, no network).')
+    else:
+        print(f'Running the {stage} checks directly on this host, with your access (trusted in the repository map).')
     before = candidate_state(tree)
     candidate_tree = before[1].strip()
     records = []
     for index, check in enumerate(checks, 1):
         argv = check_argv(check)
         args = container_command(container, tree, argv, timeout) if container else argv
-        done = run(args, cwd=None if container else tree, env=check_env(), timeout=timeout + 30, allow_failure=True)
+        planted = []
+        try:
+            done = run(args, cwd=None if container else tree, env=check_env(), timeout=timeout + 30, allow_failure=True)
+        finally:
+            if container:
+                planted = remove_planted_repositories(tree)
         log = f'{stage}-check-{index}.log'
         (evidence_dir / log).write_text(f'$ {check}\n{done.stdout}{done.stderr}\nexit {done.returncode}\n', encoding='utf-8')
         records.append({'command': check, 'exit_code': done.returncode, 'log': log, 'base_sha': base,
                         'tree': candidate_tree, 'container': container})
+        if planted:
+            raise LaunchError(f'`{check}` left a nested git repository in the worktree ({", ".join(planted[:5])}); '
+                              f'it was removed and the result was discarded. See {log}.')
         if done.returncode:
             break
         if candidate_state(tree) != before:
@@ -544,7 +610,7 @@ def recover(target, req, repos, *, check_only=False):
             if check_only:
                 return {'url': target.url, 'worktree': str(tree), 'branch': cp['branch'], 'base_sha': cp['base'],
                         'checks': cp['checks'], 'has_claude_session': True}
-            require_container_runtime(cp.get('container'))
+            require_check_permission(lookup_repo(target.alias, repos), cp.get('container'))
             git = ['git', '-C', str(target.checkout)]
             source = read_source(git, cp['base'], cp['read'], cp.get('instructions', []))
             route = claude_route()
@@ -566,7 +632,10 @@ def launch(value, *, resume=False, check_only=False, container=None, repos=None)
     target = resolve_target(value, repos=repos)
     if target.kind != 'issue':
         raise LaunchError('Local development requires an open issue, not a PR.')
-    image = select_container(lookup_repo(target.alias, repos), container)
+    repo = lookup_repo(target.alias, repos)
+    image = select_container(repo, container)
+    if not (resume or check_only):  # A resumed run keeps its saved container; recover() checks that one.
+        require_check_permission(repo, image)
     git = ['git', '-C', str(target.checkout), '-c', 'core.hooksPath=/dev/null']
     api = ['gh', 'api', '--hostname', 'github.com']
     root = f'repos/{target.repo}'
@@ -588,7 +657,6 @@ def launch(value, *, resume=False, check_only=False, container=None, repos=None)
     bounded(req)
     if resume or check_only:
         return recover(target, req, repos, check_only=check_only)
-    require_container_runtime(image)
     branch_meta = json.loads(read_command(api + [f'{root}/branches/main']))
     base = branch_meta.get('commit', {}).get('sha', '')
     if not SHA.fullmatch(base):
@@ -666,12 +734,14 @@ def main():
     mode.add_argument('--check-resume', action='store_true', help='verify the saved checkpoint without starting development')
     mode.add_argument('--list-resumable', action='store_true', help='list saved issue checkpoints without starting development')
     box = parser.add_mutually_exclusive_group()
-    box.add_argument('--container', metavar='IMAGE', help='opt in: run the checks offline in this Podman image')
-    box.add_argument('--no-container', action='store_true', help='run checks directly even if the repository map names an image')
+    box.add_argument('--container', metavar='IMAGE', help='run the checks offline in this Podman image')
+    box.add_argument('--no-container', action='store_true', help='run checks on this host even if the map names an image; the map must also trust it')
     parser.add_argument('target', nargs='?', help='an issue URL or `<shortcut> N` from the repository map')
     args = parser.parse_args()
     if args.list_resumable and args.target is not None or not args.list_resumable and args.target is None:
         parser.error('Specify either --list-resumable or an issue.')
+    if (args.container or args.no_container) and (args.resume or args.check_resume or args.list_resumable):
+        parser.error('A saved run keeps the container it started with; drop --container/--no-container.')
     container = '' if args.no_container else args.container
     try:
         with redirect_stdout(sys.stderr):

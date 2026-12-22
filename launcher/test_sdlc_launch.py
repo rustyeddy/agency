@@ -40,6 +40,8 @@ class RepoMapTests(unittest.TestCase):
             'reserved shortcut': mapping(('pr', 'owner/example', '/a')),
             'bad repo': mapping(('example', 'https://example.invalid/owner/example', '/a')),
             'bad container': json.dumps({'version': 1, 'repos': [{**good, 'container': 'has space'}]}),
+            'host trust that is not a boolean': json.dumps({'version': 1, 'repos': [{**good, 'trust_host_checks': 'yes'}]}),
+            'null host trust': json.dumps({'version': 1, 'repos': [{**good, 'trust_host_checks': None}]}),
         }
         for name, text in cases.items():
             with self.subTest(name), self.assertRaises(launch.LaunchError):
@@ -49,6 +51,11 @@ class RepoMapTests(unittest.TestCase):
         text = json.dumps({'version': 1, 'repos': [{'shortcut': 'example', 'github': 'owner/example',
                                                     'checkout': '/a', 'container': 'docker.io/library/golang:1'}]})
         self.assertEqual(launch.parse_repos(text)['example'].container, 'docker.io/library/golang:1')
+
+    def test_host_checks_are_not_trusted_unless_the_map_says_so(self):
+        good = {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/a'}
+        for row, trusted in ((good, False), ({**good, 'trust_host_checks': False}, False), ({**good, 'trust_host_checks': True}, True)):
+            self.assertIs(launch.parse_repos(json.dumps({'version': 1, 'repos': [row]}))['example'].trust_host_checks, trusted)
 
     def test_missing_file_names_the_path_and_env_override(self):
         with TemporaryDirectory() as tmp:

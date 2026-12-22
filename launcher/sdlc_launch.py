@@ -35,7 +35,7 @@ URL = re.compile(rf'https://github\.com/({REPO_NAME})/(issues|pull)/({NUMBER})')
 REPOS_ENV = 'AGENCY_REPOS'
 REPOS_VERSION = 1
 REPO_FIELDS = {'shortcut', 'github', 'checkout'}
-REPO_OPTIONAL = {'container'}
+REPO_OPTIONAL = {'container', 'trust_host_checks'}
 RESERVED_SHORTCUTS = {'issue', 'pr'}
 
 
@@ -55,6 +55,7 @@ class Repo:
     repo: str
     checkout: Path
     container: str | None = None
+    trust_host_checks: bool = False  # The operator lets this repository's checks run outside a container.
 
 
 def repos_path(environ=os.environ):
@@ -116,7 +117,10 @@ def parse_repos(text, source='repos.json'):
             raise LaunchError(f'{where}: checkout {path} is mapped twice.')
         if container is not None and (not isinstance(container, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}', container)):
             raise LaunchError(f'{where}: container must be an image reference.')
-        repos[shortcut] = Repo(shortcut, repo, path, container)
+        trusted = row.get('trust_host_checks', False)
+        if type(trusted) is not bool:
+            raise LaunchError(f'{where}: trust_host_checks must be true or false.')
+        repos[shortcut] = Repo(shortcut, repo, path, container, trusted)
         seen_repo.add(repo.lower())
         seen_checkout.add(path)
     return repos

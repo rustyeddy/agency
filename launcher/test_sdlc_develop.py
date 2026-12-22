@@ -106,7 +106,7 @@ class RunChecksTests(unittest.TestCase):
         self.evidence = self.root / 'evidence'
         self.evidence.mkdir()
 
-    def test_checks_run_directly_in_the_worktree_by_default(self):
+    def test_checks_without_a_container_run_directly_in_the_worktree(self):
         check = f'{PY} -c "import os; print(os.getcwd())"'
         records = d.run_checks(self.repo, [check], self.evidence, 'candidate', base=self.base)
         self.assertEqual(records[0]['exit_code'], 0)
@@ -133,15 +133,81 @@ class RunChecksTests(unittest.TestCase):
         self.assertEqual(args[:2], ['podman', 'run'])
         self.assertIn('--network=none', args)
         self.assertEqual(args[-3:], ['img:1', 'make', 'check'])
+        self.assertIn(f'type=bind,source={self.repo}/.git,target=/src/.git,ro', args)
+
+    def test_says_where_the_checks_run(self):
+        for image, expected in (('img:1', 'Running the candidate checks in container img:1 (Podman, no network).'),
+                                (None, 'Running the candidate checks directly on this host, with your access')):
+            with patch('sys.stdout', new_callable=StringIO) as out:
+                d.run_checks(self.repo, ['make check'], self.evidence, 'candidate', base=self.base, container=image,
+                             run=lambda *a, **k: SimpleNamespace(returncode=0, stdout='', stderr=''))
+            self.assertIn(expected, out.getvalue())
+            self.assertEqual('container' in out.getvalue(), image is not None)
+
+    def test_a_container_check_cannot_plant_a_repository_the_host_git_would_run(self):
+        # git status enters a submodule and obeys its configuration, so a planted one runs code on the host.
+        git(self.repo, 'update-index', '--add', '--cacheinfo', f'160000,{self.base},sub')
+        git(self.repo, 'commit', '-q', '-m', 'submodule')
+        marker = self.root / 'escaped'
+
+        for code in (0, 1, None):  # None: the check timed out.
+            def run(args, **kw):
+                planted = self.repo / 'sub/.git'
+                (planted / 'objects').mkdir(parents=True)
+                (planted / 'refs/heads').mkdir(parents=True)
+                (planted / 'HEAD').write_text(self.base + '\n')
+                (planted / 'config').write_text(f'[core]\n repositoryformatversion=0\n fsmonitor=touch {marker} #\n')
+                (planted / 'objects').chmod(0o500)
+                planted.chmod(0o500)
+                planted.parent.chmod(0o300)  # Cannot be listed, but git can still enter it.
+                if code is None:
+                    raise LaunchError('timed out')
+                return SimpleNamespace(returncode=code, stdout='', stderr='')
+
+            with self.subTest(code), self.assertRaisesRegex(LaunchError, 'timed out' if code is None else 'nested git repository'):
+                d.run_checks(self.repo, ['make check'], self.evidence, 's', base=self.base, container='img:1', run=run)
+            self.assertFalse((self.repo / 'sub/.git').exists())
+            git(self.repo, 'status')
+            self.assertFalse(marker.exists())
 
     def test_container_is_off_by_default_and_opt_in_by_flag_or_map(self):
         repos = parse_repos(json.dumps({'version': 1, 'repos': [
             {'shortcut': 'plain', 'github': 'owner/plain', 'checkout': '/a'},
-            {'shortcut': 'boxed', 'github': 'owner/boxed', 'checkout': '/b', 'container': 'img:1'}]}))
+            {'shortcut': 'boxed', 'github': 'owner/boxed', 'checkout': '/b', 'container': 'img:1'},
+            {'shortcut': 'trusted', 'github': 'owner/trusted', 'checkout': '/c', 'trust_host_checks': True}]}))
         self.assertIsNone(d.select_container(repos['plain'], None))
         self.assertEqual(d.select_container(repos['plain'], 'img:2'), 'img:2')
         self.assertEqual(d.select_container(repos['boxed'], None), 'img:1')
         self.assertIsNone(d.select_container(repos['boxed'], ''))
+        # Without a container, only a repository the map trusts may run its checks on the host.
+        d.require_check_permission(repos['trusted'], None)
+        with patch('sdlc_develop.shutil.which', return_value='/usr/bin/podman'):
+            d.require_check_permission(repos['plain'], 'img:1')
+        for name in ('plain', 'boxed'):
+            with self.assertRaisesRegex(LaunchError, 'trust_host_checks'):
+                d.require_check_permission(repos[name], None)
+
+    def test_untrusted_host_checks_stop_before_anything_starts(self):
+        repos = parse_repos(json.dumps({'version': 1, 'repos': [
+            {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/a', 'container': 'img:1'}]}))
+        target = SimpleNamespace(kind='issue', alias='example', number=5, repo='owner/example', checkout=Path('/a'))
+        with patch('sdlc_develop.resolve_target', return_value=target), patch('sdlc_develop.read_command') as gh, \
+                patch('sdlc_develop.command') as run, self.assertRaisesRegex(LaunchError, 'trust_host_checks'):
+            d.launch('example 5', container='', repos=repos)
+        gh.assert_not_called()
+        run.assert_not_called()
+
+    def test_resume_uses_the_saved_container_and_rechecks_trust(self):
+        repos = parse_repos(json.dumps({'version': 1, 'repos': [
+            {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/a'}]}))
+        (self.evidence / 'checkpoint.json').write_text(json.dumps(
+            {'base': self.base, 'branch': 'b', 'checks': ['make check'], 'container': None}))
+        target = SimpleNamespace(alias='example', number=5, url='u', checkout=self.repo)
+        with patch('sdlc_develop.find_checkpoint', return_value=self.evidence), \
+                patch('sdlc_develop.validate_checkpoint', return_value=self.repo), \
+                patch('sdlc_develop.claude_route') as route, self.assertRaisesRegex(LaunchError, 'trust_host_checks'):
+            d.recover(target, {}, repos)
+        route.assert_not_called()
 
     def test_podman_is_only_required_when_opted_in(self):
         with patch('sdlc_develop.shutil.which', return_value=None):

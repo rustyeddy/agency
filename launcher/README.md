@@ -4,7 +4,7 @@ The runtime-agnostic SDLC pipeline: pinned preflights, a read-only PR review,
 local development checked by the repository's own checks, gated publication,
 merge help and post-merge cleanup. No agent runtime is required. The only local
 dependencies are `git`, `gh`, Python 3 and (for development only) the Claude
-Code CLI; Podman only if you opt into containerized checks.
+Code CLI, plus Podman for repositories whose checks run in a container.
 
 ## Configuration
 
@@ -26,7 +26,8 @@ they name machine-specific paths. The launcher reads them from
 {
   "version": 1,
   "repos": [
-    {"shortcut": "example", "github": "owner/example", "checkout": "~/src/example"},
+    {"shortcut": "example", "github": "owner/example", "checkout": "~/src/example",
+     "trust_host_checks": true},
     {"shortcut": "service", "github": "https://github.com/owner/service", "checkout": "/srv/service",
      "container": "docker.io/library/golang:1.25.1-bookworm"}
   ]
@@ -40,6 +41,7 @@ they name machine-specific paths. The launcher reads them from
 | `github` | Required. `OWNER/NAME` or `https://github.com/OWNER/NAME`. |
 | `checkout` | Required. The local clone; absolute or starting with `~`. Its `origin` must name the same repository. |
 | `container` | Optional. A cached Podman image that `sdlc_develop.py` runs this repository's checks in (offline). |
+| `trust_host_checks` | Optional, default `false`. `true` lets `sdlc_develop.py` run this repository's checks directly on your machine, with your access, when no container is named. |
 
 Parsing is strict. Unknown or missing fields, a duplicate shortcut, repository
 or checkout, and any other version are errors. If the file is missing or a
@@ -101,16 +103,26 @@ these scripts; the skills in `skills/sdlc-*` are the operating procedures.
   check that changes or restages tracked files, commits, or leaves untracked
   files that are not ignored stops the run. Ignored build outputs are removed
   afterwards so the worktree stays clean for cleanup.
-- **Container: off by default.** A worktree separates git state; it is **not a
-  security boundary**. Checks run candidate code, before any independent review,
-  as you: it can use your network and read or change any file you can, including
+- **Where checks run.** Checks run candidate code before any independent review,
+  so they need either a container or your permission. With `container` in the map
+  or `--container IMAGE` they run in Podman. Otherwise they run on your machine,
+  but only if the map sets `"trust_host_checks": true` for that repository; if
+  not, develop stops before it starts anything. `--no-container` overrides the
+  map's container and needs the same trust. Each stage prints which one is used,
+  naming the container, and the check records keep it. A resumed run keeps its
+  container.
+- **On the host.** A worktree separates git state; it is **not a security
+  boundary**. Checks run as you: it can use your network and read or change any file you can, including
   saved `gh`, SSH and cloud credentials (so it can have GitHub write access),
   your original checkout and the run records under `$SDLC_HOME`. Removing
-  credential variables from the environment does not prevent this. Develop
-  repositories and issues directly only if you trust them that far. To run the
-  checks offline in Podman with only the worktree writable, pass
-  `--container IMAGE` or set `container` for the repository in the map.
-  `--no-container` overrides the map. Podman is only needed when opted in.
+  credential variables from the environment does not prevent this. Trust a
+  repository only if you accept that for its issues too.
+- **In a container.** The checks have no network, no access to your home
+  directory apart from a read-only Go module cache, and can write only to the
+  worktree. The worktree's `.git` is read-only, and a nested git repository a
+  check leaves behind is removed and stops the run, because git on the host
+  would obey its configuration. Git commands that need the repository don't work
+  inside. The image must already be in Podman's local storage.
 - **Scope.** A tool-free planner picks up to 64 files to read and up to 32
   paths the developer may write, all from the pinned file list. Agency rejects
   any write outside that scope, under `.git`, or through a symlink. The overall
