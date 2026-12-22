@@ -232,8 +232,9 @@ func (s *Session) Observe(id string, fn workflow.ToolFunc) workflow.ToolFunc {
 // catFileAbsent and lsTreeAbsent are git's refusals for a path that is not in a
 // commit: cat-file says it does not exist, or, when the checkout has that path
 // (a file the pull request deletes), that it exists on disk but not in the
-// commit; ls-tree says the object name is not valid. The same messages appear for a commit that does
-// not exist, which absentRead tells apart by checking the checkout.
+// commit; ls-tree says the object name is not valid. The same messages appear
+// for a commit that does not exist and for a tree git cannot read, which
+// absentRead tells apart by walking the commit's trees.
 var (
 	catFileAbsent = regexp.MustCompile(`^fatal: path '(.*)' (?:does not exist in|exists on disk, but not in) '([0-9a-f]{40}|[0-9a-f]{64})'$`)
 	lsTreeAbsent  = regexp.MustCompile(`^fatal: Not a valid object name ([0-9a-f]{40}|[0-9a-f]{64}):(.*)$`)
@@ -242,8 +243,9 @@ var (
 
 // absentRead reports whether a failed command was in fact a clean negative
 // answer about the target, and the clear text that should say so. A path
-// absent at a commit counts only when the commit exists in the checkout, so
-// git's identical bad-commit message cannot pass for it. gh's no-checks reply
+// absent at a commit counts only when the commit's trees can be read and show
+// it, so git's identical bad-commit and unreadable-tree messages cannot pass
+// for it. gh's no-checks reply
 // is matched exactly: exit 1, nothing on stdout, those words on stderr. A
 // timeout, any other exit code, any output, a truncation or a lookalike
 // message stays a failed read.
@@ -272,10 +274,10 @@ func (s *Session) absentRead(ctx context.Context, id string, in json.RawMessage,
 			m = lsTreeAbsent.FindStringSubmatch(stderr)
 		}
 		// The message must be about exactly the object asked for, and the
-		// commit must be one the checkout has: otherwise it is a bad object
-		// name, not a missing path.
+		// commit's trees must show the path is not there: otherwise it is a bad
+		// object name or unreadable evidence, not a missing path.
 		if m == nil || (id == "repo-file" && (m[1] != path || m[2] != sha)) ||
-			(id == "repo-tree" && (m[1] != sha || m[2] != path)) || !s.Repo.hasCommit(ctx, sha) {
+			(id == "repo-tree" && (m[1] != sha || m[2] != path)) || !s.Repo.pathAbsent(ctx, sha, path) {
 			return "", false
 		}
 		return fmt.Sprintf("path '%s' does not exist at commit %s", path, sha), true

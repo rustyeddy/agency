@@ -585,6 +585,75 @@ func TestLookalikeFailuresStayFailedReads(t *testing.T) {
 	}
 }
 
+// git words a path behind a tree it cannot read exactly as it words a missing
+// one, though the commit itself reads fine. Absence counts only when a readable
+// tree shows it.
+func TestAPathBehindAnUnreadableTreeIsNotAbsent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		damaged string // The tree object removed after the diff is read.
+		path    string
+		absent  bool
+	}{
+		"an existing file behind a missing tree":      {"HEAD:nested", "nested/child/exists.txt", false},
+		"an existing directory behind a missing tree": {"HEAD:nested", "nested/child", false},
+		"a missing path behind a missing tree":        {"HEAD:nested", "nested/nope", false},
+		"a missing deeper tree":                       {"HEAD:nested/child", "nested/child/exists.txt", false},
+		"a missing root tree":                         {"HEAD^{tree}", "nope", false},
+		"a missing path beside a damaged tree":        {"HEAD:nested", "nope", true},
+		"a missing path in readable directories":      {"", "nested/child/nope", true},
+		"a missing directory in a readable tree":      {"", "nested/nope/exists.txt", true},
+		"a path through a file":                       {"", "nested/child/exists.txt/nope", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, fixtureOpts{lang: "go"})
+			git(t, f.Dir, "checkout", "-q", "feature")
+			write(t, filepath.Join(f.Dir, "nested", "child", "exists.txt"), "here\n")
+			git(t, f.Dir, "add", "-A")
+			git(t, f.Dir, "commit", "-q", "-m", "nested")
+			f.Head = git(t, f.Dir, "rev-parse", "HEAD")
+			write(t, f.HeadFile, f.Head)
+			var object string
+			if tc.damaged != "" {
+				object = git(t, f.Dir, "rev-parse", tc.damaged)
+			}
+			git(t, f.Dir, "checkout", "-q", "main")
+			var file, tree string
+			out := runShipped(t, f, Options{PR: 3}, "review", func(ctx context.Context, c workflow.CallTool) (string, error) {
+				call(t, c, "pr-diff", `{}`)
+				if object != "" {
+					if err := os.Remove(filepath.Join(f.Dir, ".git", "objects", object[:2], object[2:])); err != nil {
+						t.Fatal(err)
+					}
+				}
+				args := fmt.Sprintf(`{"object":"%s:%s"}`, f.Head, tc.path)
+				file = call(t, c, "repo-file", args)
+				tree = call(t, c, "repo-tree", args)
+				return readyArtifact, nil
+			})
+			want := "path '" + tc.path + "' does not exist at commit " + f.Head
+			for id, got := range map[string]string{"repo-file": file, "repo-tree": tree} {
+				if tc.absent && !strings.Contains(got, want) {
+					t.Errorf("%s is not a clear absence: %s", id, got)
+				}
+				if !tc.absent && !strings.HasPrefix(got, "ERROR") {
+					t.Errorf("%s was not a failed read: %s", id, got)
+				}
+			}
+			rep, err := out.session.Finish(context.Background(), out.run, out.journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verdict := "INCOMPLETE"
+			if tc.absent {
+				verdict = "NO BLOCKERS"
+			}
+			if rep.Verdict != verdict {
+				t.Fatalf("report = %+v", rep)
+			}
+		})
+	}
+}
+
 // A partial clone could fetch missing objects, so it is refused.
 func TestOpenRefusesPartialClones(t *testing.T) {
 	for name, cfg := range map[string][2]string{

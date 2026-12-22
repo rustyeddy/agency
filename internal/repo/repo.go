@@ -179,6 +179,52 @@ func (r *Repo) hasCommit(ctx context.Context, sha string) bool {
 	return err == nil
 }
 
+// pathAbsent reports whether the trees of commit sha show that path is not in
+// it. It walks from the commit's root tree one component at a time, so the
+// answer is always a tree that was read and lacks the next name, or an entry on
+// the way that is not a directory. A missing or damaged tree, a bad commit, a
+// path that is there, or one with "", "." or ".." components gives false. git's
+// own refusals cannot be used for this: it says a path does not exist when it
+// merely cannot read a tree above it.
+func (r *Repo) pathAbsent(ctx context.Context, sha, path string) bool {
+	if !r.hasCommit(ctx, sha) {
+		return false
+	}
+	tree := sha + "^{tree}"
+	parts := strings.Split(path, "/")
+	for i, name := range parts {
+		if name == "" || name == "." || name == ".." {
+			return false
+		}
+		out, err := r.gitRaw(ctx, "ls-tree", "-z", tree)
+		if err != nil {
+			return false
+		}
+		tree = ""
+		found := false
+		for _, entry := range strings.Split(out, "\x00") {
+			// <mode> <type> <object>\t<name>
+			meta, n, ok := strings.Cut(entry, "\t")
+			if f := strings.Fields(meta); ok && n == name && len(f) == 3 {
+				found = true
+				if f[1] == "tree" {
+					tree = f[2]
+				}
+				break
+			}
+		}
+		switch {
+		case !found:
+			return true
+		case i == len(parts)-1:
+			return false // It is there.
+		case tree == "":
+			return true // A file or submodule has nothing under it.
+		}
+	}
+	return false
+}
+
 // cleanPath checks a repository-relative path taken from a settings file.
 func cleanPath(p string) error {
 	switch {
