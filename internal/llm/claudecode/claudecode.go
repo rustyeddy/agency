@@ -1,6 +1,7 @@
 // Package claudecode runs a role through the Claude Code CLI (`claude -p`) on
 // the operator's Claude subscription. The CLI is limited to read and search
-// tools, and API credentials are never passed on, so it cannot bill the API:
+// tools unless the caller also allows file edits (never a shell, the web or
+// MCP), and API credentials are never passed on, so it cannot bill the API:
 // before every call the CLI itself must report a subscription login, and a
 // result is accepted as plan-billed only when the session used no API key and
 // its rate-limit event says the call did not use extra usage. Nothing here
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -31,16 +33,29 @@ const (
 	// subscriptionAuth is the `claude auth status` authMethod of a claude.ai
 	// subscription login.
 	subscriptionAuth = "claude.ai"
+	// TokenVar is where the CLI reads a token made by `claude setup-token`.
+	TokenVar = "CLAUDE_CODE_OAUTH_TOKEN"
+	// defaultPermissionMode denies whatever was not allowed, without asking.
+	defaultPermissionMode = "dontAsk"
 )
 
-// Tools are the only built-in tools the CLI may use: read and search, no
-// shell, no edits, no web.
-var Tools = []string{"Read", "Grep", "Glob"}
+// DefaultTools are the built-in tools of an Agent that names none: read and
+// search, no shell, no edits, no web.
+var DefaultTools = []string{"Read", "Grep", "Glob"}
+
+// allowedTools and allowedModes are all an Agent may be configured with.
+var (
+	allowedTools = []string{"Read", "Grep", "Glob", "Edit", "Write"}
+	allowedModes = []string{defaultPermissionMode, "acceptEdits"}
+)
+
+// envName is a portable environment variable name.
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // EnvNames are the only variables the CLI receives, when set. ANTHROPIC_API_KEY,
 // ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, the Bedrock/Vertex switches and the
 // like are not among them, so the CLI can only use its stored subscription
-// login (CLAUDE_CODE_OAUTH_TOKEN is not passed either).
+// login (CLAUDE_CODE_OAUTH_TOKEN is passed only when Agent.TokenEnv asks).
 var EnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "CLAUDE_CONFIG_DIR",
 	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
 	"SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"}
@@ -65,8 +80,8 @@ var ErrAPIBilling = fmt.Errorf("claude code would bill the API, not the subscrip
 var ErrExtraUsage = fmt.Errorf("claude code call was not confirmed to stay within the plan (extra usage): %w", llm.ErrRefused)
 
 // ErrToolPolicy is wrapped by the error of a call whose session offered tools
-// outside the read-only set. Terminal, like ErrAPIBilling.
-var ErrToolPolicy = fmt.Errorf("claude code offered tools outside the read-only set: %w", llm.ErrRefused)
+// outside the configured set. Terminal, like ErrAPIBilling.
+var ErrToolPolicy = fmt.Errorf("claude code offered tools outside the configured set: %w", llm.ErrRefused)
 
 // Agent runs one model through `claude -p`.
 type Agent struct {
@@ -75,6 +90,30 @@ type Agent struct {
 	Dir   string // Working directory; empty means a fresh temporary directory per call.
 	Env   []string
 
+	// Tools are the built-in tools the CLI may use, out of Read, Grep, Glob,
+	// Edit and Write; empty means DefaultTools. A call with any other name is
+	// refused before the CLI starts.
+	Tools []string
+	// PermissionMode is "dontAsk" (also when empty) or "acceptEdits".
+	PermissionMode string
+	// Timeout bounds the model call; zero means the caller's context alone.
+	Timeout time.Duration
+	// TokenEnv is the name (not the value) of a host variable holding a token
+	// made by `claude setup-token`, passed to the CLI as TokenVar. It changes
+	// no check: the call is still refused unless the CLI reports the same
+	// subscription login as without it. The value is removed from the CLI's
+	// output and from errors.
+	TokenEnv string
+	// Launch, if set, turns a CLI invocation into the process to start, for
+	// example to run it in a container. args and env are what Path would have
+	// received. It is used for `auth status` and for the model call alike, so
+	// the login checked is the one the call uses.
+	Launch func(dir string, args, env []string) (Command, error)
+	// Strict requires exactly one well-formed result event, and adds the end of
+	// stderr to errors.
+	Strict bool
+
+	getenv      func(string) string
 	now         func() time.Time
 	authTimeout time.Duration
 
@@ -89,9 +128,21 @@ var (
 	_ llm.QuotaReader = (*Agent)(nil)
 )
 
+// Command is the process Launch wants started.
+type Command struct {
+	Path string
+	Args []string
+	Env  []string
+	// Abort, if set, is called when the process did not end by itself (killed,
+	// timed out, cancelled or never started), to stop what it left running.
+	Abort func(context.Context) error
+}
+
 // New returns an agent for the executable at path.
 func New(path, model, dir string, getenv func(string) string) *Agent {
-	return &Agent{Path: path, Model: model, Dir: dir, Env: proc.Env(getenv, EnvNames), now: time.Now, authTimeout: authTimeout}
+	return &Agent{Path: path, Model: model, Dir: dir, Env: proc.Env(getenv, EnvNames),
+		Tools: slices.Clone(DefaultTools), PermissionMode: defaultPermissionMode,
+		getenv: getenv, now: time.Now, authTimeout: authTimeout}
 }
 
 func (a *Agent) workdir() (string, func(), error) {
@@ -132,60 +183,188 @@ func (a *Agent) Quota(context.Context) (llm.Quota, error) {
 	return llm.Quota{}, fmt.Errorf("%w: Claude Code reports usage only after a call, and no earlier call's windows are current", llm.ErrQuotaUnknown)
 }
 
-// checkAuth asks the CLI, with the minimal environment and before every call,
-// how it would authenticate: a subscription login, or something that bills an API. It makes
-// no model call and reads only three fields of the answer.
-func (a *Agent) checkAuth(ctx context.Context, dir string) error {
-	res, rerr := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: 1 << 20, Timeout: a.authTimeout,
+// policy returns the configured tools and permission mode, or an error if
+// either is not one an Agent may have.
+func (a *Agent) policy() ([]string, string, error) {
+	tools, mode := a.Tools, a.PermissionMode
+	if len(tools) == 0 {
+		tools = DefaultTools
+	}
+	if mode == "" {
+		mode = defaultPermissionMode
+	}
+	for _, t := range tools {
+		if !slices.Contains(allowedTools, t) {
+			return nil, "", fmt.Errorf("claude code: tool %q may not be configured, only %v: %w", t, allowedTools, ErrToolPolicy)
+		}
+	}
+	if !slices.Contains(allowedModes, mode) {
+		return nil, "", fmt.Errorf("claude code: permission mode %q may not be configured, only %v: %w", mode, allowedModes, ErrToolPolicy)
+	}
+	return tools, mode, nil
+}
+
+// environ is the CLI's environment, and the token in it if TokenEnv is set.
+func (a *Agent) environ() (env []string, token string, err error) {
+	env = slices.Clone(a.Env)
+	if a.TokenEnv == "" {
+		return env, "", nil
+	}
+	// The name is not echoed: a token given here by mistake must not be printed.
+	if !envName.MatchString(a.TokenEnv) {
+		return nil, "", errors.New("claude code: TokenEnv is not an environment variable name")
+	}
+	if a.getenv != nil {
+		token = a.getenv(a.TokenEnv)
+	}
+	if token == "" {
+		return nil, "", fmt.Errorf("claude code: the environment variable %s, named by TokenEnv, is empty or not set", a.TokenEnv)
+	}
+	return append(env, TokenVar+"="+token), token, nil
+}
+
+// exec runs the CLI, through Launch if set. abortErr is a failure to stop a
+// process that did not end by itself; launchErr means nothing was run.
+func (a *Agent) exec(ctx context.Context, spec proc.Spec) (res proc.Result, runErr, abortErr, launchErr error) {
+	var abort func(context.Context) error
+	spec.Path = a.Path
+	if a.Launch != nil {
+		c, err := a.Launch(spec.Dir, spec.Args, spec.Env)
+		if err != nil {
+			return res, nil, nil, fmt.Errorf("claude code: %w", err)
+		}
+		spec.Path, spec.Args, spec.Env, abort = c.Path, c.Args, c.Env, c.Abort
+	}
+	res, runErr = proc.Run(ctx, spec)
+	if abort != nil && runErr != nil && (res.ExitCode == -1 || res.TimedOut || ctx.Err() != nil) {
+		abortErr = abort(ctx)
+	}
+	return res, runErr, abortErr, nil
+}
+
+// scrub removes the token from what the CLI printed.
+func scrub(b []byte, token string) []byte {
+	if token == "" {
+		return b
+	}
+	return bytes.ReplaceAll(b, []byte(token), []byte("[redacted]"))
+}
+
+// withStderr adds the end of stderr to err in Strict mode, if not already there.
+func (a *Agent) withStderr(err error, stderr []byte) error {
+	msg := excerpt(stderr)
+	if !a.Strict || err == nil || msg == "" || strings.Contains(err.Error(), msg) {
+		return err
+	}
+	return fmt.Errorf("%w: stderr: %s", err, msg)
+}
+
+// checkAuth asks the CLI, with the same environment and launcher as the call and
+// before every call, how it would authenticate: a subscription login, or
+// something that bills an API. It makes no model call and reads only three
+// fields of the answer.
+func (a *Agent) checkAuth(ctx context.Context, dir string, env []string, token string) error {
+	res, rerr, aerr, lerr := a.exec(ctx, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}})
+	if lerr != nil {
+		return lerr
+	}
+	res.Stdout, res.Stderr = scrub(res.Stdout, token), scrub(res.Stderr, token)
 	var s struct {
 		LoggedIn   bool   `json:"loggedIn"`
 		AuthMethod string `json:"authMethod"`
 		Provider   string `json:"apiProvider"`
 	}
+	fail := func(err error) error {
+		err = a.withStderr(err, res.Stderr)
+		if aerr != nil {
+			err = fmt.Errorf("%w; %w", err, aerr)
+		}
+		return err
+	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return fail(ctx.Err())
 	}
 	if rerr != nil { // A nonzero exit or a timeout is no confirmation, whatever it printed.
-		return fmt.Errorf("claude code: `auth status` failed (%s); cannot confirm the login, refusing to run: %w", llm.Redact(rerr.Error()), ErrAPIBilling)
+		return fail(fmt.Errorf("claude code: `auth status` failed (%s); cannot confirm the login, refusing to run: %w", llm.Redact(rerr.Error()), ErrAPIBilling))
 	}
 	if jerr := json.Unmarshal(res.Stdout, &s); jerr != nil {
-		return fmt.Errorf("claude code: cannot confirm the login (auth status unreadable); refusing to run: %w", ErrAPIBilling)
+		return fail(fmt.Errorf("claude code: cannot confirm the login (auth status unreadable); refusing to run: %w", ErrAPIBilling))
 	}
 	if !s.LoggedIn || s.AuthMethod != subscriptionAuth || s.Provider != "firstParty" {
-		return fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, provider %q); refusing to run: %w",
-			s.AuthMethod, s.Provider, ErrAPIBilling)
+		return fail(fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, provider %q); refusing to run: %w",
+			s.AuthMethod, s.Provider, ErrAPIBilling))
 	}
 	return nil
 }
 
+var errNoTools = errors.New("claude code: agency tools are not available through the Claude Code CLI provider")
+
 // Run sends the instructions and prompt on standard input and returns the
-// result. Tool calls are not supported.
+// result, in Dir or else in a temporary directory removed afterwards. Tool
+// calls are not supported.
 func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) {
 	if len(req.Tools) > 0 || len(req.History) > 0 {
-		return llm.Response{}, errors.New("claude code: agency tools are not available through the Claude Code CLI provider")
+		return llm.Response{}, errNoTools
 	}
 	dir, cleanup, err := a.workdir()
 	if err != nil {
 		return llm.Response{}, err
 	}
 	defer cleanup()
-	if err := a.checkAuth(ctx, dir); err != nil {
+	return a.RunIn(ctx, dir, req)
+}
+
+// RunIn is Run with dir as the CLI's working directory. It never removes dir.
+func (a *Agent) RunIn(ctx context.Context, dir string, req llm.Request) (llm.Response, error) {
+	if len(req.Tools) > 0 || len(req.History) > 0 {
+		return llm.Response{}, errNoTools
+	}
+	if dir == "" {
+		return llm.Response{}, errors.New("claude code: no working directory")
+	}
+	allowed, mode, err := a.policy()
+	if err != nil {
 		return llm.Response{}, err
 	}
-	tools := strings.Join(Tools, ",")
-	res, runErr := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: outputLimit,
+	env, token, err := a.environ()
+	if err != nil {
+		return llm.Response{}, err
+	}
+	if err := a.checkAuth(ctx, dir, env, token); err != nil {
+		return llm.Response{}, err
+	}
+	tools := strings.Join(allowed, ",")
+	res, runErr, abortErr, lerr := a.exec(ctx, proc.Spec{Dir: dir, Env: env, Limit: outputLimit, Timeout: a.Timeout,
 		Stdin: req.Instructions + "\n\n" + req.Prompt,
 		Args: []string{"-p", "--output-format", "stream-json", "--verbose", "--model", a.Model,
-			"--restricted", "--tools=" + tools, "--allowedTools=" + tools, "--permission-mode", "dontAsk",
+			"--restricted", "--tools=" + tools, "--allowedTools=" + tools, "--permission-mode", mode,
 			"--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"}})
+	if lerr != nil {
+		return llm.Response{}, lerr
+	}
+	res.Stdout, res.Stderr = scrub(res.Stdout, token), scrub(res.Stderr, token)
+	out, err := a.judge(ctx, allowed, res, runErr)
+	err = a.withStderr(err, res.Stderr)
+	if err != nil && abortErr != nil {
+		err = fmt.Errorf("%w; %w", err, abortErr)
+	}
+	return out, err
+}
+
+// judge decides what a finished model call amounts to.
+func (a *Agent) judge(ctx context.Context, allowed []string, res proc.Result, runErr error) (llm.Response, error) {
 	ev := parse(res.Stdout)
+	var badResult error
+	if a.Strict {
+		badResult = checkResult(res.Stdout)
+	}
 	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage, Served: llm.Served{Model: ev.model}, Quota: ev.quota}
 	// Exhaustion is recognised on its own, whether or not billing was
 	// confirmed: the call is then not a plan call (its billing stays unknown),
 	// but the plan is out and the fallback may take over.
 	limited := ev.limited || (ev.isError && llm.QuotaMessage(ev.errText))
-	// Plan billing needs all three: no API key, the read-only tools, and a
+	// Plan billing needs all three: no API key, only the configured tools, and a
 	// rate-limit event that says no extra usage was used.
 	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource && ev.overage != nil && !*ev.overage
 	// Order matters: an affirmative API-billing or extra-usage indication, or a
@@ -197,9 +376,9 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the session authenticated with apiKeySource %q, not a subscription login: %w",
 			llm.Redact(ev.apiKeySource), ErrAPIBilling)
-	case ev.initSeen && !subset(ev.tools, Tools):
+	case ev.initSeen && !subset(ev.tools, allowed):
 		out.Billing = ""
-		return out, fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(ev.tools, ",")), Tools)
+		return out, fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(ev.tools, ",")), allowed)
 	case ev.overage != nil && *ev.overage:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the rate-limit event says the call used extra usage: %w", ErrExtraUsage)
@@ -219,6 +398,11 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 		return out, runErr
 	case ev.isError:
 		return out, classify(ev.errText)
+	case badResult != nil:
+		if runErr != nil {
+			return out, fmt.Errorf("claude code: %w: %w", badResult, runErr)
+		}
+		return out, fmt.Errorf("claude code: %w", badResult)
 	case runErr != nil:
 		return out, classify(excerpt(res.Stderr) + " " + runErr.Error())
 	case !ev.resultSeen:
@@ -266,6 +450,7 @@ func trim(s string) string {
 	return s
 }
 
+// excerpt is the end of b, redacted.
 func excerpt(b []byte) string {
 	s := strings.TrimSpace(llm.Redact(string(b)))
 	if len(s) > errExcerpt {
@@ -362,17 +547,18 @@ func parse(out []byte) events {
 	sc.Buffer(make([]byte, 0, 64<<10), outputLimit)
 	for sc.Scan() {
 		var e struct {
-			Type         string         `json:"type"`
-			Subtype      string         `json:"subtype"`
-			APIKeySource string         `json:"apiKeySource"`
-			Model        string         `json:"model"`
-			Tools        []string       `json:"tools"`
-			IsError      bool           `json:"is_error"`
-			Result       string         `json:"result"`
-			Errors       []string       `json:"errors"`
-			TotalCost    *float64       `json:"total_cost_usd"`
-			Info         *rateLimitInfo `json:"rate_limit_info"`
-			Usage        *struct {
+			Type         string   `json:"type"`
+			Subtype      string   `json:"subtype"`
+			APIKeySource string   `json:"apiKeySource"`
+			Model        string   `json:"model"`
+			Tools        []string `json:"tools"`
+			IsError      bool     `json:"is_error"`
+			Result       string   `json:"result"`
+			Errors       []string `json:"errors"`
+			// Raw, so that a bad value makes only the cost unknown.
+			TotalCost json.RawMessage `json:"total_cost_usd"`
+			Info      *rateLimitInfo  `json:"rate_limit_info"`
+			Usage     *struct {
 				// Pointers: an absent count is unknown, never 0.
 				Input      *int `json:"input_tokens"`
 				Output     *int `json:"output_tokens"`
@@ -417,16 +603,76 @@ func parse(out []byte) events {
 				// Claude reports cache reads and writes outside input_tokens. An
 				// absent input_tokens leaves the input total unknown.
 				ev.usage = llm.Usage{OutputTokens: u.Output,
-					CacheReadTokens: u.CacheRead, CacheWriteTokens: u.CacheWrite, NotionalCost: e.TotalCost}
+					CacheReadTokens: u.CacheRead, CacheWriteTokens: u.CacheWrite}
 				// A negative input_tokens stays as is, invalid, rather than
 				// being masked by the cache counts added to it.
 				if ev.usage.InputTokens = u.Input; u.Input != nil && *u.Input >= 0 {
 					ev.usage.InputTokens = llm.Count(*u.Input + max(deref(u.CacheRead), 0) + max(deref(u.CacheWrite), 0))
 				}
 			}
+			ev.usage.NotionalCost = cost(e.TotalCost)
 		}
 	}
 	return ev
+}
+
+// cost is total_cost_usd: nil (unknown, not zero) if absent, null, negative or
+// not a number.
+func cost(raw json.RawMessage) *float64 {
+	var c *float64
+	if json.Unmarshal(raw, &c) != nil || c == nil || *c < 0 {
+		return nil
+	}
+	return c
+}
+
+// resultLine spots a result event in a line that is not valid JSON.
+var resultLine = regexp.MustCompile(`"type"\s*:\s*"result"`)
+
+// checkResult is the Strict check: exactly one result event, well formed, with
+// subtype and is_error. Other lines, JSON or not, are skipped.
+func checkResult(out []byte) (err error) {
+	count := 0
+	for line := range bytes.SplitSeq(out, []byte("\n")) {
+		// A map, because struct decoding would match keys ignoring case.
+		var m map[string]json.RawMessage
+		if json.Unmarshal(line, &m) != nil {
+			if resultLine.Match(line) {
+				err = errors.New("malformed result event")
+			}
+			continue
+		}
+		var typ string
+		if json.Unmarshal(m["type"], &typ) != nil || typ != "result" {
+			continue
+		}
+		count++
+		var subtype, result string
+		var isError *bool
+		var errs []string
+		field := func(name string, to any) {
+			if raw, ok := m[name]; ok && json.Unmarshal(raw, to) != nil {
+				err = fmt.Errorf("malformed result event: bad %s", name)
+			}
+		}
+		field("subtype", &subtype)
+		field("is_error", &isError)
+		field("result", &result)
+		field("errors", &errs)
+		switch {
+		case subtype == "":
+			err = errors.New("the result event has no subtype")
+		case isError == nil:
+			err = errors.New("the result event has no is_error")
+		}
+	}
+	switch {
+	case count > 1:
+		return fmt.Errorf("the run had %d result events, want exactly one", count)
+	case count == 0 && err == nil:
+		return errors.New("the run ended without a result event")
+	}
+	return err
 }
 
 func deref(p *int) int {

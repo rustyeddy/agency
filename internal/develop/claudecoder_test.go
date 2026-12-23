@@ -6,11 +6,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rustyeddy/agency/internal/llm"
+	"github.com/rustyeddy/agency/internal/llm/claudecode"
 	"github.com/rustyeddy/agency/internal/proc"
 )
 
@@ -36,7 +37,22 @@ func fakeWorktree(t *testing.T) (checkout, dir string) {
 	return checkout, dir
 }
 
-const okEvent = `echo '{"type":"result","subtype":"success","is_error":false,"result":"did it","total_cost_usd":0.25}'`
+// What a subscription session prints: the login `auth status` reports, the init
+// and rate-limit events of a call, and its result.
+const (
+	planAuth   = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}`
+	initEvent  = `{"type":"system","subtype":"init","apiKeySource":"none","tools":["Read","Edit","Write","Grep","Glob"]}`
+	rateEvent  = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false}}`
+	planEvents = "echo '" + initEvent + "'\necho '" + rateEvent + "'\n"
+	resultLine = `echo '{"type":"result","subtype":"success","is_error":false,"result":"did it","total_cost_usd":0.25}'`
+	okEvent    = planEvents + resultLine
+)
+
+// claudeScript is a claude that reports a subscription login and then does body.
+func claudeScript(t *testing.T, body string) string {
+	t.Helper()
+	return script(t, "if [ \"$1\" = auth ]; then echo '"+planAuth+"'; exit 0; fi\n"+body)
+}
 
 func TestClaudeCoderSuccess(t *testing.T) {
 	if _, err := os.Stat("/proc/self/environ"); err != nil {
@@ -44,16 +60,12 @@ func TestClaudeCoderSuccess(t *testing.T) {
 	}
 	checkout, dir := fakeWorktree(t)
 	seen := t.TempDir()
-	path := script(t, `cat > '`+seen+`/prompt'
+	path := claudeScript(t, `cat > '`+seen+`/prompt'
 printf '%s\n' "$@" > '`+seen+`/args'
 cat /proc/$$/environ > '`+seen+`/env'
 echo edited > made.txt
-echo '{"type":"system","subtype":"init"}'
 `+okEvent)
-	allowed := map[string]string{"PATH": os.Getenv("PATH"), "HOME": seen, "USER": "someone",
-		"LOGNAME": "someone", "CLAUDE_CONFIG_DIR": seen}
-	env := map[string]string{"HTTPS_PROXY": "http://u:secret@proxy"}
-	maps.Copy(env, allowed)
+	env := map[string]string{"PATH": os.Getenv("PATH"), "HOME": seen, "CLAUDE_CONFIG_DIR": seen}
 	for _, name := range credentialNames {
 		env[name] = "secret"
 	}
@@ -78,65 +90,30 @@ echo '{"type":"system","subtype":"init"}'
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)
 		}
 	}
-	args := strings.Split(strings.TrimSpace(read(t, filepath.Join(seen, "args"))), "\n")
-	// values returns what follows flag, up to the next flag.
-	values := func(flag string) []string {
-		i := slices.Index(args, flag)
-		if i < 0 {
-			t.Fatalf("no %s in %q", flag, args)
-		}
-		j := i + 1
-		for j < len(args) && !strings.HasPrefix(args[j], "-") {
-			j++
-		}
-		return args[i+1 : j]
-	}
-	tools := []string{"Read", "Edit", "Write", "Grep", "Glob"}
-	for flag, want := range map[string][]string{
-		"--allowedTools": tools, "--tools": tools, "--model": {"claude-sonnet-5-6"},
-		"--output-format": {"stream-json"}, "--permission-mode": {"acceptEdits"},
-	} {
-		if got := values(flag); !slices.Equal(got, want) {
-			t.Errorf("%s = %q, want %q", flag, got, want)
+	args := read(t, filepath.Join(seen, "args"))
+	for _, want := range []string{"\n--model\nclaude-sonnet-5-6\n", "\n--tools=Read,Edit,Write,Grep,Glob\n",
+		"\n--allowedTools=Read,Edit,Write,Grep,Glob\n", "\n--permission-mode\nacceptEdits\n", "\n--restricted\n"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("args lack %q:\n%s", want, args)
 		}
 	}
-	for _, flag := range []string{"-p", "--verbose", "--no-session-persistence", "--restricted", "--strict-mcp-config", "--disable-slash-commands"} {
-		if got := values(flag); len(got) != 0 {
-			t.Errorf("%s is followed by %q", flag, got)
+	got2 := read(t, filepath.Join(seen, "env"))
+	for _, name := range credentialNames {
+		if strings.Contains(got2, name+"=") {
+			t.Errorf("the CLI received %s", name)
 		}
 	}
-	if slices.Contains(args, "Bash") {
-		t.Errorf("args offer Bash: %q", args)
-	}
-	assertEnv(t, filepath.Join(seen, "env"), allowed)
 }
 
 var credentialNames = []string{"GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}
 
-// assertEnv fails unless the /proc environ copy at path holds exactly want.
-func assertEnv(t *testing.T, path string, want map[string]string) {
-	t.Helper()
-	got := map[string]string{}
-	for entry := range strings.SplitSeq(strings.TrimSuffix(read(t, path), "\x00"), "\x00") {
-		name, value, _ := strings.Cut(entry, "=")
-		got[name] = value
-	}
-	if !maps.Equal(got, want) {
-		t.Errorf("environment = %q, want %q", got, want)
-	}
-}
-
 func TestClaudeCoderHostToken(t *testing.T) {
-	if _, err := os.Stat("/proc/self/environ"); err != nil {
-		t.Skip("/proc is not available")
-	}
 	_, dir := fakeWorktree(t)
 	seen := t.TempDir()
-	path := script(t, `printf '%s\n' "$@" > '`+seen+`/args'
-cat /proc/$$/environ > '`+seen+`/env'
+	path := claudeScript(t, `printf '%s\n' "$@" > '`+seen+`/args'
+printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" > '`+seen+`/token'
 `+okEvent)
-	env := map[string]string{"HOME": seen, "MY_TOKEN": "tok-value", "ANTHROPIC_API_KEY": "secret",
-		"CLAUDE_CODE_OAUTH_TOKEN": "inherited"}
+	env := map[string]string{"HOME": seen, "MY_TOKEN": "tok-value", "CLAUDE_CODE_OAUTH_TOKEN": "inherited"}
 	_, err := ClaudeCoder{Host: true, Path: path, TokenEnv: "MY_TOKEN",
 		Getenv: func(n string) string { return env[n] }}.Code(context.Background(), dir, Plan{})
 	if err != nil {
@@ -145,104 +122,73 @@ cat /proc/$$/environ > '`+seen+`/env'
 	if args := read(t, filepath.Join(seen, "args")); strings.Contains(args, "tok-value") {
 		t.Errorf("token on the command line:\n%s", args)
 	}
-	assertEnv(t, filepath.Join(seen, "env"), map[string]string{"HOME": seen, "CLAUDE_CODE_OAUTH_TOKEN": "tok-value"})
+	if got := read(t, filepath.Join(seen, "token")); got != "tok-value" {
+		t.Errorf("CLAUDE_CODE_OAUTH_TOKEN = %q", got)
+	}
 }
 
 func TestClaudeCoderUnknownCost(t *testing.T) {
 	_, dir := fakeWorktree(t)
-	path := script(t, `echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'`)
+	path := claudeScript(t, planEvents+`echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'`)
 	got, err := ClaudeCoder{Host: true, Path: path}.Code(context.Background(), dir, Plan{})
 	if err != nil || got.CostUSD != nil {
 		t.Fatalf("result = %+v, err = %v", got, err)
 	}
 }
 
-func TestClaudeCoderFailures(t *testing.T) {
+// The adapter's refusals and failures reach the caller, still recognisable.
+func TestClaudeCoderPassesAdapterErrorsThrough(t *testing.T) {
 	_, dir := fakeWorktree(t)
 	tests := []struct {
 		name, body string
-		want       []string // Error substrings.
+		want       error
+		cost       bool // The call ran and reported a cost.
 	}{
-		{"is_error", `echo '{"type":"result","subtype":"success","is_error":true,"result":"gave up"}'`, []string{"gave up"}},
-		{"error subtype", `echo '{"type":"result","subtype":"error_max_turns"}'`, []string{"error_max_turns"}},
-		{"no result event", `echo '{"type":"system","subtype":"init"}'; echo oops >&2`, []string{"without a result", "oops"}},
-		{"non-zero exit", okEvent + `; echo boom >&2; exit 3`, []string{"status 3", "stderr: boom"}},
-		{"truncated", okEvent + `; head -c 9000000 /dev/zero`, []string{"output exceeded"}},
+		{"api key", strings.Replace(okEvent, `"none"`, `"ANTHROPIC_API_KEY"`, 1), claudecode.ErrAPIBilling, true},
+		{"extra tool", strings.Replace(okEvent, `"Glob"]`, `"Glob","Bash"]`, 1), claudecode.ErrToolPolicy, true},
+		{"extra usage", strings.Replace(okEvent, `"isUsingOverage":false`, `"isUsingOverage":true`, 1), claudecode.ErrExtraUsage, true},
+		{"quota", planEvents + `echo '{"type":"result","subtype":"success","is_error":true,"result":"You have hit your session limit"}'`, llm.ErrQuota, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ClaudeCoder{Host: true, Path: script(t, tt.body)}.Code(context.Background(), dir, Plan{})
-			if err == nil {
-				t.Fatal("no error")
+			got, err := ClaudeCoder{Host: true, Path: claudeScript(t, tt.body)}.Code(context.Background(), dir, Plan{})
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("error = %v, want %v", err, tt.want)
 			}
-			for _, want := range tt.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error = %q, want %q", err, want)
-				}
+			if got.Summary != "" || (got.CostUSD != nil) != tt.cost {
+				t.Errorf("result = %+v", got)
 			}
 		})
 	}
+	t.Run("login", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		path := script(t, `[ "$1" = auth ] && { echo '{"loggedIn":true,"authMethod":"console","apiProvider":"firstParty"}'; exit 0; }
+touch '`+marker+`'`)
+		_, err := ClaudeCoder{Host: true, Path: path}.Code(context.Background(), dir, Plan{})
+		if !errors.Is(err, claudecode.ErrAPIBilling) || !errors.Is(err, llm.ErrRefused) {
+			t.Fatalf("error = %v", err)
+		}
+		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the model call ran: %v", err)
+		}
+	})
 }
 
-func TestClaudeCoderResultEvents(t *testing.T) {
+// The coder asks the adapter for its strict result check.
+func TestClaudeCoderIsStrict(t *testing.T) {
 	_, dir := fakeWorktree(t)
-	const ok = `"type":"result","subtype":"success","is_error":false`
-	line := func(s string) string { return "echo '" + s + "'\n" }
-	tests := []struct {
-		name, body string
-		want       string   // Error substring; empty means success.
-		cost       *float64 // Expected on success.
-	}{
-		{"two results", okEvent + "\n" + okEvent, "2 result events", nil},
-		{"error then success", line(`{"type":"result","subtype":"error_max_turns","is_error":true}`) + okEvent, "2 result events", nil},
-		{"is_error absent", line(`{"type":"result","subtype":"success"}`), "no is_error", nil},
-		{"is_error null", line(`{"type":"result","subtype":"success","is_error":null}`), "no is_error", nil},
-		{"is_error not a bool", line(`{"type":"result","subtype":"success","is_error":"no"}`), "bad is_error", nil},
-		{"subtype absent", line(`{"type":"result","is_error":false}`), "no subtype", nil},
-		{"result not a string", line(`{` + ok + `,"result":7}`), "bad result", nil},
-		{"cut-off after success", okEvent + "\n" + line(`{"type":"result","subtype":"succ`), "malformed result", nil},
-		{"cut-off alone", line(`{"type": "result",`), "malformed result", nil},
-		{"other case key", line(`{"Type":"result","subtype":"success","is_error":false}`), "without a result", nil},
-		{"other noise", line("not json") + okEvent, "", usd(0.25)},
-		{"cost string", line(`{` + ok + `,"total_cost_usd":"1.5"}`), "", nil},
-		{"cost null", line(`{` + ok + `,"total_cost_usd":null}`), "", nil},
-		{"cost overflow", line(`{` + ok + `,"total_cost_usd":1e999}`), "", nil},
-		{"cost negative", line(`{` + ok + `,"total_cost_usd":-1}`), "", nil},
-		{"cost zero", line(`{` + ok + `,"total_cost_usd":0}`), "", usd(0)},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := ClaudeCoder{Host: true, Path: script(t, tt.body)}.Code(context.Background(), dir, Plan{})
-			if tt.want != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.want) {
-					t.Fatalf("error = %v, want %q", err, tt.want)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if (got.CostUSD == nil) != (tt.cost == nil) || tt.cost != nil && *got.CostUSD != *tt.cost {
-				t.Errorf("cost = %v, want %v", got.CostUSD, tt.cost)
-			}
-		})
-	}
-}
-
-func TestClaudeCoderStderrExcerpt(t *testing.T) {
-	_, dir := fakeWorktree(t)
-	path := script(t, `head -c 1000 /dev/zero | tr '\0' x >&2; exit 1`)
+	path := claudeScript(t, okEvent+"\n"+resultLine+"\necho oops >&2")
 	_, err := ClaudeCoder{Host: true, Path: path}.Code(context.Background(), dir, Plan{})
-	if err == nil || strings.Count(err.Error(), "x") < 400 || strings.Contains(err.Error(), strings.Repeat("x", 401)) {
+	if err == nil || !strings.Contains(err.Error(), "2 result events") || !strings.Contains(err.Error(), "stderr: oops") {
 		t.Fatalf("error = %v", err)
 	}
 }
 
 func TestClaudeCoderTimeout(t *testing.T) {
 	_, dir := fakeWorktree(t)
-	path := script(t, "sleep 5")
+	path := claudeScript(t, planEvents+"sleep 5")
 	start := time.Now()
-	_, err := ClaudeCoder{Host: true, Path: path, Timeout: 100 * time.Millisecond}.Code(context.Background(), dir, Plan{})
+	_, err := ClaudeCoder{Host: true, Path: path, Timeout: 500 * time.Millisecond}.Code(context.Background(), dir, Plan{})
 	if !errors.Is(err, proc.ErrTimeout) {
 		t.Fatalf("error = %v", err)
 	}
@@ -253,7 +199,7 @@ func TestClaudeCoderTimeout(t *testing.T) {
 
 func TestClaudeCoderRefusesDirectory(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
-	path := script(t, "touch '"+marker+"'")
+	path := claudeScript(t, "touch '"+marker+"'")
 	dirs := refusedDirs(t)
 	dirs["file"] = path
 	for name, dir := range dirs {
@@ -298,4 +244,15 @@ func TestRequireWorktreeAcceptsLinked(t *testing.T) {
 	}
 }
 
-func usd(v float64) *float64 { return &v }
+// assertEnv fails unless the /proc environ copy at path holds exactly want.
+func assertEnv(t *testing.T, path string, want map[string]string) {
+	t.Helper()
+	got := map[string]string{}
+	for entry := range strings.SplitSeq(strings.TrimSuffix(read(t, path), "\x00"), "\x00") {
+		name, value, _ := strings.Cut(entry, "=")
+		got[name] = value
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("environment = %q, want %q", got, want)
+	}
+}

@@ -20,6 +20,7 @@ const (
 	// --timeout fires. It is the backstop for a kill that never happened.
 	timeoutGrace = 30 * time.Second
 	killTimeout  = 30 * time.Second
+	errExcerpt   = 400
 )
 
 // podmanEnvNames are the only variables the podman client receives, when set.
@@ -98,6 +99,15 @@ func killContainer(ctx context.Context, podman, name string) error {
 		return fmt.Errorf("podman kill %s: %w: %s", name, err, excerpt(string(res.Stderr)))
 	}
 	return nil
+}
+
+// excerpt is the first 400 bytes of s, trimmed.
+func excerpt(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > errExcerpt {
+		s = strings.ToValidUTF8(s[:errExcerpt], "")
+	}
+	return s
 }
 
 // goCaches returns the host's Go module and build caches as "go env" reports

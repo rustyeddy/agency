@@ -17,12 +17,14 @@ import (
 )
 
 // fakePodman records the arguments of each "run" and "kill", and the standard
-// input of a run, in the returned directory, then does body.
+// input of a run, in the returned directory, then does body. A run of
+// `auth status` is recorded as "auth" instead, and reports a subscription login.
 func fakePodman(t *testing.T, body string) (path, seen string) {
 	t.Helper()
 	seen = t.TempDir()
 	return script(t, `printf '%s\n' "$@" > '`+seen+`'/"$1"
 [ "$1" = run ] || exit 0
+case "$*" in *"auth status --json") mv '`+seen+`/run' '`+seen+`/auth'; echo '`+planAuth+`'; exit 0;; esac
 cat > '`+seen+`/stdin'
 `+body), seen
 }
@@ -31,7 +33,12 @@ cat > '`+seen+`/stdin'
 // checked and replaced by NAME.
 func recorded(t *testing.T, seen, prefix string) (args []string, name string) {
 	t.Helper()
-	args = strings.Split(strings.TrimSuffix(read(t, filepath.Join(seen, "run")), "\n"), "\n")
+	return recordedAs(t, seen, "run", prefix)
+}
+
+func recordedAs(t *testing.T, seen, file, prefix string) (args []string, name string) {
+	t.Helper()
+	args = strings.Split(strings.TrimSuffix(read(t, filepath.Join(seen, file)), "\n"), "\n")
 	i := slices.Index(args, "--name") + 1
 	if i == 0 || !regexp.MustCompile("^"+prefix+"[0-9a-f]{16}$").MatchString(args[i]) {
 		t.Fatalf("no container name in %q", args)
@@ -209,6 +216,14 @@ func fakeLogin(t *testing.T) (home, claude, binary string) {
 	return home, claude, binary
 }
 
+// assertSameContainer fails unless `auth status` ran in a container set up as
+// the call's was, up to the command given to claude.
+func assertSameContainer(t *testing.T, seen string, call []string) {
+	t.Helper()
+	auth, _ := recordedAs(t, seen, "auth", "agency-coder-")
+	assertArgs(t, auth, append(slices.Clone(call[:slices.Index(call, "-p")]), "auth", "status", "--json"))
+}
+
 func TestClaudeCoderContainerArguments(t *testing.T) {
 	_, dir := fakeWorktree(t)
 	home, claude, binary := fakeLogin(t)
@@ -223,7 +238,8 @@ func TestClaudeCoderContainerArguments(t *testing.T) {
 	if got.Summary != "did it" {
 		t.Errorf("result = %+v", got)
 	}
-	if s := read(t, filepath.Join(seen, "stdin")); s != coderPrompt(plan) {
+	req := coderRequest(plan)
+	if s := read(t, filepath.Join(seen, "stdin")); s != req.Instructions+"\n\n"+req.Prompt {
 		t.Errorf("stdin = %q", s)
 	}
 	tree := realPath(t, dir)
@@ -235,10 +251,10 @@ func TestClaudeCoderContainerArguments(t *testing.T) {
 		"-v", home+"/.claude/.credentials.json:/home/agency/.claude/.credentials.json:rw",
 		"--env", "HOME=/home/agency", "--env", "CLAUDE_CONFIG_DIR=/home/agency/.claude",
 		"docker.io/library/node:24-bookworm-slim", "/usr/local/bin/claude",
-		"-p", "--model", "claude-sonnet-5-6", "--output-format", "stream-json", "--verbose",
-		"--permission-mode", "acceptEdits", "--restricted", "--strict-mcp-config", "--disable-slash-commands",
-		"--tools", "Read", "Edit", "Write", "Grep", "Glob",
-		"--allowedTools", "Read", "Edit", "Write", "Grep", "Glob", "--no-session-persistence"))
+		"-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-5-6",
+		"--restricted", "--tools=Read,Edit,Write,Grep,Glob", "--allowedTools=Read,Edit,Write,Grep,Glob",
+		"--permission-mode", "acceptEdits", "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"))
+	assertSameContainer(t, seen, args)
 }
 
 func TestClaudeCoderContainerLogin(t *testing.T) {
@@ -304,10 +320,10 @@ func TestClaudeCoderContainerToken(t *testing.T) {
 		"--env", "CLAUDE_CODE_OAUTH_TOKEN",
 		"--env", "HOME=/home/agency", "--env", "CLAUDE_CONFIG_DIR=/home/agency/.claude",
 		"docker.io/library/node:24-bookworm-slim", "/usr/local/bin/claude",
-		"-p", "--model", "claude-sonnet-5-6", "--output-format", "stream-json", "--verbose",
-		"--permission-mode", "acceptEdits", "--restricted", "--strict-mcp-config", "--disable-slash-commands",
-		"--tools", "Read", "Edit", "Write", "Grep", "Glob",
-		"--allowedTools", "Read", "Edit", "Write", "Grep", "Glob", "--no-session-persistence"))
+		"-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-5-6",
+		"--restricted", "--tools=Read,Edit,Write,Grep,Glob", "--allowedTools=Read,Edit,Write,Grep,Glob",
+		"--permission-mode", "acceptEdits", "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"))
+	assertSameContainer(t, seen, args)
 }
 
 func TestClaudeCoderTokenErrors(t *testing.T) {
@@ -334,8 +350,8 @@ func TestClaudeCoderTokenErrors(t *testing.T) {
 func TestClaudeCoderContainerTimeout(t *testing.T) {
 	_, dir := fakeWorktree(t)
 	home, claude, _ := fakeLogin(t)
-	podman, seen := fakePodman(t, "exec sleep 30")
-	_, err := ClaudeCoder{Path: claude, PodmanPath: podman, Timeout: 200 * time.Millisecond,
+	podman, seen := fakePodman(t, planEvents+"exec sleep 30")
+	_, err := ClaudeCoder{Path: claude, PodmanPath: podman, Timeout: 500 * time.Millisecond,
 		Getenv: func(n string) string { return map[string]string{"HOME": home}[n] }}.Code(context.Background(), dir, Plan{})
 	if !errors.Is(err, proc.ErrTimeout) {
 		t.Fatalf("error = %v", err)

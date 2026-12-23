@@ -432,3 +432,235 @@ func TestNegativeInputIsNotMaskedByCache(t *testing.T) {
 		t.Fatalf("usage = %+v", u)
 	}
 }
+
+func TestConfiguredToolsAndPermissionMode(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	edits := strings.Replace(initPlan, `"Glob"`, `"Glob","Edit","Write"`, 1)
+	write(t, filepath.Join(data, "run.out"), edits+resultOK)
+	a := New(bin, "m", "", env(nil))
+	a.Tools, a.PermissionMode = []string{"Read", "Edit", "Write", "Grep", "Glob"}, "acceptEdits"
+	if _, err := a.Run(context.Background(), llm.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	argv := read(t, filepath.Join(data, "argv"))
+	for _, want := range []string{"--tools=Read,Edit,Write,Grep,Glob", "--allowedTools=Read,Edit,Write,Grep,Glob", "--permission-mode acceptEdits"} {
+		if !strings.Contains(argv, want) {
+			t.Errorf("argv %q lacks %q", argv, want)
+		}
+	}
+	// The same session is outside the default set, and Bash outside this one.
+	if _, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{}); !errors.Is(err, ErrToolPolicy) {
+		t.Errorf("default set: err = %v", err)
+	}
+	write(t, filepath.Join(data, "run.out"), strings.Replace(edits, `"Glob"`, `"Glob","Bash"`, 1)+resultOK)
+	if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, ErrToolPolicy) || strings.Contains(err.Error(), "read-only") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestDisallowedConfigurationNeverStartsTheCLI(t *testing.T) {
+	for name, set := range map[string]func(*Agent){
+		"bash":   func(a *Agent) { a.Tools = []string{"Read", "Bash"} },
+		"web":    func(a *Agent) { a.Tools = []string{"WebFetch"} },
+		"mcp":    func(a *Agent) { a.Tools = []string{"mcp__x__y"} },
+		"joined": func(a *Agent) { a.Tools = []string{"Read,Bash"} },
+		"bypass": func(a *Agent) { a.PermissionMode = "bypassPermissions" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			a := New(bin, "m", "", env(nil))
+			set(a)
+			if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, ErrToolPolicy) {
+				t.Fatalf("err = %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(data, "calls")); err == nil {
+				t.Error("the CLI ran")
+			}
+		})
+	}
+}
+
+func TestRunInUsesAndKeepsTheDirectory(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(bin, "m", t.TempDir(), env(map[string]string{"PATH": "/usr/bin:/bin"}))
+	if _, err := a.RunIn(context.Background(), dir, llm.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(read(t, filepath.Join(data, "pwd"))); got != dir {
+		t.Errorf("pwd = %q, want %q", got, dir)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("dir was removed: %v", err)
+	}
+	if _, err := a.RunIn(context.Background(), "", llm.Request{}); err == nil {
+		t.Error("an empty dir must be refused")
+	}
+}
+
+func TestLaunchWrapsAuthStatusAndTheCall(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+	dir := t.TempDir()
+	var launched []string
+	a := New("/opt/claude", "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+	a.Launch = func(d string, args, e []string) (Command, error) {
+		if d != dir {
+			t.Errorf("dir = %q", d)
+		}
+		launched = append(launched, args[0])
+		return Command{Path: bin, Args: args, Env: e, Abort: func(context.Context) error {
+			t.Error("a process that ended by itself was aborted")
+			return nil
+		}}, nil
+	}
+	if res, err := a.RunIn(context.Background(), dir, llm.Request{}); err != nil || res.Text != "hello" {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	if strings.Join(launched, " ") != "auth -p" {
+		t.Errorf("launched %q", launched)
+	}
+	a.Launch = func(string, []string, []string) (Command, error) { return Command{}, os.ErrPermission }
+	if _, err := a.RunIn(context.Background(), dir, llm.Request{}); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A killed `auth status` or call is aborted, and a failed abort is reported.
+func TestLaunchAbortsWhatDidNotEnd(t *testing.T) {
+	for _, stuck := range []string{"auth", "-p"} {
+		t.Run(stuck, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+			boom, aborted := errors.New("abort failed"), 0
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+			a.authTimeout, a.Timeout = 2*time.Second, 2*time.Second
+			a.Launch = func(_ string, args, e []string) (Command, error) {
+				c := Command{Path: bin, Args: args, Env: e, Abort: func(context.Context) error { aborted++; return boom }}
+				if args[0] == stuck {
+					c.Path, c.Args = "/bin/sh", []string{"-c", "exec sleep 30"}
+				}
+				return c, nil
+			}
+			if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, boom) || aborted != 1 {
+				t.Fatalf("aborted %d, err = %v", aborted, err)
+			}
+		})
+	}
+}
+
+// Token mode passes the token in the environment only, and relaxes no check.
+func TestTokenEnv(t *testing.T) {
+	const value = "very-secret-token-value"
+	vars := map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": value}
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+strings.Replace(resultOK, "hello", value, 1))
+	a := New(bin, "m", "", env(vars))
+	a.TokenEnv = "MY_TOKEN"
+	res, err := a.Run(context.Background(), llm.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read(t, filepath.Join(data, "env")), "CLAUDE_CODE_OAUTH_TOKEN="+value+"\n") {
+		t.Error("the CLI did not receive the token")
+	}
+	if strings.Contains(read(t, filepath.Join(data, "calls")), value) || strings.Contains(res.Text, value) {
+		t.Errorf("token in argv or output: %q", res.Text)
+	}
+
+	// Echoed by the CLI in an error, on stdout or stderr.
+	write(t, filepath.Join(data, "run.out"), initPlan+`{"type":"result","subtype":"success","is_error":true,"result":"bad `+value+`"}`+"\n")
+	a.Strict = true
+	if _, err := a.Run(context.Background(), llm.Request{}); err == nil || strings.Contains(err.Error(), value) {
+		t.Errorf("err = %v", err)
+	}
+
+	// What a setup token reports has not been observed; another value is refused.
+	write(t, filepath.Join(data, "auth.json"), `{"loggedIn":true,"authMethod":"`+value+`","apiProvider":"firstParty"}`)
+	if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, ErrAPIBilling) || strings.Contains(err.Error(), value) {
+		t.Errorf("err = %v", err)
+	}
+
+	for name, want := range map[string]string{"UNSET": "UNSET", value: "not an environment variable name"} {
+		bin, data := fakeClaude(t, planAuth)
+		a := New(bin, "m", "", env(vars))
+		a.TokenEnv = name
+		if _, err := a.Run(context.Background(), llm.Request{}); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), value) {
+			t.Errorf("err = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(data, "calls")); err == nil {
+			t.Error("the CLI ran")
+		}
+	}
+}
+
+// Unknown cost is nil, not zero, and does not depend on token counts.
+func TestCostKnownAndUnknown(t *testing.T) {
+	zero, some := 0.0, 0.25
+	for field, want := range map[string]*float64{
+		``: nil, `,"total_cost_usd":null`: nil, `,"total_cost_usd":"1.5"`: nil, `,"total_cost_usd":1e999`: nil,
+		`,"total_cost_usd":-1`: nil, `,"total_cost_usd":0`: &zero, `,"total_cost_usd":0.25`: &some,
+	} {
+		ev := parse([]byte(`{"type":"result","subtype":"success","is_error":false,"result":"x"` + field + "}\n"))
+		got := ev.usage.NotionalCost
+		if !ev.resultSeen || (got == nil) != (want == nil) || want != nil && *got != *want {
+			t.Errorf("%q: cost = %v, seen %v", field, got, ev.resultSeen)
+		}
+	}
+}
+
+func TestStrictResultCheck(t *testing.T) {
+	const ok = `"type":"result","subtype":"success","is_error":false`
+	for name, tc := range map[string]struct{ run, want string }{
+		"two results":           {resultOK + resultOK, "2 result events"},
+		"error then success":    {`{"type":"result","subtype":"error_max_turns","is_error":true}` + "\n" + resultOK, "2 result events"},
+		"is_error result":       {`{"type":"result","subtype":"success","is_error":true,"result":"gave up"}`, "gave up"},
+		"error subtype":         {`{"type":"result","subtype":"error_max_turns"}`, "error_max_turns"},
+		"no result":             {"", "without a result"},
+		"is_error absent":       {`{"type":"result","subtype":"success","result":"x"}`, "no is_error"},
+		"is_error null":         {`{"type":"result","subtype":"success","is_error":null}`, "no is_error"},
+		"is_error not a bool":   {`{"type":"result","subtype":"success","is_error":"no"}`, "bad is_error"},
+		"subtype absent":        {`{"type":"result","is_error":false,"result":"x"}`, "claude code: x"},
+		"result not a string":   {`{` + ok + `,"result":7}`, "bad result"},
+		"cut-off after success": {resultOK + `{"type":"result","subtype":"succ`, "malformed result"},
+		"cut-off alone":         {`{"type": "result",`, "malformed result"},
+		"other case key":        {`{"Type":"result","subtype":"success","is_error":false,"result":"x"}`, "without a result"},
+		"other noise":           {"not json\n" + resultOK, ""},
+		"truncated":             {resultOK + strings.Repeat("x", outputLimit), "output exceeded"},
+		"success":               {resultOK, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), initPlan+tc.run)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+			a.Strict = true
+			res, err := a.Run(context.Background(), llm.Request{})
+			if tc.want == "" {
+				if err != nil || res.Text != "hello" {
+					t.Fatalf("res = %+v err = %v", res, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) || res.Text != "" {
+				t.Fatalf("res = %+v err = %v, want %q", res, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestStrictErrorsEndWithTheEndOfStderr(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nhead -c 1000 /dev/zero | tr '\\0' x >&2; echo END >&2; exit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+	for _, strict := range []bool{false, true} {
+		a.Strict = strict
+		_, err := a.Run(context.Background(), llm.Request{})
+		if !errors.Is(err, ErrAPIBilling) || strings.Contains(err.Error(), "END") != strict || strings.Contains(err.Error(), strings.Repeat("x", errExcerpt+1)) {
+			t.Errorf("strict %v: err = %v", strict, err)
+		}
+	}
+}
