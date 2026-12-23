@@ -457,9 +457,15 @@ func TestToolFreeRefuses(t *testing.T) {
 		{"command", `{"type":"item.completed","item":{"type":"command_execution","command":"ls"}}` + "\n" + okOut, true},
 		{"started only", `{"type":"item.started","item":{"type":"mcp_tool_call"}}` + "\n" + okOut, true},
 		{"code mode warning", codeModeItem + okOut, false}, // As every real ToolFree run prints it.
-		{"code mode error", strings.Replace(codeModeItem, `"warning"`, `"error"`, 1) + okOut, true},
-		{"other warning", `{"type":"item.completed","item":{"type":"error","message":"rerouted","severity":"warning"}}` + "\n" + okOut, true},
-		{"error item", `{"type":"item.completed","item":{"type":"error","message":"x"}}` + "\n" + okOut, true},
+		{"unknown event", `{"type":"tool.called"}` + "\n" + okOut, true},
+		{"null event type", `{"type":null}` + "\n" + okOut, true},
+		{"number event type", `{"type":1}` + "\n" + okOut, true},
+		{"no event type", `{}` + "\n" + okOut, true},
+		{"item on a turn event", `{"type":"turn.started","item":{"type":"reasoning"}}` + "\n" + okOut, true},
+		{"every known event", `{"type":"thread.started"}` + "\n" + `{"type":"turn.started"}` + "\n" +
+			`{"type":"item.started","item":{"type":"reasoning"}}` + "\n" + `{"type":"item.updated","item":{"type":"reasoning"}}` + "\n" + okOut, false},
+		{"tool use after an error item", `{"type":"item.completed","item":{"type":"error","message":"usage limit reached"}}` + "\n" +
+			`{"type":"item.completed","item":{"type":"web_search"}}` + "\n" + okOut, true},
 		{"item without a type", `{"type":"item.completed","item":{}}` + "\n" + okOut, true},
 		{"item event without an item", `{"type":"item.completed"}` + "\n" + okOut, true},
 		{"not JSON", "warning: something\n" + okOut, true},
@@ -467,7 +473,7 @@ func TestToolFreeRefuses(t *testing.T) {
 		{"a key twice", `{"type":"item.completed","item":{"type":"command_execution","type":"reasoning"}}` + "\n" + okOut, true},
 		// Refusal comes before a reported limit, so it is never a fallback.
 		{"with a limit", `{"type":"item.completed","item":{"type":"web_search"}}` + "\n" + `{"type":"turn.failed","error":{"message":"usage limit reached"}}` + "\n", true},
-		{"truncated", okOut + strings.Repeat(`{"type":"x","pad":"`+strings.Repeat("a", 1000)+`"}`+"\n", outputLimit/1000+1), true},
+		{"truncated", okOut + strings.Repeat(`{"type":"turn.started","pad":"`+strings.Repeat("a", 1000)+`"}`+"\n", outputLimit/1000+1), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			bin, data := fakeCodex(t)
@@ -482,6 +488,37 @@ func TestToolFreeRefuses(t *testing.T) {
 				return
 			}
 			if !errors.Is(err, ErrToolUse) || !errors.Is(err, llm.ErrRefused) || errors.Is(err, llm.ErrQuota) || res.Text != "" {
+				t.Fatalf("res = %+v, err = %v", res, err)
+			}
+		})
+	}
+}
+
+// An error item is a failed run, not tool use, even if a message follows.
+func TestToolFreeErrorItem(t *testing.T) {
+	item := func(message, severity string) string {
+		return `{"type":"item.completed","item":{"type":"error","message":"` + message + `","severity":"` + severity + `"}}` + "\n"
+	}
+	generic := `{"type":"turn.failed","error":{"message":"boom"}}` + "\n"
+	for _, tt := range []struct {
+		name, out, message string
+		quota              bool
+	}{
+		{"error", item("something broke", "error") + okOut, "something broke", false},
+		{"other warning", item("rerouted", "warning") + okOut, "rerouted", false},
+		{"the known message as an error", item(codeModeOff, "error") + okOut, codeModeOff, false},
+		{"no message", `{"type":"item.completed","item":{"type":"error"}}` + "\n" + okOut, "reported an error", false},
+		{"quota", item("usage limit reached", "error") + okOut, "usage limit", true},
+		{"quota beside another failure", item("usage limit reached", "error") + generic, "usage limit", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin, data := fakeCodex(t)
+			write(t, filepath.Join(data, "exec.out"), tt.out)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+			a.ToolFree = true
+			res, err := a.Run(context.Background(), llm.Request{})
+			if err == nil || !strings.Contains(err.Error(), tt.message) || errors.Is(err, llm.ErrRefused) ||
+				errors.Is(err, llm.ErrQuota) != tt.quota || res.Text != "" {
 				t.Fatalf("res = %+v, err = %v", res, err)
 			}
 		})
