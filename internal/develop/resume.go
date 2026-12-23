@@ -1,0 +1,216 @@
+package develop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"time"
+
+	"github.com/rustyeddy/agency/internal/journal"
+	"github.com/rustyeddy/agency/internal/repo"
+)
+
+// ResumeOptions configure Resume.
+type ResumeOptions struct {
+	Dir     string          // Where to create the new worktree; see CreateWorktree.
+	Journal journal.Journal // Required: the one that holds the run.
+
+	// Limits of the whole run, the sessions before this one included. Zero
+	// means as recorded. They may be raised, never lowered; a run without a
+	// dollar cap cannot be given one.
+	MaxCalls int
+	MaxUSD   float64
+	Timeout  time.Duration
+}
+
+// Resume goes on with a run of Deliver that did not finish: one with no
+// recorded outcome, whose process died, or one that ended "interrupted" or
+// "limit". Every other outcome is final. The plan, approval, checks, author and
+// limits are the recorded ones; the coder and reviewer are not recorded and are
+// given again.
+//
+// No old worktree or branch is used, changed or deleted: a new worktree is made
+// at opts.Dir, on the branch of the run with -r2, -r3 and so on added, at the
+// commit of the last round that was committed, or the plan's base. Edits that
+// were not committed stay in the old worktree and are not used. A round with a
+// commit and no result has all its checks run again and is reviewed; a round
+// whose failed check or blocking findings were recorded is followed by the next
+// fix round; any other round is done again, which is not an extra fix round. An
+// approval therefore always comes from checks and a review of this session.
+//
+// A model call that was cut off is made again. The lost one counts toward
+// MaxCalls, and what it cost is unknown: under a dollar cap the run cannot be
+// resumed.
+//
+// Nothing is written, and the report is empty, if the run is refused: its
+// record is unusable or final, a limit is used up, or the plan, approval,
+// origin, commits or opts.Dir do not pass. Otherwise it is as Deliver.
+//
+// Resuming a run whose first process is still alive is safe for the result:
+// only one of them can record the next revision, and the other stops without an
+// approval. It may cost an extra model call. So may a call that outlives a
+// killed process: it goes on by itself, in the old worktree, until it ends.
+func Resume(ctx context.Context, checkout, runID string, coder Coder, reviewer Reviewer, opts ResumeOptions) (Report, error) {
+	began := time.Now()
+	d, err := resume(ctx, checkout, runID, coder, reviewer, opts)
+	if err != nil {
+		return Report{}, fmt.Errorf("resume run %s: %w", runID, err)
+	}
+	d.began = began
+	return d.drive(ctx, "resume", checkout, nil)
+}
+
+// resume checks everything about going on with a run, and writes nothing.
+func resume(ctx context.Context, checkout, runID string, coder Coder, reviewer Reviewer, opts ResumeOptions) (*delivery, error) {
+	switch {
+	case coder == nil || reviewer == nil:
+		return nil, errors.New("a coder and a reviewer are required")
+	case opts.MaxCalls < 0 || opts.Timeout < 0 || opts.MaxUSD < 0 || math.IsNaN(opts.MaxUSD) || math.IsInf(opts.MaxUSD, 0):
+		return nil, errors.New("a limit is negative or not a number")
+	}
+	s, rec, err := loadState(opts.Journal, runID)
+	if err != nil {
+		return nil, err
+	}
+	if err := resumable(s.Outcome); err != nil {
+		return nil, err
+	}
+	d := s.restore()
+	d.coder, d.reviewer = coder, reviewer
+	if err := d.raise(opts); err != nil {
+		return nil, err
+	}
+	d.opts.Dir, d.opts.Journal = opts.Dir, opts.Journal
+	if err := recordable(d.plan, d.approval, d.opts); err != nil {
+		return nil, err
+	}
+
+	head, commits := d.plan.Base, []string{}
+	for i, r := range d.report.Rounds {
+		if d.stages[i] != stageOpen {
+			head = r.Commit
+			commits = append(commits, r.Commit)
+		}
+	}
+	// First: below it, reading a missing object could fetch it.
+	if checkout != "" {
+		if err := repo.RefusePartialClone(ctx, checkout); err != nil {
+			return nil, err
+		}
+	}
+	branch := sessionBranch(d.plan, len(d.sessions)+1)
+	root, err := precheck(ctx, checkout, d.plan, d.approval, head, branch, opts.Dir)
+	if err != nil {
+		return nil, err
+	}
+	prev := d.plan.Base
+	for _, sha := range commits {
+		if err := onlyParent(ctx, root, sha, prev); err != nil {
+			return nil, fmt.Errorf("the recorded commits are not the run's chain: %w", err)
+		}
+		prev = sha
+	}
+
+	token := random(16)
+	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
+	d.log = runLog{journal: opts.Journal, id: runID, writer: token, created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
+	d.report.RunID = runID
+	return d, nil
+}
+
+// onlyParent fails unless sha is a commit of the repository at dir whose only
+// parent is prev.
+func onlyParent(ctx context.Context, dir, sha, prev string) error {
+	out, err := git(ctx, dir, "cat-file", "commit", sha)
+	if err != nil {
+		return err
+	}
+	return parentIs(out, sha, prev)
+}
+
+// raise applies the limits of opts and fails if one is lower than recorded or a
+// limit is used up.
+func (d *delivery) raise(opts ResumeOptions) error {
+	o := &d.opts
+	switch {
+	case opts.MaxCalls != 0 && opts.MaxCalls < o.MaxCalls:
+		return fmt.Errorf("MaxCalls %d is lower than the run's %d", opts.MaxCalls, o.MaxCalls)
+	case opts.Timeout != 0 && opts.Timeout < o.Timeout:
+		return fmt.Errorf("Timeout %s is lower than the run's %s", opts.Timeout, o.Timeout)
+	case opts.MaxUSD != 0 && (o.MaxUSD == 0 || opts.MaxUSD < o.MaxUSD):
+		return fmt.Errorf("MaxUSD %g is lower than the run's cap %g (0 is no cap)", opts.MaxUSD, o.MaxUSD)
+	}
+	o.MaxCalls, o.Timeout, o.MaxUSD = max(o.MaxCalls, opts.MaxCalls), max(o.Timeout, opts.Timeout), max(o.MaxUSD, opts.MaxUSD)
+	switch {
+	case len(d.report.Calls) >= o.MaxCalls:
+		return fmt.Errorf("%w: %d model calls were made; raise MaxCalls", errLimit, len(d.report.Calls))
+	case d.prior >= o.Timeout:
+		return fmt.Errorf("%w: the run has taken %s of %s; raise Timeout", errLimit, d.prior, o.Timeout)
+	case o.MaxUSD > 0 && metered(d.report.Calls) == nil:
+		return fmt.Errorf("%w: a metered call, perhaps one that was cut off, is of unknown cost, so the dollar cap cannot be kept", errLimit)
+	case o.MaxUSD > 0 && d.spent >= o.MaxUSD:
+		return fmt.Errorf("%w: metered calls cost $%.4f of a $%.4f cap; raise MaxUSD", errLimit, d.spent, o.MaxUSD)
+	}
+	return nil
+}
+
+// resumable fails for a final outcome.
+func resumable(o Outcome) error {
+	switch o {
+	case "", OutcomeInterrupted, OutcomeLimit:
+		return nil
+	}
+	return fmt.Errorf("the run is %s, which is final", o)
+}
+
+// Abandon marks a run that Resume would take as abandoned, for good. It deletes
+// nothing: the report's Sessions say what was left. A process still working on
+// the run stops at its next record.
+func Abandon(j journal.Journal, runID string) (Report, error) {
+	s, rec, err := loadState(j, runID)
+	if err == nil {
+		err = resumable(s.Outcome)
+	}
+	if err != nil {
+		return Report{}, fmt.Errorf("abandon run %s: %w", runID, err)
+	}
+	s.Outcome, s.Reason, s.Step = OutcomeAbandoned, "abandoned; no worktree or branch was deleted", stepNone
+	log := runLog{journal: j, id: runID, writer: random(16), created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
+	if err := log.append(s); err != nil {
+		return Report{}, fmt.Errorf("abandon run %s: %w", runID, err)
+	}
+	return loaded(runID, s), nil
+}
+
+// Load reads a run and writes nothing. A run with no recorded outcome has an
+// empty Outcome. Worktrees may hold uncommitted edits.
+func Load(j journal.Journal, runID string) (Report, error) {
+	s, _, err := loadState(j, runID)
+	if err != nil {
+		return Report{}, err
+	}
+	return loaded(runID, s), nil
+}
+
+// loaded is the report of a recorded state.
+func loaded(runID string, s runState) Report {
+	d := s.restore()
+	r := d.report
+	r.RunID, r.Outcome, r.Reason = runID, s.Outcome, s.Reason
+	if s.Outcome == "" {
+		r.Reason = "the run has not finished, or its process died"
+	}
+	if s.Outcome == OutcomeApproved {
+		r.Commit = r.Rounds[len(r.Rounds)-1].Commit
+	}
+	r.MeteredUSD = metered(r.Calls)
+	last := s.Sessions[len(s.Sessions)-1]
+	r.Worktree = Worktree{Path: last.Path, Branch: last.Branch, Base: last.Start}
+	for _, ses := range s.Sessions {
+		_, err := os.Lstat(ses.Path)
+		r.Sessions = append(r.Sessions, Session{Path: ses.Path, Branch: ses.Branch, Start: ses.Start, Exists: err == nil})
+	}
+	return r
+}

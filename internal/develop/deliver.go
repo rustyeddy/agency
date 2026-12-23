@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
+	"unicode/utf8"
 
+	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
 )
@@ -22,13 +25,14 @@ const (
 // Outcome is how a delivery ended.
 type Outcome string
 
-// The outcomes of Deliver.
+// The outcomes of a delivery.
 const (
 	OutcomeApproved    Outcome = "approved"    // Checks passed and the review approved.
 	OutcomeBlocked     Outcome = "blocked"     // Checks or findings remain after the fix rounds.
 	OutcomeLimit       Outcome = "limit"       // Time, calls, dollars or a plan's quota ran out.
 	OutcomeInterrupted Outcome = "interrupted" // The caller's context ended.
 	OutcomeFailed      Outcome = "failed"      // Anything else.
+	OutcomeAbandoned   Outcome = "abandoned"   // By Abandon.
 )
 
 // DeliverOptions configure Deliver.
@@ -37,11 +41,15 @@ type DeliverOptions struct {
 	Checks       []Check // Required; see RunChecks.
 	CheckOptions CheckOptions
 	Author       Identity // Of the commits.
+	// Journal is required; the run is recorded in it, for Resume, Abandon and
+	// Load.
+	Journal journal.Journal
 
-	// Timeout is of the whole run; zero means 2 hours. The run can end later
-	// than this: creating the worktree ignores the deadline and has its own
-	// one-minute limit, and short cleanup steps (stopping a check, reading HEAD
-	// after it) still run.
+	// Timeout is of the whole run, all its sessions together; zero means 2
+	// hours. Time between sessions does not count, nor, after a crash, the time
+	// since the last record. The run can end later than this: creating the
+	// worktree ignores the deadline and has its own one-minute limit, and short
+	// cleanup steps (stopping a check, reading HEAD after it) still run.
 	Timeout  time.Duration
 	MaxCalls int // Model calls, coder's and reviewer's. Zero means 6.
 	// MaxUSD caps what metered calls (those not billed to a plan) may cost
@@ -67,8 +75,21 @@ type Round struct {
 	Verdict *Verdict
 }
 
-// Report is what Deliver did, whether or not it succeeded.
+// Session is one worktree of a run: Deliver makes the first, each Resume one
+// more.
+type Session struct {
+	Path   string
+	Branch string
+	Start  string // The commit it was checked out at.
+	// Exists is whether something is at Path now. Only Load and Abandon fill it
+	// in. A session's worktree may never have been made.
+	Exists bool
+}
+
+// Report is what a delivery did, whether or not it succeeded.
 type Report struct {
+	RunID      string // Names the run in the journal; empty if nothing was recorded.
+	Sessions   []Session
 	Outcome    Outcome
 	Reason     string // Empty when approved.
 	Worktree   Worktree
@@ -90,6 +111,13 @@ var (
 
 // Deliver takes an approved plan to a reviewed commit on a new branch in a new
 // worktree of checkout. It never pushes, merges or deletes anything.
+//
+// The run is recorded in opts.Journal, before and after the worktree is made,
+// each model call and the checks. A step whose record cannot be written is not
+// started, the run ends and nothing more is written, so that it stays
+// resumable. An approval is returned only after it was recorded. A run that
+// was interrupted, hit a limit or lost its process can be taken up by Resume,
+// or given up by Abandon.
 //
 // A partial clone is refused before anything is written.
 //
@@ -123,27 +151,46 @@ var (
 // The error is nil only if the report's outcome is approved. An approval is a
 // reviewer's advice about one commit, not permission to merge it.
 func Deliver(ctx context.Context, checkout string, plan Plan, approval Approval, coder Coder, reviewer Reviewer, opts DeliverOptions) (Report, error) {
-	d := &delivery{plan: plan, coder: coder, reviewer: reviewer, opts: opts}
+	d := &delivery{plan: plan, approval: approval, coder: coder, reviewer: reviewer, opts: opts, began: time.Now()}
 	if d.opts.Timeout == 0 {
 		d.opts.Timeout = defaultRunTime
 	}
 	if d.opts.MaxCalls == 0 {
 		d.opts.MaxCalls = defaultMaxCalls
 	}
+	return d.drive(ctx, "deliver", checkout, func(ctx context.Context) error {
+		return d.begin(ctx, checkout)
+	})
+}
+
+// drive runs a delivery to its end, records how it ended and reports it. With
+// begin, d is new: it is validated and begin prepares its first session.
+// Without, d was restored and checked by Resume.
+func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(context.Context) error) (Report, error) {
 	rctx := ctx
-	err := d.validate()
+	var err error
+	if begin != nil {
+		err = d.validate()
+	}
 	if err == nil {
 		var cancel context.CancelFunc
-		rctx, cancel = context.WithTimeout(ctx, d.opts.Timeout)
+		rctx, cancel = context.WithTimeout(ctx, d.opts.Timeout-d.prior)
 		defer cancel()
-		err = d.run(rctx, checkout, approval)
+		if begin != nil {
+			err = begin(rctx)
+		}
+		if err == nil {
+			err = d.run(rctx, checkout)
+		}
 	}
 	r := &d.report
 	r.MeteredUSD = metered(r.Calls)
+	for _, s := range d.sessions {
+		r.Sessions = append(r.Sessions, Session{Path: s.Path, Branch: s.Branch, Start: s.Start})
+	}
 	switch {
 	case err == nil:
 		r.Outcome = OutcomeApproved
-		return *r, nil
 	case ctx.Err() != nil:
 		r.Outcome, err = OutcomeInterrupted, errors.Join(ctx.Err(), err)
 	case errors.Is(rctx.Err(), context.DeadlineExceeded):
@@ -155,12 +202,32 @@ func Deliver(ctx context.Context, checkout string, plan Plan, approval Approval,
 	default:
 		r.Outcome = OutcomeFailed
 	}
-	err = fmt.Errorf("deliver issue %d: %w", plan.Issue, err)
-	if r.Worktree.Path != "" {
-		err = fmt.Errorf("%w (worktree %s on branch %s was left in place)", err, r.Worktree.Path, r.Worktree.Branch)
+	if err != nil {
+		err = d.explain(verb, err)
+		r.Reason = err.Error()
 	}
-	r.Reason = err.Error()
+	// The final record. Nothing is written for a run that never was, or after
+	// an append failed.
+	if d.log.revision > 0 && d.log.broken == nil {
+		if werr := d.save(stepNone); werr != nil {
+			// An approval that was not recorded is none.
+			if r.Outcome == OutcomeApproved {
+				r.Outcome, r.Commit = OutcomeFailed, ""
+			}
+			err = d.explain(verb, errors.Join(werr, err))
+			r.Reason = err.Error()
+		}
+	}
 	return *r, err
+}
+
+// explain says which delivery err ended and what was left.
+func (d *delivery) explain(verb string, err error) error {
+	err = fmt.Errorf("%s issue %d: %w", verb, d.plan.Issue, err)
+	if w := d.report.Worktree; w.Path != "" {
+		err = fmt.Errorf("%w (worktree %s on branch %s was left in place)", err, w.Path, w.Branch)
+	}
+	return err
 }
 
 // metered is the total cost of the metered calls, or nil if one is unknown.
@@ -180,12 +247,18 @@ func metered(calls []Call) *float64 {
 
 type delivery struct {
 	plan     Plan
+	approval Approval
 	coder    Coder
 	reviewer Reviewer
 	opts     DeliverOptions
 	tree     *tree
 	spent    float64 // Known metered dollars.
 	report   Report
+	stages   []string        // Of report.Rounds.
+	sessions []storedSession // The last one is this process's.
+	began    time.Time       // When this session began.
+	prior    time.Duration   // Running time of the sessions before it.
+	log      runLog
 }
 
 // validate checks what can be checked before anything is written.
@@ -194,12 +267,27 @@ func (d *delivery) validate() error {
 	switch {
 	case d.coder == nil || d.reviewer == nil:
 		return errors.New("a coder and a reviewer are required")
+	case o.Journal == nil:
+		return errors.New("a journal is required")
 	case len(o.Checks) == 0:
 		return errors.New("checks are required")
 	case !o.CheckOptions.Host && o.CheckOptions.Image == "":
 		return errors.New("a check image is required unless host execution is asked for")
-	case o.Timeout < 0 || o.MaxCalls < 0 || o.MaxUSD < 0 || math.IsNaN(o.MaxUSD):
+	case o.Timeout < 0 || o.MaxCalls < 0 || o.MaxUSD < 0 || math.IsNaN(o.MaxUSD) || math.IsInf(o.MaxUSD, 0):
 		return errors.New("a limit is negative or not a number")
+	}
+	return recordable(d.plan, d.approval, o)
+}
+
+// recordable fails for text that the journal, which is JSON, would change.
+func recordable(p Plan, a Approval, o DeliverOptions) error {
+	c := o.CheckOptions
+	texts := []string{p.Body, a.Approver, o.Dir, o.Author.Name, o.Author.Email, c.Image, c.PodmanPath, c.GoCache}
+	for _, check := range o.Checks {
+		texts = append(texts, check.Argv...)
+	}
+	if slices.ContainsFunc(texts, func(s string) bool { return !utf8.ValidString(s) }) {
+		return errors.New("the plan, approver, directory, author or checks hold text that is not UTF-8, which cannot be recorded")
 	}
 	return nil
 }
@@ -208,59 +296,133 @@ func (d *delivery) validate() error {
 // the context. It is a seam for tests.
 var beforeApproval = func() {}
 
-func (d *delivery) run(ctx context.Context, checkout string, approval Approval) error {
-	// Before setup: there, reading a missing object could fetch it.
+// begin checks a new delivery, writing nothing, and names it and its first
+// session.
+func (d *delivery) begin(ctx context.Context, checkout string) error {
+	// Before precheck: there, reading a missing object could fetch it.
 	if checkout != "" {
 		if err := repo.RefusePartialClone(ctx, checkout); err != nil {
 			return err
 		}
 	}
-	run, err := setup(ctx, checkout, d.plan, approval, Options{Dir: d.opts.Dir})
-	d.report.Worktree, d.report.PlanDigest = run.Worktree, run.PlanDigest
+	branch := sessionBranch(d.plan, 1)
+	if _, err := precheck(ctx, checkout, d.plan, d.approval, d.plan.Base, branch, d.opts.Dir); err != nil {
+		return err
+	}
+	digest, token := d.plan.Digest(), random(16)
+	id := fmt.Sprintf("develop-issue-%d-%s-%s", d.plan.Issue, digest[:12], random(8))
+	d.sessions = []storedSession{{Path: d.opts.Dir, Branch: branch, Start: d.plan.Base, Token: token}}
+	d.log = runLog{journal: d.opts.Journal, id: id, writer: token, created: d.began.UTC()}
+	d.report.RunID, d.report.PlanDigest = id, digest
+	return nil
+}
+
+// run makes the session's worktree and does the rounds that are left.
+func (d *delivery) run(ctx context.Context, checkout string) error {
+	s := d.sessions[len(d.sessions)-1]
+	if err := d.save(stepWorktree); err != nil {
+		return err
+	}
+	wt, err := addWorktree(ctx, checkout, d.plan.Repo, s.Start, s.Branch, s.Path)
+	d.report.Worktree = wt
+	if serr := d.save(stepNone); serr != nil {
+		return errors.Join(serr, err)
+	}
 	if err != nil {
 		return err
 	}
-	if d.tree, err = openTree(ctx, run.Worktree, d.opts.Author); err != nil {
+	if d.tree, err = openTree(ctx, wt, d.plan.Base, d.opts.Author); err != nil {
 		return err
 	}
-	head := d.plan.Base
-	var feedback *Feedback
-	var previous []Finding
-	for round := 0; ; round++ {
-		d.report.Rounds = append(d.report.Rounds, Round{})
-		r := &d.report.Rounds[round]
-		if head, err = d.code(ctx, round, head, feedback, r); err != nil {
-			return err
+	return d.rounds(ctx)
+}
+
+// rounds takes up the last round where it stands and goes on until a commit is
+// approved or the run ends.
+func (d *delivery) rounds(ctx context.Context) error {
+	for {
+		n := len(d.report.Rounds)
+		if n == 0 || d.stages[n-1] == stageCheckFailed || d.stages[n-1] == stageBlocked {
+			if n > maxFixRounds {
+				return fmt.Errorf("%w after %d fix rounds: %s", errBlocked, maxFixRounds, d.remains(n-1))
+			}
+			d.report.Rounds, d.stages = append(d.report.Rounds, Round{}), append(d.stages, stageOpen)
+			n++
 		}
-		failed, err := d.check(ctx, head, r)
+		i := n - 1
+		r := &d.report.Rounds[i]
+		feedback, previous := d.history(i)
+		if d.stages[i] == stageOpen {
+			head := d.plan.Base
+			if i > 0 {
+				head = d.report.Rounds[i-1].Commit
+			}
+			*r = Round{}
+			if err := d.code(ctx, i, head, feedback, r); err != nil {
+				return err
+			}
+			d.stages[i] = stageCommitted
+		}
+		// Results of an earlier session do not count.
+		r.Checks, r.Verdict = nil, nil
+		head := r.Commit
+		failed, err := d.check(ctx, i, head, r)
 		if err != nil {
 			return err
 		}
-		var remains string
-		if failed != nil {
-			feedback = &Feedback{Checks: []CheckResult{*failed}}
-			remains = fmt.Sprintf("check %q fails on commit %s: %s", failed.Argv, head, failed.Err)
-		} else {
-			blocking, err := d.review(ctx, head, previous, r)
-			if err != nil {
+		if failed {
+			continue
+		}
+		blocked, err := d.review(ctx, i, head, previous, r)
+		if err != nil {
+			return err
+		}
+		if !blocked {
+			beforeApproval()
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if len(blocking) == 0 {
-				beforeApproval()
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				d.report.Commit = head
-				return nil
-			}
-			previous = r.Verdict.Findings
-			feedback = &Feedback{Findings: blocking}
-			remains = fmt.Sprintf("%d blocking finding(s) on commit %s", len(blocking), head)
-		}
-		if round == maxFixRounds {
-			return fmt.Errorf("%w after %d fix rounds: %s", errBlocked, maxFixRounds, remains)
+			d.report.Commit = head
+			return nil
 		}
 	}
+}
+
+// history is what the coder of round i is told and what its reviewer is.
+func (d *delivery) history(i int) (feedback *Feedback, previous []Finding) {
+	for j := range i {
+		if d.stages[j] == stageBlocked {
+			previous = d.report.Rounds[j].Verdict.Findings
+		}
+	}
+	if i == 0 {
+		return nil, previous
+	}
+	last := d.report.Rounds[i-1]
+	if d.stages[i-1] == stageCheckFailed {
+		return &Feedback{Checks: []CheckResult{last.Checks[len(last.Checks)-1]}}, previous
+	}
+	return &Feedback{Findings: blocking(last.Verdict.Findings)}, previous
+}
+
+// remains says what was wrong with round i.
+func (d *delivery) remains(i int) string {
+	r := d.report.Rounds[i]
+	if d.stages[i] == stageCheckFailed {
+		f := r.Checks[len(r.Checks)-1]
+		return fmt.Sprintf("check %q fails on commit %s: %s", f.Argv, r.Commit, f.Err)
+	}
+	return fmt.Sprintf("%d blocking finding(s) on commit %s", len(blocking(r.Verdict.Findings)), r.Commit)
+}
+
+func blocking(findings []Finding) []Finding {
+	var out []Finding
+	for _, f := range findings {
+		if f.Blocking {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // allow fails if another model call may not be made.
@@ -276,8 +438,15 @@ func (d *delivery) allow(ctx context.Context) error {
 	return nil
 }
 
-// account records a call that was made. callErr is the call's own error, which
-// matters more than what the call cost.
+// startCall records that a call is about to be made. Until account replaces it,
+// it is a call of unknown billing and cost.
+func (d *delivery) startCall(step, role string) error {
+	d.report.Calls = append(d.report.Calls, Call{Role: role})
+	return d.save(step)
+}
+
+// account records what the call that was started did. callErr is the call's own
+// error, which matters more than what the call cost.
 func (d *delivery) account(role, billing string, cost *float64, callErr error) error {
 	if cost != nil && (*cost < 0 || math.IsNaN(*cost) || math.IsInf(*cost, 0)) {
 		cost = nil
@@ -286,7 +455,7 @@ func (d *delivery) account(role, billing string, cost *float64, callErr error) e
 		c := *cost
 		cost = &c
 	}
-	d.report.Calls = append(d.report.Calls, Call{Role: role, Billing: billing, CostUSD: cost})
+	d.report.Calls[len(d.report.Calls)-1] = Call{Role: role, Billing: billing, CostUSD: cost}
 	if billing != llm.BillingPlan && cost != nil {
 		d.spent += *cost
 	}
@@ -300,57 +469,79 @@ func (d *delivery) account(role, billing string, cost *float64, callErr error) e
 }
 
 // code has the coder work on top of head and commits what it did.
-func (d *delivery) code(ctx context.Context, round int, head string, feedback *Feedback, r *Round) (string, error) {
+func (d *delivery) code(ctx context.Context, round int, head string, feedback *Feedback, r *Round) error {
 	if err := d.allow(ctx); err != nil {
-		return "", err
+		return err
 	}
 	t := d.tree
 	ignored, err := t.ignored(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	nested, err := t.nested(ctx)
 	if err != nil {
-		return "", err
+		return err
+	}
+	if err := d.startCall(stepCoder, "coder"); err != nil {
+		return err
 	}
 	res, cerr := d.coder.Code(ctx, t.wt.Path, Task{Plan: d.plan, Feedback: feedback})
 	r.Summary = res.Summary
-	if err := d.account("coder", res.Billing, res.CostUSD, cerr); err != nil {
-		return "", err
+	err = d.account("coder", res.Billing, res.CostUSD, cerr)
+	if serr := d.save(stepNone); serr != nil {
+		return errors.Join(serr, err)
+	}
+	if err != nil {
+		return err
 	}
 	if err := t.onBranch(ctx, head); err != nil {
-		return "", fmt.Errorf("after the coder: %w", err)
+		return fmt.Errorf("after the coder: %w", err)
 	}
 	// Before any git command that could look into one.
 	after, err := t.nested(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if n := added(nested, after); len(n) > 0 {
-		return "", fmt.Errorf("the coder made a nested repository: %s", names(n))
+		return fmt.Errorf("the coder made a nested repository: %s", names(n))
 	}
 	if err := t.reset(ctx, head); err != nil {
-		return "", err
+		return err
 	}
 	now, err := t.ignored(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if n := added(ignored, now); len(n) > 0 {
-		return "", fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n))
+		return fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n))
 	}
 	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
 	sha, err := t.commit(ctx, head, message, ignored)
 	r.Commit = sha
 	if err != nil {
-		return "", fmt.Errorf("commit: %w", err)
+		return fmt.Errorf("commit: %w", err)
 	}
-	return sha, nil
+	return nil
 }
 
-// check runs the checks on head. It returns the check that failed, which the
-// coder can be told about, or an error that ends the run.
-func (d *delivery) check(ctx context.Context, head string, r *Round) (*CheckResult, error) {
+// check records and runs the checks on head, the commit of round i. It reports
+// whether one failed, which the coder can be told about, or an error that ends
+// the run.
+func (d *delivery) check(ctx context.Context, i int, head string, r *Round) (bool, error) {
+	if err := d.save(stepChecks); err != nil {
+		return false, err
+	}
+	failed, err := d.runChecks(ctx, head, r)
+	if failed {
+		d.stages[i] = stageCheckFailed
+	}
+	if serr := d.save(stepNone); serr != nil {
+		return false, errors.Join(serr, err)
+	}
+	return failed, err
+}
+
+func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, error) {
 	t := d.tree
 	// Looked at after each check: a later one could pass on what an earlier one
 	// changed, and put it back.
@@ -365,50 +556,61 @@ func (d *delivery) check(ctx context.Context, head string, r *Round) (*CheckResu
 	results, cerr := RunChecks(ctx, t.wt.Path, d.opts.Checks, opts)
 	r.Checks = results
 	if ctx.Err() != nil {
-		return nil, errors.Join(ctx.Err(), cerr)
+		return false, errors.Join(ctx.Err(), cerr)
 	}
 	if changed != nil {
-		return nil, cerr // It wraps changed.
+		return false, cerr // It wraps changed.
 	}
 	if cerr == nil {
-		return nil, nil
+		return false, nil
 	}
 	if errors.Is(cerr, ErrCheckNotRun) || errors.Is(cerr, errCheckNotStarted) ||
 		len(results) == 0 || results[len(results)-1].Err == "" {
-		return nil, fmt.Errorf("the checks could not be run: %w", cerr)
+		return false, fmt.Errorf("the checks could not be run: %w", cerr)
 	}
-	return &results[len(results)-1], nil
+	return true, nil
 }
 
-// review has head reviewed and returns the blocking findings.
-func (d *delivery) review(ctx context.Context, head string, previous []Finding, r *Round) ([]Finding, error) {
+// review has head, the commit of round i, reviewed and reports whether the
+// review has blocking findings.
+func (d *delivery) review(ctx context.Context, i int, head string, previous []Finding, r *Round) (bool, error) {
 	t := d.tree
 	diff, err := t.diff(ctx, head)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	if err := d.allow(ctx); err != nil {
-		return nil, err
+		return false, err
+	}
+	if err := d.startCall(stepReview, "reviewer"); err != nil {
+		return false, err
 	}
 	res, rerr := d.reviewer.Review(ctx, ReviewInput{Plan: d.plan, Base: d.plan.Base, Commit: head, Diff: diff,
 		Checks: r.Checks, Previous: previous})
-	if err := d.account("reviewer", res.Billing, res.CostUSD, rerr); err != nil {
-		return nil, err
+	err = d.account("reviewer", res.Billing, res.CostUSD, rerr)
+	if err == nil {
+		err = d.verdict(ctx, head, res.Answer, r)
 	}
-	v, err := parseVerdict(res.Answer, head)
+	blocked := err == nil && len(blocking(r.Verdict.Findings)) > 0
+	if blocked {
+		d.stages[i] = stageBlocked
+	}
+	if serr := d.save(stepNone); serr != nil {
+		return false, errors.Join(serr, err)
+	}
+	return blocked, err
+}
+
+// verdict reads the reviewer's answer about head into r.
+func (d *delivery) verdict(ctx context.Context, head, answer string, r *Round) error {
+	v, err := parseVerdict(answer, head)
 	if err != nil {
-		return nil, fmt.Errorf("the review is unusable: %w", err)
+		return fmt.Errorf("the review is unusable: %w", err)
 	}
 	r.Verdict = &v
 	// Also the last look before an approval is returned.
-	if err := t.intact(ctx, head); err != nil {
-		return nil, fmt.Errorf("after the review: %w", err)
+	if err := d.tree.intact(ctx, head); err != nil {
+		return fmt.Errorf("after the review: %w", err)
 	}
-	var blocking []Finding
-	for _, f := range v.Findings {
-		if f.Blocking {
-			blocking = append(blocking, f)
-		}
-	}
-	return blocking, nil
+	return nil
 }
