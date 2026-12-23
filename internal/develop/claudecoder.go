@@ -118,13 +118,14 @@ const claudePermissionMode = "acceptEdits"
 // directories. It does not say that CLAUDE.md files are ignored.
 //
 // Billing is package claudecode's to check, with the same errors: `auth status`
-// (in the same kind of container as the call) must report a claude.ai login, or
-// with TokenEnv the auth method "oauth_token" (which alone does not prove a
-// subscription), the session must use no API key and offer only the tools
-// above, and its rate-limit event must say no extra usage was used. Those last
-// two are known only after the call has run, so the worktree may have been
-// changed. A call whose output cannot be verified as a whole is refused too
-// (see claudecode.Agent).
+// (in the same kind of container as the call) must report a logged-in,
+// first-party claude.ai login, or with TokenEnv the auth method "oauth_token"
+// (which alone does not prove a subscription). Then the session must use no API
+// key and offer only the tools above, its rate-limit event must say no extra
+// usage was used and, with TokenEnv, one must report a plan usage window. Those
+// are known only after the call has run, so the worktree may have been changed.
+// A call whose output cannot be verified as a whole is refused too (see
+// claudecode.Agent).
 //
 // # Reuse
 //

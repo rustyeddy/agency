@@ -42,9 +42,10 @@ func fakeWorktree(t *testing.T) (checkout, dir string) {
 // What a subscription session prints: the login `auth status` reports, the init
 // and rate-limit events of a call, and its result.
 const (
-	planAuth   = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}`
-	initEvent  = `{"type":"system","subtype":"init","apiKeySource":"none","tools":["Read","Edit","Write","Grep","Glob"]}`
-	rateEvent  = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false}}`
+	planAuth  = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}`
+	initEvent = `{"type":"system","subtype":"init","apiKeySource":"none","tools":["Read","Edit","Write","Grep","Glob"]}`
+	rateEvent = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false,` +
+		`"unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":99999999999,"status":"allowed"}}}}`
 	planEvents = "echo '" + initEvent + "'\necho '" + rateEvent + "'\n"
 	resultLine = `echo '{"type":"result","subtype":"success","is_error":false,"result":"did it","total_cost_usd":0.25}'`
 	okEvent    = planEvents + resultLine

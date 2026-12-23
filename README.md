@@ -203,7 +203,9 @@ asks `claude auth status --json` (no model call; it keeps only `loggedIn`,
 `authMethod` and `apiProvider`; a nonzero exit or a timeout refuses the run) and refuses
 anything but a logged-in first-party claude.ai subscription login (auth method `claude.ai`).
 When a `claude setup-token` token is used instead (`TokenEnv` in the Go API), only the auth
-method `oauth_token` is accepted; that alone does not prove a subscription. In both cases it
+method `oauth_token` is accepted; that alone does not prove a subscription, since a pay-per-use
+Console account can also be signed in with an OAuth token
+([authentication docs](https://code.claude.com/docs/en/authentication)). In both cases it
 requires affirmative evidence in the run itself:
 
 - the init message's `apiKeySource` must be exactly `none` (no API key; the session uses
@@ -216,7 +218,14 @@ requires affirmative evidence in the run itself:
   the call: any extra usage it used is already spent, and only its result is discarded.
   What keeps calls off extra usage beforehand is the switch threshold on the previous
   call's windows (below), and turning extra usage off for the account; `overageStatus`
-  is journaled with each snapshot.
+  is journaled with each snapshot;
+- with a setup token only, a `rate_limit_event` must also report a plan usage window: a
+  `unifiedWindows` entry named `five_hour` or `seven_day` with a `utilization` of zero or more
+  and a `resetsAt` above zero. Without one the result is refused. A reported limit is still a
+  quota error, so the fallback may serve it, but without a window it is not counted as a plan
+  call. This assumes, from what has been observed, that these windows are plan limits: no
+  documentation was found that says a Console OAuth login never reports them. It is also
+  checked after the call, so it refuses the result but cannot undo a charge.
 
 A non-empty line on the CLI's standard output that is not a JSON object (a plain-text warning, say) refuses
 the call by design, including read-only `--runtime model` calls.
