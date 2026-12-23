@@ -296,3 +296,10 @@ runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the launcher's Python tes
 (SDLC launcher and `gh-pr-merge`) and the plugin's Node test. Each part also has its own target: `fmt-check`,
 `vet`, `test`, `test-python`, `test-node`. The plugin's HTTP adapter Python tests
 need `fastapi` and are skipped with a message when it is not installed.
+
+CI ([`check.yml`](.github/workflows/check.yml)) runs `go mod tidy -diff` and
+`make check` on every pull request and every push to `main`, with a read-only token
+and no secrets. CodeQL also runs on pull requests. Some tests run only locally: the
+real-Podman tests (`AGENCY_PODMAN_TESTS=1`), the live model tests
+(`AGENCY_LIVE_CLAUDE=1`, which need a login) and the `fastapi` plugin tests, since
+CI does not install `fastapi`.
