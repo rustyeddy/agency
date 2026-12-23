@@ -42,14 +42,27 @@ func branchFor(p Plan) string {
 // worktree was reported created; if "git worktree add" itself failed, the error
 // says so, and the branch and directory may still exist.
 func Start(ctx context.Context, checkout string, plan Plan, approval Approval, coder Coder, opts Options) (Run, error) {
+	if coder == nil {
+		return Run{}, errors.New("start: a coder is required")
+	}
+	run, err := setup(ctx, checkout, plan, approval, opts)
+	if err != nil {
+		return run, err
+	}
+	run.Result, err = coder.Code(ctx, run.Worktree.Path, Task{Plan: plan})
+	if err != nil {
+		return run, fmt.Errorf("start issue %d: coder failed; this call created worktree %s on branch %s and Start ran no cleanup; the coder may have changed them: %w", plan.Issue, run.Worktree.Path, run.Worktree.Branch, err)
+	}
+	return run, nil
+}
+
+// setup does everything Start does before the coder runs.
+func setup(ctx context.Context, checkout string, plan Plan, approval Approval, opts Options) (Run, error) {
 	if err := Verify(plan, approval); err != nil {
 		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
 	}
 	if err := plan.validate(); err != nil {
 		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
-	}
-	if coder == nil {
-		return Run{}, errors.New("start: a coder is required")
 	}
 	branch := branchFor(plan)
 	root, sha, err := prepare(ctx, checkout, plan.Base, branch, opts.Dir)
@@ -75,11 +88,7 @@ func Start(ctx context.Context, checkout string, plan Plan, approval Approval, c
 	// Conditional includes, such as onbranch, can give the new worktree a
 	// configuration the original checkout did not show.
 	if err := checkOrigin(ctx, wt.Path, plan.Repo); err != nil {
-		return run, fmt.Errorf("start issue %d: this call created worktree %s on branch %s and left them in place; Start did not run the coder: %w", plan.Issue, wt.Path, wt.Branch, err)
-	}
-	run.Result, err = coder.Code(ctx, wt.Path, plan)
-	if err != nil {
-		return run, fmt.Errorf("start issue %d: coder failed; this call created worktree %s on branch %s and Start ran no cleanup; the coder may have changed them: %w", plan.Issue, wt.Path, wt.Branch, err)
+		return run, fmt.Errorf("start issue %d: this call created worktree %s on branch %s and left them in place; the coder was not run: %w", plan.Issue, wt.Path, wt.Branch, err)
 	}
 	return run, nil
 }

@@ -415,3 +415,122 @@ func TestSessionLogSnapshotIsChosenByEventTimeNotFileTime(t *testing.T) {
 		t.Error("the newest snapshot is over the threshold")
 	}
 }
+
+// The exact command line of both modes: the default is what the model runtime
+// has always run.
+func TestRunArgv(t *testing.T) {
+	bin, data := fakeCodex(t)
+	write(t, filepath.Join(data, "exec.out"), okOut)
+	repo := t.TempDir()
+	base := `exec -m m -s read-only -c web_search="disabled" -c sandbox_workspace_write.network_access=false --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules --color never --json`
+	free := ` -c approval_policy="never" --no-subagents`
+	for _, f := range []string{"shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "browser_use", "browser_use_external",
+		"computer_use", "image_generation", "multi_agent", "view_image", "hooks", "goals", "sleep_tool", "tool_suggest"} {
+		free += " --disable " + f
+	}
+	for _, toolFree := range []bool{false, true} {
+		a := New(bin, "m", repo, env(nil))
+		a.ToolFree = toolFree
+		if _, err := a.Run(context.Background(), llm.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		want := base
+		if toolFree {
+			want += free
+		}
+		want += " -C " + repo + " -\n"
+		if got := read(t, filepath.Join(data, "argv")); got != want {
+			t.Errorf("tool-free %t: argv\n got %q\nwant %q", toolFree, got, want)
+		}
+	}
+}
+
+func TestToolFreeRefuses(t *testing.T) {
+	const codeModeItem = `{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable features.code_mode_host and install codex-code-mode-host.","severity":"warning"}}` + "\n"
+	const reasoning = `{"type":"item.completed","item":{"type":"reasoning","text":"hm"}}` + "\n"
+	for _, tt := range []struct {
+		name, out string
+		refused   bool
+	}{
+		{"messages and reasoning", reasoning + okOut, false},
+		{"blank lines", "\n" + okOut + "\n", false},
+		{"command", `{"type":"item.completed","item":{"type":"command_execution","command":"ls"}}` + "\n" + okOut, true},
+		{"started only", `{"type":"item.started","item":{"type":"mcp_tool_call"}}` + "\n" + okOut, true},
+		{"code mode warning", codeModeItem + okOut, false}, // As every real ToolFree run prints it.
+		{"unknown event", `{"type":"tool.called"}` + "\n" + okOut, true},
+		{"null event type", `{"type":null}` + "\n" + okOut, true},
+		{"number event type", `{"type":1}` + "\n" + okOut, true},
+		{"no event type", `{}` + "\n" + okOut, true},
+		{"item on a turn event", `{"type":"turn.started","item":{"type":"reasoning"}}` + "\n" + okOut, true},
+		{"every known event", `{"type":"thread.started"}` + "\n" + `{"type":"turn.started"}` + "\n" +
+			`{"type":"item.started","item":{"type":"reasoning"}}` + "\n" + `{"type":"item.updated","item":{"type":"reasoning"}}` + "\n" + okOut, false},
+		{"tool use after an error item", `{"type":"item.completed","item":{"type":"error","message":"usage limit reached"}}` + "\n" +
+			`{"type":"item.completed","item":{"type":"web_search"}}` + "\n" + okOut, true},
+		{"item without a type", `{"type":"item.completed","item":{}}` + "\n" + okOut, true},
+		{"item event without an item", `{"type":"item.completed"}` + "\n" + okOut, true},
+		{"not JSON", "warning: something\n" + okOut, true},
+		{"not an object", "[1]\n" + okOut, true},
+		{"a key twice", `{"type":"item.completed","item":{"type":"command_execution","type":"reasoning"}}` + "\n" + okOut, true},
+		// Refusal comes before a reported limit, so it is never a fallback.
+		{"with a limit", `{"type":"item.completed","item":{"type":"web_search"}}` + "\n" + `{"type":"turn.failed","error":{"message":"usage limit reached"}}` + "\n", true},
+		{"truncated", okOut + strings.Repeat(`{"type":"turn.started","pad":"`+strings.Repeat("a", 1000)+`"}`+"\n", outputLimit/1000+1), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin, data := fakeCodex(t)
+			write(t, filepath.Join(data, "exec.out"), tt.out)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+			a.ToolFree = true
+			res, err := a.Run(context.Background(), llm.Request{})
+			if !tt.refused {
+				if err != nil || res.Text != "hello" {
+					t.Fatalf("res = %+v, err = %v", res, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrToolUse) || !errors.Is(err, llm.ErrRefused) || errors.Is(err, llm.ErrQuota) || res.Text != "" {
+				t.Fatalf("res = %+v, err = %v", res, err)
+			}
+		})
+	}
+}
+
+// An error item is a failed run, not tool use, even if a message follows.
+func TestToolFreeErrorItem(t *testing.T) {
+	item := func(message, severity string) string {
+		return `{"type":"item.completed","item":{"type":"error","message":"` + message + `","severity":"` + severity + `"}}` + "\n"
+	}
+	generic := `{"type":"turn.failed","error":{"message":"boom"}}` + "\n"
+	for _, tt := range []struct {
+		name, out, message string
+		quota              bool
+	}{
+		{"error", item("something broke", "error") + okOut, "something broke", false},
+		{"other warning", item("rerouted", "warning") + okOut, "rerouted", false},
+		{"the known message as an error", item(codeModeOff, "error") + okOut, codeModeOff, false},
+		{"no message", `{"type":"item.completed","item":{"type":"error"}}` + "\n" + okOut, "reported an error", false},
+		{"quota", item("usage limit reached", "error") + okOut, "usage limit", true},
+		{"quota beside another failure", item("usage limit reached", "error") + generic, "usage limit", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin, data := fakeCodex(t)
+			write(t, filepath.Join(data, "exec.out"), tt.out)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+			a.ToolFree = true
+			res, err := a.Run(context.Background(), llm.Request{})
+			if err == nil || !strings.Contains(err.Error(), tt.message) || errors.Is(err, llm.ErrRefused) ||
+				errors.Is(err, llm.ErrQuota) != tt.quota || res.Text != "" {
+				t.Fatalf("res = %+v, err = %v", res, err)
+			}
+		})
+	}
+}
+
+// By default tool use in the output is not looked for.
+func TestDefaultModeAcceptsOtherItems(t *testing.T) {
+	bin, data := fakeCodex(t)
+	write(t, filepath.Join(data, "exec.out"), "noise\n"+`{"type":"item.completed","item":{"type":"command_execution"}}`+"\n"+okOut)
+	res, err := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"})).Run(context.Background(), llm.Request{})
+	if err != nil || res.Text != "hello" {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+}

@@ -413,7 +413,7 @@ func TestStartWritesNothingWhenRefused(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "wt")
-			coder := FakeCoder{Func: func(context.Context, string, Plan) (Result, error) {
+			coder := FakeCoder{Func: func(context.Context, string, Task) (Result, error) {
 				t.Error("coder was called")
 				return Result{}, nil
 			}}
@@ -601,7 +601,7 @@ func TestStartChecksOriginInWorktree(t *testing.T) {
 	plan := planFor(base)
 	dir := filepath.Join(t.TempDir(), "wt")
 	calls := 0
-	coder := FakeCoder{Func: func(context.Context, string, Plan) (Result, error) {
+	coder := FakeCoder{Func: func(context.Context, string, Task) (Result, error) {
 		calls++
 		return Result{}, nil
 	}}
@@ -614,7 +614,7 @@ func TestStartChecksOriginInWorktree(t *testing.T) {
 	}
 	for _, part := range []string{
 		"this call created worktree " + dir + " on branch " + branch + " and left them in place",
-		"Start did not run the coder", "rewritten to a different repository",
+		"the coder was not run", "rewritten to a different repository",
 	} {
 		if !strings.Contains(err.Error(), part) {
 			t.Errorf("error = %q, want %q", err, part)
@@ -645,7 +645,7 @@ func TestGitRejectsTruncatedOutput(t *testing.T) {
 
 func TestFakeCoderStaysInWorktree(t *testing.T) {
 	coder := FakeCoder{Files: map[string]string{"../escape.txt": "no"}}
-	if _, err := coder.Code(context.Background(), t.TempDir(), Plan{}); err == nil {
+	if _, err := coder.Code(context.Background(), t.TempDir(), Task{}); err == nil {
 		t.Fatal("wrote outside the worktree")
 	}
 }
@@ -801,7 +801,7 @@ func TestStartReportsFailedCheckout(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "wt")
 	path := os.Getenv("PATH")
 	log := wrapGit(t, `[ "$1" = read-tree ] && exit 1`)
-	coder := FakeCoder{Func: func(context.Context, string, Plan) (Result, error) {
+	coder := FakeCoder{Func: func(context.Context, string, Task) (Result, error) {
 		t.Error("coder was called")
 		return Result{}, nil
 	}}

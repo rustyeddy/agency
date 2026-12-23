@@ -4,10 +4,15 @@
 // names that digest, so any change to the plan needs a new approval. Start
 // verifies the approval, adds a worktree on a new branch and hands it to a
 // Coder, such as ClaudeCoder. RunChecks runs commands against a worktree and
-// records what they did; Start does not call it. Nothing here reviews the
-// result, and the package itself never commits,
-// pushes, merges or deletes anything: a failure reports what was left in place,
-// or may have been, for the operator to check and decide about.
+// records what they did; Start does not call it, and commits and reviews
+// nothing.
+//
+// Deliver is the whole loop from an approved plan to a reviewed commit: coder,
+// commit, checks and a Reviewer, such as CodexReviewer, with at most two fix
+// rounds and limits on time, model calls and metered cost. The commits it makes
+// on the new branch are the only ones this package makes. Nothing here pushes,
+// merges or deletes anything: a failure reports what was left in place, or may
+// have been, for the operator to check and decide about.
 //
 // Start checks that the origin of the checkout, and then of the new worktree,
 // names Plan.Repo. Start itself does not confine a Coder to the worktree: that

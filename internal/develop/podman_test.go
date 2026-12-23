@@ -301,14 +301,14 @@ func TestClaudeCoderContainerArguments(t *testing.T) {
 	env := map[string]string{"HOME": home, "ANTHROPIC_API_KEY": "secret"}
 	plan := planFor(strings.Repeat("a", 40))
 
-	got, err := (&ClaudeCoder{Path: claude, PodmanPath: podman, Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, plan)
+	got, err := (&ClaudeCoder{Path: claude, PodmanPath: podman, Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Task{Plan: plan})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Summary != "did it" {
 		t.Errorf("result = %+v", got)
 	}
-	req := coderRequest(plan)
+	req, _ := coderRequest(Task{Plan: plan})
 	if s := read(t, filepath.Join(seen, "stdin")); s != req.Instructions+"\n\n"+req.Prompt {
 		t.Errorf("stdin = %q", s)
 	}
@@ -334,7 +334,7 @@ func TestClaudeCoderContainerLogin(t *testing.T) {
 	code := func(env map[string]string) (string, error) {
 		podman, seen := fakePodman(t, okEvent)
 		_, err := (&ClaudeCoder{Path: claude, Image: "other/image", PodmanPath: podman,
-			Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Plan{})
+			Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Task{})
 		b, _ := os.ReadFile(filepath.Join(seen, "run"))
 		return string(b), err
 	}
@@ -372,7 +372,7 @@ func TestClaudeCoderContainerToken(t *testing.T) {
 	// No HOME: token mode needs no stored login.
 	env := map[string]string{"MY_TOKEN": value}
 	coder := &ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "MY_TOKEN", Getenv: func(n string) string { return env[n] }}
-	if _, err := coder.Code(context.Background(), dir, Plan{}); err != nil {
+	if _, err := coder.Code(context.Background(), dir, Task{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, envFile); got != value {
@@ -406,7 +406,7 @@ func TestClaudeCoderTokenErrors(t *testing.T) {
 		for name, want := range map[string]string{"MY_TOKEN": "named by TokenEnv is empty or not set", value: "not an environment variable name"} {
 			podman, seen := fakePodman(t, okEvent)
 			_, err := (&ClaudeCoder{Host: host, Path: claude, PodmanPath: podman, TokenEnv: name,
-				Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Plan{})
+				Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Task{})
 			if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), value) {
 				t.Errorf("host %v, TokenEnv %q: error = %v", host, name, err)
 			}
@@ -422,7 +422,7 @@ func TestClaudeCoderContainerTimeout(t *testing.T) {
 	home, claude, _ := fakeLogin(t)
 	podman, seen := fakePodman(t, planEvents+"exec sleep 30")
 	_, err := (&ClaudeCoder{Path: claude, PodmanPath: podman, Timeout: 500 * time.Millisecond,
-		Getenv: func(n string) string { return map[string]string{"HOME": home}[n] }}).Code(context.Background(), dir, Plan{})
+		Getenv: func(n string) string { return map[string]string{"HOME": home}[n] }}).Code(context.Background(), dir, Task{})
 	if !errors.Is(err, proc.ErrTimeout) {
 		t.Fatalf("error = %v", err)
 	}
@@ -443,7 +443,7 @@ touch '`+ran+`'`)
 			t.Errorf("%s: checks ran", info)
 		}
 		coder := &ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "T", Getenv: func(string) string { return "v" }}
-		if _, err := coder.Code(context.Background(), dir, Plan{}); err == nil || !strings.Contains(err.Error(), "podman") {
+		if _, err := coder.Code(context.Background(), dir, Task{}); err == nil || !strings.Contains(err.Error(), "podman") {
 			t.Errorf("%s: coder: %v", info, err)
 		}
 		if _, err := os.Lstat(ran); err == nil {
@@ -459,7 +459,7 @@ func TestPodmanEnvironment(t *testing.T) {
 	t.Setenv("CONTAINERS_CONF_OVERRIDE", "/theirs-too")
 	podman, seen := fakePodman(t, okEvent)
 	if _, err := (&ClaudeCoder{Path: claude, PodmanPath: podman,
-		Getenv: func(n string) string { return map[string]string{"HOME": home}[n] }}).Code(context.Background(), dir, Plan{}); err != nil {
+		Getenv: func(n string) string { return map[string]string{"HOME": home}[n] }}).Code(context.Background(), dir, Task{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := RunChecks(context.Background(), dir, []Check{check("true")}, CheckOptions{Image: "i", PodmanPath: podman}); err != nil {
@@ -508,7 +508,7 @@ func TestPodmanMountsConfIsRefused(t *testing.T) {
 		t.Errorf("checks: %v", err)
 	}
 	coder := &ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "T", Getenv: func(string) string { return "v" }}
-	if _, err := coder.Code(context.Background(), dir, Plan{}); err == nil || !strings.Contains(err.Error(), mounts) {
+	if _, err := coder.Code(context.Background(), dir, Task{}); err == nil || !strings.Contains(err.Error(), mounts) {
 		t.Errorf("coder: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(seen, "run")); err == nil {
@@ -594,7 +594,7 @@ case "$*" in *"auth status --json") echo '` + planAuth + `';; esac`
 			coder := &ClaudeCoder{Path: claude, PodmanPath: script(t, body), Getenv: func(n string) string {
 				return map[string]string{"CLAUDE_CONFIG_DIR": config}[n]
 			}}
-			if _, err := coder.Code(context.Background(), dir, Plan{}); err == nil || !strings.Contains(err.Error(), "not empty") {
+			if _, err := coder.Code(context.Background(), dir, Task{}); err == nil || !strings.Contains(err.Error(), "not empty") {
 				t.Errorf("coder: %v", err)
 			}
 			started()
@@ -744,7 +744,7 @@ esac
 case "$*" in *"auth status --json") `+authReply+`; exit 0;; esac
 `+planEvents+`exit 137`)
 	_, err := (&ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "T",
-		Getenv: func(string) string { return "v" }}).Code(context.Background(), dir, Plan{})
+		Getenv: func(string) string { return "v" }}).Code(context.Background(), dir, Task{})
 	if err == nil || !strings.Contains(err.Error(), "137") || strings.Contains(err.Error(), "stopping the interrupted CLI") ||
 		strings.Contains(err.Error(), "podman kill") {
 		t.Fatalf("err = %v", err)

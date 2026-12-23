@@ -102,20 +102,51 @@ func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
 
 var errNoGH = errors.New("gh is required to read GitHub: install it and run `gh auth login`")
 
+// RefusePartialClone fails if the checkout at dir is a partial clone. It only
+// reads the git configuration seen from dir.
+func RefusePartialClone(ctx context.Context, dir string) error {
+	return (&Repo{Root: dir}).refusePartialClone(ctx)
+}
+
 // refusePartialClone fails for a partial clone. There a missing object makes
 // git fetch it from the promisor remote, writing to the checkout and running
 // transport programs; GIT_NO_LAZY_FETCH stops that only from git 2.44 on.
 func (r *Repo) refusePartialClone(ctx context.Context) error {
-	if v, _ := r.git(ctx, "config", "--get", "extensions.partialClone"); v != "" {
+	v, err := r.configQuery(ctx, "--get", "extensions.partialClone")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(v) != "" {
 		return errors.New("partial clones are not supported (extensions.partialClone is set): a missing object would be fetched; use a full clone")
 	}
-	out, _ := r.git(ctx, "config", "--get-regexp", `^remote\..*\.promisor$`)
-	for _, line := range strings.Split(out, "\n") {
-		if f := strings.Fields(line); len(f) == 2 && strings.EqualFold(f[1], "true") {
-			return fmt.Errorf("partial clones are not supported (%s is true): a missing object would be fetched; use a full clone", f[0])
+	// git says what is true: "yes", "on", "1" and a name with no value are too.
+	out, err := r.configQuery(ctx, "-z", "--type=bool", "--get-regexp", `^remote\..*\.promisor$`)
+	if err != nil {
+		return err
+	}
+	// Each entry is key LF value NUL.
+	for _, entry := range strings.Split(out, "\x00") {
+		if key, value, _ := strings.Cut(entry, "\n"); value == "true" {
+			return fmt.Errorf("partial clones are not supported (%s is true): a missing object would be fetched; use a full clone", key)
 		}
 	}
 	return nil
+}
+
+// configQuery runs a "git config" query, whose output is empty if the setting is
+// absent. Its error does not carry git's message, which can quote a value.
+func (r *Repo) configQuery(ctx context.Context, args ...string) (string, error) {
+	out, err := r.gitRaw(ctx, append([]string{"config"}, args...)...)
+	// Exit status 1 with nothing on stderr, which run keeps as the cause.
+	var exit *exec.ExitError
+	if err == nil || ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return out, nil
+	}
+	const msg = "cannot tell whether this is a partial clone: the git configuration cannot be read, or a remote's promisor setting is not a boolean"
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("%s: %w", msg, ctx.Err())
+	}
+	return "", errors.New(msg)
 }
 
 var scpLike = regexp.MustCompile(`^(?:[^@/\s]+@)?([^:/\s]+):(.+)$`)

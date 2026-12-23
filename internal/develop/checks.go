@@ -36,6 +36,10 @@ type Check struct {
 // counts as failed. A check that itself exits 125 cannot be told apart.
 var ErrCheckNotRun = errors.New("podman failed, so the check may not have run")
 
+// errCheckNotStarted is wrapped by the error of a check whose process was never
+// started, such as one naming no executable.
+var errCheckNotStarted = errors.New("the check was not started")
+
 // CheckOptions says where RunChecks runs checks.
 type CheckOptions struct {
 	// Image is a local container image to run each check in; it is never
@@ -63,6 +67,10 @@ type CheckOptions struct {
 	// os.UserCacheDir and the directories above it are trusted and not checked.
 	// Not used in Host mode.
 	GoCache string
+
+	// afterEach, if set, is called after each check that ran, failed ones
+	// included. An error stops the run of checks.
+	afterEach func(Check) error
 }
 
 // CheckResult is what one check did, as observed by this package.
@@ -159,7 +167,9 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 		}
 		err = runCheck(ctx, dir, box, c, &res)
 		// Looked at even when ctx was cancelled during the check.
-		after, herr := git(context.WithoutCancel(ctx), dir, "rev-parse", "--verify", "HEAD")
+		hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), headTimeout)
+		after, herr := git(hctx, dir, "rev-parse", "--verify", "HEAD")
+		cancel()
 		switch {
 		case herr != nil:
 			err = errors.Join(fmt.Errorf("HEAD could not be read after the check (was %s): %w", head, herr), err)
@@ -174,12 +184,21 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 			res.Err = err.Error()
 		}
 		results = append(results, res)
+		if opts.afterEach != nil {
+			if aerr := opts.afterEach(c); aerr != nil {
+				return results, fmt.Errorf("run checks: %w", errors.Join(aerr, err))
+			}
+		}
 		if err != nil {
 			return results, fmt.Errorf("run checks: check %d %q failed: %w", i+1, c.Argv, err)
 		}
 	}
 	return results, nil
 }
+
+// headTimeout bounds reading HEAD after a check, which ignores the caller's
+// cancellation. A variable for tests.
+var headTimeout = 10 * time.Second
 
 // checkBox is what every containerized check of one run shares.
 type checkBox struct {
@@ -324,7 +343,7 @@ func (b *checkBox) command(name string, timeout time.Duration, argv []string) []
 // end.
 func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *CheckResult) error {
 	if len(c.Argv) == 0 {
-		return errors.New("check has no command")
+		return fmt.Errorf("%w: check has no command", errCheckNotStarted)
 	}
 	timeout := c.Timeout
 	if timeout == 0 {
@@ -335,16 +354,16 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 	var err error
 	if box == nil {
 		if exe, err = proc.LookPath(c.Argv[0], os.Getenv("PATH")); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCheckNotStarted, err)
 		}
 		args, env = c.Argv[1:], proc.Env(os.Getenv, []string{"PATH", "HOME"})
 	} else {
 		if name, err = containerName("agency-check-"); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCheckNotStarted, err)
 		}
 		exe, args, env = box.podman.path, box.command(name, timeout, c.Argv), box.podman.env
 		if err := box.podman.preStart(); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCheckNotStarted, err)
 		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
@@ -372,6 +391,8 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 		return errors.Join(ctx.Err(), killErr)
 	case tctx.Err() != nil && !exited:
 		return errors.Join(fmt.Errorf("%w after %s and was killed", proc.ErrTimeout, timeout), killErr)
+	case err != nil && cmd.ProcessState == nil:
+		return errors.Join(fmt.Errorf("%w: %w", errCheckNotStarted, err), killErr)
 	case errors.Is(err, exec.ErrWaitDelay):
 		held := "command left a process holding its output open; killed"
 		if killErr != nil {

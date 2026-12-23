@@ -118,22 +118,33 @@ const addTimeout = time.Minute
 // checkoutUnfiltered fills the empty worktree at dir from its HEAD with every
 // configured content filter and hook turned off.
 func checkoutUnfiltered(ctx context.Context, dir string, hooks [][2]string) error {
-	out, err := configOutput(ctx, dir, "--null", "--name-only", "--get-regexp", `^filter\.`)
-	if err != nil {
-		return fmt.Errorf("list content filters: %w", err)
-	}
-	more, err := hookOverrides(ctx, dir)
+	more, err := overrides(ctx, dir)
 	if err != nil {
 		return err
 	}
 	off := append(append([][2]string{}, hooks...), more...)
+	_, err = runGit(ctx, dir, off, "read-tree", "--reset", "-u", "--no-recurse-submodules", "HEAD")
+	return err
+}
+
+// overrides returns the settings that turn off every content filter and
+// configured hook seen from dir. core.hooksPath and core.fsmonitor are always
+// off (see gitEnv).
+func overrides(ctx context.Context, dir string) ([][2]string, error) {
+	out, err := configOutput(ctx, dir, "--null", "--name-only", "--get-regexp", `^filter\.`)
+	if err != nil {
+		return nil, fmt.Errorf("list content filters: %w", err)
+	}
+	off, err := hookOverrides(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
 	for _, name := range subsections(strings.Split(out, "\x00"), "filter.") {
 		off = append(off,
 			[2]string{name + ".smudge", ""}, [2]string{name + ".clean", ""},
 			[2]string{name + ".process", ""}, [2]string{name + ".required", "false"})
 	}
-	_, err = runGit(ctx, dir, off, "read-tree", "--reset", "-u", "--no-recurse-submodules", "HEAD")
-	return err
+	return off, nil
 }
 
 // hookOverrides returns the settings that neutralize every configured hook
@@ -350,11 +361,16 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 // runGit is git with extra configuration and the whole result, for callers that
 // need the exit status.
 func runGit(ctx context.Context, dir string, config [][2]string, args ...string) (proc.Result, error) {
+	return runGitLimit(ctx, dir, config, 64<<10, args...)
+}
+
+// runGitLimit is runGit keeping up to limit bytes of output.
+func runGitLimit(ctx context.Context, dir string, config [][2]string, limit int, args ...string) (proc.Result, error) {
 	exe, err := proc.LookPath("git", os.Getenv("PATH"))
 	if err != nil {
 		return proc.Result{ExitCode: -1}, err
 	}
-	res, err := proc.Run(ctx, proc.Spec{Path: exe, Args: args, Dir: dir, Env: gitEnv(config), Limit: 64 << 10})
+	res, err := proc.Run(ctx, proc.Spec{Path: exe, Args: args, Dir: dir, Env: gitEnv(config), Limit: limit})
 	if err != nil {
 		if msg := strings.TrimSpace(string(res.Stderr)); msg != "" {
 			return res, fmt.Errorf("git %s: %w: %s", args[0], err, msg)
