@@ -828,3 +828,66 @@ func TestShippedGitToolsDisableRepositoryPrograms(t *testing.T) {
 		}
 	}
 }
+
+// git's own reading of a boolean decides, and what cannot be read is refused.
+func TestRefusePartialCloneReadsBooleans(t *testing.T) {
+	refuse := func(t *testing.T, config string) (fixture, error) {
+		t.Helper()
+		f := newFixture(t, fixtureOpts{lang: "go"})
+		path := filepath.Join(f.Dir, ".git", "config")
+		write(t, path, mustRead(t, path)+config)
+		return f, RefusePartialClone(context.Background(), f.Dir)
+	}
+	promisor := func(line string) string { return "[remote \"origin\"]\n\t" + line + "\n" }
+	for _, line := range []string{"promisor = true", "promisor = TRUE", "promisor = yes", "promisor = on", "promisor = 1", "promisor"} {
+		t.Run(line, func(t *testing.T) {
+			f, err := refuse(t, promisor(line))
+			if err == nil || !strings.Contains(err.Error(), "remote.origin.promisor is true") {
+				t.Fatalf("err = %v", err)
+			}
+			if _, err := Open(context.Background(), f.Dir); err == nil {
+				t.Fatal("Open accepted it")
+			}
+		})
+	}
+	for _, line := range []string{"promisor = false", "promisor = no", "promisor = off", "promisor = 0", "promisor ="} {
+		t.Run(line, func(t *testing.T) {
+			if _, err := refuse(t, promisor(line)); err != nil {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+	for name, config := range map[string]string{
+		"invalid boolean":     promisor("promisor = secret-value"),
+		"malformed":           "[remote \"origin\n",
+		"malformed extension": "[extensions]\n\tpartialClone = \"secret-value\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := refuse(t, config)
+			if err == nil || !strings.Contains(err.Error(), "cannot tell") || strings.Contains(err.Error(), "secret-value") {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		if os.Geteuid() <= 0 {
+			t.Skip("file modes do not stop this user")
+		}
+		f := newFixture(t, fixtureOpts{lang: "go"})
+		if err := os.Chmod(filepath.Join(f.Dir, ".git", "config"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := RefusePartialClone(context.Background(), f.Dir); err == nil || !strings.Contains(err.Error(), "cannot tell") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("odd remote name", func(t *testing.T) {
+		_, err := refuse(t, "[remote \"my remote.v2 true\"]\n\tpromisor = yes\n")
+		if err == nil || !strings.Contains(err.Error(), "remote.my remote.v2 true.promisor is true") {
+			t.Fatalf("err = %v", err)
+		}
+		if _, err := refuse(t, "[remote \"my remote.v2 true\"]\n\tpromisor = no\n"); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
