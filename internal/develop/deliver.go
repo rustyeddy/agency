@@ -112,8 +112,9 @@ var (
 //
 // Every file that differs from the base must be in the worktree byte for byte
 // as committed, with the same type and executable bit, so a conversion such as
-// eol=crlf on a changed file fails the run. Files unchanged from the base are
-// not compared, as checkout may legitimately convert them.
+// eol=crlf on a changed file fails the run. Files unchanged from the base must
+// be as checkout left them, which may itself be a conversion; one that a round
+// changed and a later one put back may also be exactly as committed.
 //
 // Checks that could not be run (see ErrCheckNotRun, and an executable missing on
 // the host) end the run without using a fix round. In a container, exit status
@@ -219,7 +220,7 @@ func (d *delivery) run(ctx context.Context, checkout string, approval Approval) 
 	if err != nil {
 		return err
 	}
-	if d.tree, err = openTree(run.Worktree, d.opts.Author); err != nil {
+	if d.tree, err = openTree(ctx, run.Worktree, d.opts.Author); err != nil {
 		return err
 	}
 	head := d.plan.Base

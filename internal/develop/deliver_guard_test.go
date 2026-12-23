@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,6 +206,102 @@ esac`)
 	report, err := r.deliver(t, context.Background())
 	want(t, report, err, OutcomeLimit, "usage limit")
 	if !errors.Is(err, llm.ErrQuota) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// commitBase adds a commit to the rig's base.
+func commitBase(t *testing.T, r *rig, change step) {
+	t.Helper()
+	change(t, r.checkout)
+	gitT(t, r.checkout, "add", "-A")
+	gitT(t, r.checkout, "commit", "-q", "-m", "more base")
+	r.base = gitT(t, r.checkout, "rev-parse", "HEAD")
+}
+
+// A conversion must not hide a change to a file that the commit does not change.
+func TestDeliverConversionOfUnchangedFile(t *testing.T) {
+	attributes := writes(".gitattributes", "doc.txt text eol=crlf\n")
+	rewrite := writes("doc.txt", "first\r\n")
+	for _, who := range []string{"coder", "check", "reviewer"} {
+		t.Run(who, func(t *testing.T) {
+			r := newRig(t)
+			r.steps = []step{attributes}
+			switch who {
+			case "coder":
+				r.steps = []step{func(t *testing.T, dir string) { attributes(t, dir); rewrite(t, dir) }}
+			case "check":
+				r.opts.Checks = []Check{check("sh", "-c", `printf 'first\r\n' > doc.txt`)}
+			case "reviewer":
+				r.reviews = []func(ReviewInput) string{func(in ReviewInput) string {
+					rewrite(t, r.dir)
+					return approval(in.Commit)
+				}}
+			}
+			report, err := r.deliver(t, context.Background())
+			want(t, report, err, OutcomeFailed, "does not hold the bytes")
+			want(t, report, err, OutcomeFailed, `["doc.txt"]`)
+		})
+	}
+}
+
+// What checkout itself converted is accepted while it is left alone, and so is
+// a file that a later round puts back, in either form.
+func TestDeliverCheckoutConversion(t *testing.T) {
+	base := writes(".gitattributes", "doc.txt text eol=crlf\n", "doc.txt", "first\n")
+	newCRLF := func(t *testing.T) *rig {
+		r := newRig(t)
+		commitBase(t, r, base)
+		return r
+	}
+	t.Run("untouched", func(t *testing.T) {
+		r := newCRLF(t)
+		report, err := r.deliver(t, context.Background())
+		want(t, report, err, OutcomeApproved, "")
+		if got := read(t, filepath.Join(r.dir, "doc.txt")); got != "first\r\n" {
+			t.Fatalf("the checkout did not convert: %q", got)
+		}
+	})
+	// Without a conversion of its own, the check's rewrite is one.
+	t.Run("check undoes the conversion", func(t *testing.T) {
+		r := newCRLF(t)
+		r.opts.Checks = []Check{check("sh", "-c", `printf 'first\n' > doc.txt`)}
+		report, err := r.deliver(t, context.Background())
+		want(t, report, err, OutcomeFailed, `["doc.txt"]`)
+	})
+	for name, back := range map[string]string{"as checked out": "first\r\n", "as committed": "first\n"} {
+		t.Run("reverted "+name, func(t *testing.T) {
+			r := newCRLF(t)
+			r.steps = []step{writes("doc.txt", "changed\n"), writes("doc.txt", back, "summary.txt", "two\n")}
+			r.reviews = []func(ReviewInput) string{
+				func(in ReviewInput) string { return blockedAnswer(in.Commit, "revert it") },
+				func(in ReviewInput) string { return approval(in.Commit) },
+			}
+			report, err := r.deliver(t, context.Background())
+			want(t, report, err, OutcomeApproved, "")
+		})
+	}
+}
+
+func TestDeliverUntouchedSymlinkAndExecutable(t *testing.T) {
+	r := newRig(t)
+	commitBase(t, r, func(t *testing.T, dir string) {
+		write(t, filepath.Join(dir, "run.sh"), "#!/bin/sh\n", 0o755)
+		if err := os.Chmod(filepath.Join(dir, "run.sh"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("no such target", filepath.Join(dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	report, err := r.deliver(t, context.Background())
+	want(t, report, err, OutcomeApproved, "")
+}
+
+func TestHashingStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := blobID(ctx, strings.NewReader("x"), 1, 40); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v", err)
 	}
 }

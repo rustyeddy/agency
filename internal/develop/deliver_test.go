@@ -602,7 +602,7 @@ func TestCommitRefusesNewGitlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, err := openTree(wt, Identity{})
+	tr, err := openTree(context.Background(), wt, Identity{})
 	if err != nil {
 		t.Fatal(err)
 	}
