@@ -1,17 +1,17 @@
 # agency
 
 Tools for putting teams of AI agents to work: a general workflow engine, and
-ready-made agent profiles for software development, content and web design.
+ready-made skill files for software development, content and web graphics.
 
 - **Workflow engine:** the `agency` command, written in Go, runs an ordered team
   of agents described in a JSON file. You choose the roles, instructions (skills),
   models and read-only tools, so it suits any subject: document review, research
   or software development. It limits model calls and tokens for each run,
   and cost if you set a cap, and can journal every step.
-- **Agent profiles:** Hermes profiles and skills for software development,
-  content and web graphics, with the SDLC launcher, which starts development,
-  review and cleanup runs for GitHub issues and pull requests. These are separate
-  from the engine and do not run on it.
+- **Skills and launcher:** Markdown skill files for software development,
+  content and web graphics, with the SDLC launcher scripts, which start
+  development, review and cleanup runs for GitHub issues and pull requests. These
+  are separate from the engine and do not run on it.
 
 Workflows can live in other repositories: pass their file with `--config`.
 
@@ -26,9 +26,8 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
 | `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md), [plan and review](docs/sdlc.md) and the proposed [workflow state machine](docs/workflow-state-machine.md). |
-| `agents/`, `skills/` | Hermes agent profile definitions and their skills. Not part of the Go module. |
+| `skills/` | Markdown skill files for software development, content and web graphics. Not part of the Go module. |
 | `launcher/` | The runtime-agnostic SDLC pipeline scripts and their tests. Not part of the Go module. |
-| `runtimes/hermes/` | Hermes-specific glue: the Desktop plugin over `launcher/`. Not part of the Go module. |
 
 ## Build and run
 
@@ -293,13 +292,11 @@ make check
 ```
 
 runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the launcher's Python tests
-(SDLC launcher and `gh-pr-merge`) and the plugin's Node test. Each part also has its own target: `fmt-check`,
-`vet`, `test`, `test-python`, `test-node`. The plugin's HTTP adapter Python tests
-need `fastapi` and are skipped with a message when it is not installed.
+(SDLC launcher and `gh-pr-merge`). Each part also has its own target: `fmt-check`,
+`vet`, `test`, `test-python`.
 
 CI ([`check.yml`](.github/workflows/check.yml)) runs `go mod tidy -diff` and
 `make check` on every pull request and every push to `main`, with a read-only token
 and no secrets. CodeQL also runs on pull requests. Some tests run only locally: the
-real-Podman tests (`AGENCY_PODMAN_TESTS=1`), the live model tests
-(`AGENCY_LIVE_CLAUDE=1`, which need a login) and the `fastapi` plugin tests, since
-CI does not install `fastapi`.
+real-Podman tests (`AGENCY_PODMAN_TESTS=1`) and the live model tests
+(`AGENCY_LIVE_CLAUDE=1`, which need a login).

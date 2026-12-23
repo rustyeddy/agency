@@ -6,7 +6,7 @@ version: 1.0.0
 
 # Website architecture graphics
 
-Use GPT (`openai-codex` / `gpt-6.2-sol`) to author the vector. No image API required. If invoked directly on another model and the route matters, have the caller relaunch with this skill and the explicit provider/model. Do not send technical diagrams to an image generator for exact labels or data.
+Use GPT-6.2 Sol (`gpt-6.2-sol`) through Codex (the ChatGPT plan) to author the vector. No image API required. If invoked directly on another model and the route matters, have the caller start a separate session with this skill and that explicit provider and model. Do not send technical diagrams to an image generator for exact labels or data.
 
 1. Resolve placement, audience, source of truth, and which relationships to show. Verify names, arrow directions, boundaries, labels, and data against the approved sources. Mark unknowns rather than inventing components, metrics, or flows. Aim for one diagram per question.
 2. Create a self-contained `.svg` with a `viewBox`, explicit intrinsic `width` and `height` at the viewBox aspect ratio, and legible editable `<text>`. Use local or system fonts, no remote links, script, `foreignObject`, or embedded bitmap assets. Let the page scale it responsively (`max-width: 100%; height: auto`). Reflow or split the diagram if it becomes illegible on mobile rather than just shrinking the labels.

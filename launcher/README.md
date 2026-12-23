@@ -78,8 +78,7 @@ The launcher does not follow this yet. Two gaps:
 | `sdlc_cleanup.py` | Record PR-owned worktrees; preview/apply post-merge cleanup. |
 | `sdlc_finalize.py` | End-of-run verification and closing. |
 
-The Hermes Desktop panel (`runtimes/hermes/plugins/sdlc-launcher/`) is a UI over
-these scripts; the skills in `skills/sdlc-*` are the operating procedures.
+The skills in `skills/sdlc-*` are the operating procedures.
 
 ## Development (`sdlc_develop.py`)
 
