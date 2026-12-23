@@ -82,6 +82,7 @@ func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Wo
 	if err != nil {
 		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
 	}
+	hooksListed()
 	if err := ctx.Err(); err != nil {
 		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
 	}
@@ -100,11 +101,15 @@ func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Wo
 		err = checkoutUnfiltered(ctx, dir, hooks)
 	}
 	if err != nil {
-		return wt, fmt.Errorf("check out worktree %s on branch %s at base %s: %w; the worktree and branch were left in place. CreateWorktree did not remove them; they belong to no one until you confirm they are yours and decide what to do with them",
+		return wt, fmt.Errorf("check out worktree %s on branch %s at base %s: %w; the worktree and branch were left in place. CreateWorktree performed no cleanup, and ownership of them has not been established; check before deciding what to do with them",
 			dir, branch, sha, err)
 	}
 	return wt, nil
 }
+
+// hooksListed runs between hook discovery and the last cancellation check
+// before the add. It is a seam for tests.
+var hooksListed = func() {}
 
 // addTimeout bounds "git worktree add", which ignores the caller's
 // cancellation.
@@ -335,6 +340,9 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 	res, err := runGit(ctx, dir, nil, args...)
 	if err != nil {
 		return "", err
+	}
+	if res.StdoutTruncated {
+		return "", fmt.Errorf("git %s: output is incomplete", args[0])
 	}
 	return strings.TrimSpace(string(res.Stdout)), nil
 }

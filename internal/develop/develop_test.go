@@ -454,6 +454,13 @@ func TestStart(t *testing.T) {
 				t.Fatalf("error = %v, want %v", err, coderErr)
 			}
 			branch := "agency/issue-7-" + plan.Digest()[:12]
+			if coderErr != nil {
+				want := "start issue 7: coder failed; this call created worktree " + dir + " on branch " + branch +
+					" and Start ran no cleanup; the coder may have changed them: " + coderErr.Error()
+				if err.Error() != want {
+					t.Errorf("error = %q, want %q", err, want)
+				}
+			}
 			want := Run{
 				Worktree:   Worktree{Path: dir, Branch: branch, Base: base},
 				PlanDigest: plan.Digest(),
@@ -580,6 +587,62 @@ func TestStartChecksOrigin(t *testing.T) {
 	}
 }
 
+// A conditional include can rewrite the origin only on the new branch, so the
+// original checkout passes and the new worktree must be checked too.
+func TestStartChecksOriginInWorktree(t *testing.T) {
+	checkout, base := newCheckout(t)
+	gitT(t, checkout, "config", "includeIf.onbranch:agency/**.path", "rewrite")
+	gitT(t, checkout, "config", "--file", filepath.Join(checkout, ".git", "rewrite"),
+		"url.https://github.com/example/other.git.insteadOf", "https://github.com/example/document-review.git")
+	if got := gitT(t, checkout, "remote", "get-url", "origin"); got != "https://github.com/example/document-review.git" {
+		t.Fatalf("origin on main = %q", got)
+	}
+	before := state(t, checkout)
+	plan := planFor(base)
+	dir := filepath.Join(t.TempDir(), "wt")
+	calls := 0
+	coder := FakeCoder{Func: func(context.Context, string, Plan) (Result, error) {
+		calls++
+		return Result{}, nil
+	}}
+
+	run, err := Start(context.Background(), checkout, plan, approve(plan), coder, Options{Dir: dir})
+	branch := branchFor(plan)
+	want := Run{Worktree: Worktree{Path: dir, Branch: branch, Base: base}, PlanDigest: plan.Digest()}
+	if err == nil || run != want {
+		t.Fatalf("run = %+v, err = %v, want %+v and an error", run, err, want)
+	}
+	for _, part := range []string{
+		"this call created worktree " + dir + " on branch " + branch + " and left them in place",
+		"Start did not run the coder", "rewritten to a different repository",
+	} {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("error = %q, want %q", err, part)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("the coder was called %d times", calls)
+	}
+	if got := read(t, filepath.Join(dir, "doc.txt")); got != "first\n" {
+		t.Errorf("worktree file = %q", got)
+	}
+	if got := gitT(t, checkout, "rev-parse", "--verify", "refs/heads/"+branch); got != base {
+		t.Errorf("branch = %s, want %s", got, base)
+	}
+	if got := state(t, checkout); got != before {
+		t.Errorf("checkout changed:\n%s\nwas:\n%s", got, before)
+	}
+}
+
+// Cut-off output must never be taken for the whole answer.
+func TestGitRejectsTruncatedOutput(t *testing.T) {
+	checkout, _ := newCheckout(t)
+	gitT(t, checkout, "config", "test.long", strings.Repeat("x", 70<<10))
+	if out, err := git(context.Background(), checkout, "config", "--get", "test.long"); err == nil || out != "" {
+		t.Fatalf("got %d bytes, err = %v", len(out), err)
+	}
+}
+
 func TestFakeCoderStaysInWorktree(t *testing.T) {
 	coder := FakeCoder{Files: map[string]string{"../escape.txt": "no"}}
 	if _, err := coder.Code(context.Background(), t.TempDir(), Plan{}); err == nil {
@@ -633,7 +696,7 @@ func assertReportsLeft(t *testing.T, dir, branch, base string, err error) {
 	msg := err.Error()
 	for _, want := range []string{
 		"check out worktree " + dir + " on branch " + branch + " at base " + base, "left in place",
-		"CreateWorktree did not remove them; they belong to no one until you confirm they are yours and decide what to do with them",
+		"CreateWorktree performed no cleanup, and ownership of them has not been established; check before deciding what to do with them",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error = %q, want %q", msg, want)
@@ -799,8 +862,9 @@ func TestCreateWorktreeFailedAddRemovesNothing(t *testing.T) {
 
 // A context cancelled before the add begins creates nothing.
 func TestCreateWorktreeCancelledBeforeAdd(t *testing.T) {
-	for name, during := range map[string]bool{"before the call": false, "while listing hooks": true} {
-		t.Run(name, func(t *testing.T) {
+	for _, when := range []string{"before the call", "while listing hooks", "after listing hooks"} {
+		t.Run(when, func(t *testing.T) {
+			during := when == "while listing hooks"
 			checkout, base := newCheckout(t)
 			refs, trees := branches(t, checkout), worktrees(t, checkout)
 			dir := filepath.Join(t.TempDir(), "wt")
@@ -809,7 +873,12 @@ func TestCreateWorktreeCancelledBeforeAdd(t *testing.T) {
 			log := wrapGit(t, `case "$*" in *includeif*) : >'`+flag+`'; [ '`+fmt.Sprint(during)+`' = true ] && sleep 1;; esac`)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if during {
+			listed := false
+			if when == "after listing hooks" {
+				old := hooksListed
+				t.Cleanup(func() { hooksListed = old })
+				hooksListed = func() { listed = true; cancel() }
+			} else if during {
 				go func() {
 					for ctx.Err() == nil {
 						if _, err := os.Stat(flag); err == nil {
@@ -826,6 +895,9 @@ func TestCreateWorktreeCancelledBeforeAdd(t *testing.T) {
 			t.Setenv("PATH", path)
 			if !errors.Is(err, context.Canceled) || wt != (Worktree{}) {
 				t.Fatalf("worktree = %+v, err = %v, want an empty one and context.Canceled", wt, err)
+			}
+			if when == "after listing hooks" && !listed {
+				t.Error("hook discovery did not succeed")
 			}
 			// A call cancelled from the start may not get as far as running git.
 			if got, err := os.ReadFile(log); err == nil && strings.Contains(string(got), "cmd worktree add") {

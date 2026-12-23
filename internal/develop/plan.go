@@ -7,8 +7,9 @@
 // pushes, merges or deletes anything: a failure reports what was left in place,
 // or may have been, for the operator to check and decide about.
 //
-// Start checks that the checkout's origin names Plan.Repo. A Coder is not
-// confined to the worktree by this package: that is up to the caller.
+// Start checks that the origin of the checkout, and then of the new worktree,
+// names Plan.Repo. A Coder is not confined to the worktree by this package:
+// that is up to the caller.
 package develop
 
 import (
