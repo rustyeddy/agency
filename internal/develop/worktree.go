@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/rustyeddy/agency/internal/proc"
 )
@@ -30,63 +31,191 @@ type Worktree struct {
 // Git runs without a shell and with a fixed environment that ignores user and
 // system configuration. Disabled for the git processes started here: hooks in
 // the hooks directory (core.hooksPath), core.fsmonitor, replacement objects,
-// and the smudge, clean and process commands of every content filter the
-// configuration seen from the new worktree names, conditional includes too
-// (their "required" flag is cleared, so checkout does not fail). Files that
-// such a filter would have converted, Git LFS pointers for one, are therefore
-// checked out as committed.
+// configuration-defined hooks (see below), and the smudge, clean and process
+// commands of every content filter the configuration seen from the new worktree
+// names, conditional includes too (their "required" flag is cleared, so
+// checkout does not fail). Files that such a filter would have converted, Git
+// LFS pointers for one, are therefore checked out as committed. If the
+// configuration cannot be listed in full, the call fails before checkout.
 //
-// Not disabled: git's built-in conversions (line endings, ident, encoding),
-// configuration-defined hooks (hook.<name>.command, in newer git), and lazy
-// fetching in a partial clone by a git that ignores GIT_NO_LAZY_FETCH, which
-// can run commands the repository configures. The filter settings are not
+// Configuration-defined hooks (hook.<name>.command, in newer git) are not
+// affected by core.hooksPath. Every hook name found in the repository's
+// configuration, including every conditionally included file whether or not its
+// condition holds, has its command replaced by "true" and enabled set to
+// false. A git without this feature, 2.43 for one, ignores these keys and runs
+// no configured hook, so the override has only been tested for being passed to
+// git, not for its effect on a git that has the feature.
+//
+// Not disabled: git's built-in conversions (line endings, ident, encoding) and
+// lazy fetching in a partial clone by a git that ignores GIT_NO_LAZY_FETCH,
+// which can run commands the repository configures. The configuration is not
 // changed: later git commands in the worktree, the caller's or a Coder's, run
-// the filters again.
+// the filters and hooks again.
 //
 // Paths and configuration are checked and then used. A concurrent change to
 // the checkout path, its configuration, or an ancestor of dir after validation
 // is not detected, so the caller must not use a checkout or destination in a
 // directory an attacker can modify.
 //
-// If git itself fails part way, what it left behind is not removed.
+// If anything fails after git has added the worktree, a cancelled ctx included,
+// the worktree at dir and the new branch are removed again; a failure to remove
+// them is part of the returned error. Parent directories of dir that git made
+// are kept. If "git worktree add" itself fails or takes longer than a minute,
+// nothing is removed, because what is there cannot be told apart from another
+// caller's work.
 func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Worktree, error) {
 	root, sha, err := prepare(ctx, checkout, base, branch, dir)
 	if err != nil {
 		return Worktree{}, err
 	}
-	// Check out in a second step: only inside the new worktree do conditional
-	// includes resolve as they will during checkout.
-	if _, err := git(ctx, root, "worktree", "add", "--no-checkout", "-b", branch, dir, sha); err != nil {
+	hooks, err := hookOverrides(ctx, root)
+	if err != nil {
 		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
 	}
-	if err := checkoutUnfiltered(ctx, dir); err != nil {
-		return Worktree{}, fmt.Errorf("check out worktree %s on branch %s: %w", dir, branch, err)
+	if err := ctx.Err(); err != nil {
+		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
+	}
+	// Cancellation waits for git to finish adding: a killed add would leave
+	// state that cannot safely be attributed to this call.
+	addCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitGrace)
+	defer cancel()
+	// Check out in a second step: only inside the new worktree do conditional
+	// includes resolve as they will during checkout.
+	if _, err := runGit(addCtx, root, hooks, "worktree", "add", "--no-checkout", "-b", branch, dir, sha); err != nil {
+		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
+	}
+	err = ctx.Err()
+	if err == nil {
+		err = checkoutUnfiltered(ctx, dir, hooks)
+	}
+	if err != nil {
+		err = fmt.Errorf("check out worktree %s on branch %s: %w", dir, branch, err)
+		if rerr := rollback(context.WithoutCancel(ctx), root, branch, dir, hooks); rerr != nil {
+			return Worktree{}, fmt.Errorf("%w; rollback failed, remove them by hand: %w", err, rerr)
+		}
+		return Worktree{}, err
 	}
 	return Worktree{Path: dir, Branch: branch, Base: sha}, nil
 }
 
+// gitGrace bounds the git commands that must run even when ctx is cancelled.
+const gitGrace = time.Minute
+
+// rollback removes the worktree at dir and then branch. Call it only when this
+// call's "git worktree add -b" succeeded, which is what makes both its own.
+func rollback(ctx context.Context, root, branch, dir string, config [][2]string) error {
+	ctx, cancel := context.WithTimeout(ctx, gitGrace)
+	defer cancel()
+	_, werr := runGit(ctx, root, config, "worktree", "remove", "--force", dir)
+	// git refuses to delete a branch that is still checked out somewhere.
+	_, berr := runGit(ctx, root, config, "branch", "-D", branch)
+	return errors.Join(werr, berr)
+}
+
 // checkoutUnfiltered fills the empty worktree at dir from its HEAD with every
-// configured content filter turned off.
-func checkoutUnfiltered(ctx context.Context, dir string) error {
-	res, err := runGit(ctx, dir, nil, "config", "--null", "--name-only", "--get-regexp", `^filter\.`)
-	if err != nil && (res.ExitCode != 1 || ctx.Err() != nil) { // 1: no filters.
+// configured content filter and hook turned off.
+func checkoutUnfiltered(ctx context.Context, dir string, hooks [][2]string) error {
+	out, err := configOutput(ctx, dir, "--null", "--name-only", "--get-regexp", `^filter\.`)
+	if err != nil {
 		return fmt.Errorf("list content filters: %w", err)
 	}
-	var off [][2]string
-	seen := map[string]bool{}
-	for _, key := range strings.Split(string(res.Stdout), "\x00") {
-		end := strings.LastIndexByte(key, '.')
-		if end <= len("filter.") || seen[key[:end]] {
-			continue
-		}
-		name := key[:end] // filter.NAME
-		seen[name] = true
+	more, err := hookOverrides(ctx, dir)
+	if err != nil {
+		return err
+	}
+	off := append(append([][2]string{}, hooks...), more...)
+	for _, name := range subsections(strings.Split(out, "\x00"), "filter.") {
 		off = append(off,
 			[2]string{name + ".smudge", ""}, [2]string{name + ".clean", ""},
 			[2]string{name + ".process", ""}, [2]string{name + ".required", "false"})
 	}
 	_, err = runGit(ctx, dir, off, "read-tree", "--reset", "-u", "--no-recurse-submodules", "HEAD")
 	return err
+}
+
+// hookOverrides returns the settings that neutralize every configured hook
+// visible from dir, or defined in a file that a conditional include anywhere in
+// that configuration names.
+func hookOverrides(ctx context.Context, dir string) ([][2]string, error) {
+	var keys []string
+	files := []string{""} // "" is the configuration as git sees it in dir.
+	seen := map[string]bool{"": true}
+	for i := 0; i < len(files); i++ {
+		var from []string
+		if files[i] != "" {
+			from = []string{"--file", files[i], "--includes"}
+		}
+		out, err := configOutput(ctx, dir, append(from, "--null", "--name-only", "--get-regexp", `^hook\.`)...)
+		if err != nil {
+			return nil, fmt.Errorf("list configured hooks: %w", err)
+		}
+		keys = append(keys, strings.Split(out, "\x00")...)
+		out, err = configOutput(ctx, dir, append(from, "--null", "--show-origin", "--type=path", "--get-regexp", `^includeif\..*\.path$`)...)
+		if err != nil {
+			return nil, fmt.Errorf("list conditional includes: %w", err)
+		}
+		// Each entry is origin NUL key LF value NUL.
+		fields := strings.Split(out, "\x00")
+		for j := 0; j+1 < len(fields); j += 2 {
+			origin, isFile := strings.CutPrefix(fields[j], "file:")
+			_, path, ok := strings.Cut(fields[j+1], "\n")
+			if !isFile || !ok || path == "" {
+				return nil, fmt.Errorf("list conditional includes: cannot read entry from %q", fields[j])
+			}
+			// A relative path starts at the including file's directory.
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(filepath.Dir(origin), path)
+			}
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(dir, path)
+			}
+			if seen[path] {
+				continue
+			}
+			seen[path] = true
+			if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+				continue // git skips a missing include.
+			} else if err != nil {
+				return nil, fmt.Errorf("conditional include: %w", err)
+			}
+			files = append(files, path)
+		}
+	}
+	var off [][2]string
+	for _, name := range subsections(keys, "hook.") {
+		off = append(off, [2]string{name + ".command", "true"}, [2]string{name + ".enabled", "false"})
+	}
+	return off, nil
+}
+
+// subsections returns each distinct PREFIX.NAME among keys of the form
+// PREFIX.NAME.VARIABLE. NAME may itself contain dots.
+func subsections(keys []string, prefix string) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, key := range keys {
+		end := strings.LastIndexByte(key, '.')
+		if end < len(prefix) || seen[key[:end]] {
+			continue
+		}
+		seen[key[:end]] = true
+		names = append(names, key[:end])
+	}
+	return names
+}
+
+// configOutput runs a "git config" query and returns all of its output, which
+// is empty when nothing matches. Output that may be incomplete is an error.
+func configOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	res, err := runGit(ctx, dir, nil, append([]string{"config"}, args...)...)
+	none := res.ExitCode == 1 && len(res.Stdout) == 0 && ctx.Err() == nil
+	if err != nil && !none {
+		return "", err
+	}
+	if res.StdoutTruncated {
+		return "", errors.New("git config output is incomplete")
+	}
+	return string(res.Stdout), nil
 }
 
 // prepare checks every input of CreateWorktree without writing anything, and

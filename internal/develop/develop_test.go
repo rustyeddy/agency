@@ -3,6 +3,7 @@ package develop
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -515,6 +516,22 @@ func TestStartChecksOrigin(t *testing.T) {
 		{"local path", set("/srv/example/document-review"), "different repository"},
 		{"credential, wrong repo", set("https://user:" + secret + "@github.com/example/other.git"), "different repository"},
 		{"credential, unparsable", set("https://user:" + secret + "@github.com:bad/example/document-review"), "different repository"},
+		{"double slash", set("https://github.com//example/document-review.git"), "different repository"},
+		{"trailing double slash", set("https://github.com/example/document-review//"), "different repository"},
+		{"encoded slash", set("https://github.com/example%2Fdocument-review.git"), "different repository"},
+		{"encoded letter", set("https://github.com/example/%64ocument-review.git"), "different repository"},
+		{"scp-like double slash", set("git@github.com://example/document-review.git"), "different repository"},
+		{"rewritten to github", [][]string{
+			{"remote", "set-url", "origin", "file:///tmp/example/x.git"},
+			{"config", "url.https://github.com/example/document-review.git.insteadOf", "file:///tmp/example/x.git"},
+		}, "different repository"},
+		{"rewritten by prefix", [][]string{
+			{"remote", "set-url", "origin", "file:///tmp/example/document-review.git"},
+			{"config", "url.https://github.com/.insteadOf", "file:///tmp/"},
+		}, "different repository"},
+		{"rewritten away from github", [][]string{
+			{"config", "url.file:///tmp/.insteadOf", "https://github.com/"},
+		}, "rewritten to a different repository"},
 		{"no origin", [][]string{{"remote", "remove", "origin"}}, "no readable origin"},
 		{"two origins", [][]string{{"remote", "set-url", "--add", "origin", "https://user:" + secret + "@github.com/example/document-review.git"}}, "more than one URL"},
 	}
@@ -559,5 +576,219 @@ func TestFakeCoderStaysInWorktree(t *testing.T) {
 	coder := FakeCoder{Files: map[string]string{"../escape.txt": "no"}}
 	if _, err := coder.Code(context.Background(), t.TempDir(), Plan{}); err == nil {
 		t.Fatal("wrote outside the worktree")
+	}
+}
+
+// wrapGit puts a git in front of the real one that logs each command with the
+// configuration it was given, and runs the shell code in before first.
+func wrapGit(t *testing.T, before string) (log string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	log = filepath.Join(bin, "log")
+	write(t, filepath.Join(bin, "git"), "#!/bin/sh\n"+
+		"{ echo \"cmd $*\"; env | grep '^GIT_CONFIG_'; } >>'"+log+"'\n"+
+		before+"\nexec '"+real+"' \"$@\"\n", 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return log
+}
+
+// assertRolledBack fails if a failed CreateWorktree left anything behind.
+func assertRolledBack(t *testing.T, checkout, dir, before, refs, trees string) {
+	t.Helper()
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("worktree directory is left: %v", err)
+	}
+	if got := worktrees(t, checkout); got != trees {
+		t.Errorf("worktrees:\n%s\nwant:\n%s", got, trees)
+	}
+	if got := branches(t, checkout); got != refs {
+		t.Errorf("branches:\n%s\nwant:\n%s", got, refs)
+	}
+	if got := state(t, checkout); got != before {
+		t.Errorf("checkout changed:\n%s\nwas:\n%s", got, before)
+	}
+}
+
+func TestCreateWorktreeRollsBack(t *testing.T) {
+	tests := []struct {
+		name, script string
+		cancel       bool // Cancel ctx once git has added the worktree.
+		want         []string
+	}{
+		{"checkout fails", `[ "$1" = read-tree ] && { echo injected >&2; exit 1; }`, false, []string{"injected"}},
+		{"cancelled after add", `[ "$1 $2" = "worktree add" ] && { "$REAL" "$@" || exit; : >"$FLAG"; sleep 1; exit 0; }`, true, []string{"context canceled"}},
+		{"rollback fails", `[ "$1" = read-tree ] && exit 1
+[ "$1 $2" = "worktree remove" ] && { echo stuck >&2; exit 1; }`, false, []string{"rollback failed", "stuck"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkout, base := newCheckout(t)
+			gitT(t, checkout, "branch", "other")
+			dirty(t, checkout)
+			before, refs, trees := state(t, checkout), branches(t, checkout), worktrees(t, checkout)
+			dir := filepath.Join(t.TempDir(), "wt")
+			real, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			flag := filepath.Join(t.TempDir(), "added")
+			path := os.Getenv("PATH")
+			wrapGit(t, "REAL='"+real+"'; FLAG='"+flag+"'\n"+tt.script)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tt.cancel {
+				go func() {
+					for ctx.Err() == nil {
+						if _, err := os.Stat(flag); err == nil {
+							cancel()
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			}
+
+			_, err = CreateWorktree(ctx, checkout, base, "topic/new", dir)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want %q", err, want)
+				}
+			}
+			if tt.cancel && !errors.Is(err, context.Canceled) {
+				t.Errorf("error = %v, want context.Canceled", err)
+			}
+			t.Setenv("PATH", path)
+			if tt.name == "rollback fails" {
+				return // What is left is what the error reports.
+			}
+			assertRolledBack(t, checkout, dir, before, refs, trees)
+		})
+	}
+}
+
+// A failed "git worktree add" removes nothing: the branch and directory may be
+// another caller's.
+func TestCreateWorktreeFailedAddRemovesNothing(t *testing.T) {
+	checkout, base := newCheckout(t)
+	dir := filepath.Join(t.TempDir(), "wt")
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another caller wins the race between validation and the add.
+	log := wrapGit(t, `[ "$1 $2" = "worktree add" ] && '`+real+`' "$@"`)
+	if _, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir); err == nil {
+		t.Fatal("no error")
+	}
+	if got := read(t, log); strings.Contains(got, "cmd worktree remove") || strings.Contains(got, "cmd branch") {
+		t.Errorf("rollback ran:\n%s", got)
+	}
+	gitT(t, checkout, "rev-parse", "--verify", "refs/heads/topic/new")
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("the other caller's worktree is gone: %v", err)
+	}
+}
+
+// More filters than the enumeration can hold must not let any of them run.
+func TestCreateWorktreeTooManyFilters(t *testing.T) {
+	checkout, _ := newCheckout(t)
+	write(t, filepath.Join(checkout, ".gitattributes"), "* filter=zz-last\n", 0o644)
+	gitT(t, checkout, "add", ".gitattributes")
+	gitT(t, checkout, "commit", "-q", "-m", "attributes")
+	base := gitT(t, checkout, "rev-parse", "HEAD")
+	before, refs, trees := state(t, checkout), branches(t, checkout), worktrees(t, checkout)
+	marker := filepath.Join(t.TempDir(), "filter-ran")
+	var config strings.Builder
+	for i := range 3000 {
+		fmt.Fprintf(&config, "[filter \"padding-%032d\"]\n\tsmudge = cat\n", i)
+	}
+	fmt.Fprintf(&config, "[filter \"zz-last\"]\n\tsmudge = touch '%s'; cat\n", marker)
+	path := filepath.Join(checkout, ".git", "config")
+	original := read(t, path)
+	write(t, path, original+config.String(), 0o644)
+	dir := filepath.Join(t.TempDir(), "wt")
+
+	_, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir)
+	if err == nil || !strings.Contains(err.Error(), "list content filters") || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("error = %v, want an incomplete filter list", err)
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the filter ran: %v", err)
+	}
+	write(t, path, original, 0o644)
+	assertRolledBack(t, checkout, dir, before, refs, trees)
+}
+
+// Every configured hook, one behind a conditional include too, is overridden
+// for both git commands that write. This holds on any git version.
+func TestCreateWorktreeOverridesConfigHooks(t *testing.T) {
+	checkout, base := newCheckout(t)
+	gitT(t, checkout, "config", "hook.evil.command", "false")
+	gitT(t, checkout, "config", "includeIf.onbranch:topic/**.path", "extra")
+	gitT(t, checkout, "config", "--file", filepath.Join(checkout, ".git", "extra"), "includeIf.gitdir:**/worktrees/**.path", "nested")
+	gitT(t, checkout, "config", "--file", filepath.Join(checkout, ".git", "nested"), "hook.a.b=c.command", "false")
+	log := wrapGit(t, "")
+	if _, err := CreateWorktree(context.Background(), checkout, base, "topic/new", filepath.Join(t.TempDir(), "wt")); err != nil {
+		t.Fatal(err)
+	}
+	commands := strings.Split(read(t, log), "cmd ")
+	for _, prefix := range []string{"worktree add", "read-tree"} {
+		var env string
+		for _, c := range commands {
+			if strings.HasPrefix(c, prefix) {
+				env = c
+			}
+		}
+		lines := map[string]string{}
+		for _, line := range strings.Split(env, "\n") {
+			if k, v, ok := strings.Cut(line, "="); ok {
+				lines[k] = v
+			}
+		}
+		config := map[string]string{}
+		for k, v := range lines {
+			if n, ok := strings.CutPrefix(k, "GIT_CONFIG_KEY_"); ok {
+				config[v] = lines["GIT_CONFIG_VALUE_"+n]
+			}
+		}
+		for _, name := range []string{"hook.evil", "hook.a.b=c"} {
+			if config[name+".command"] != "true" || config[name+".enabled"] != "false" {
+				t.Errorf("%s: %s is not overridden: %v", prefix, name, config)
+			}
+		}
+	}
+}
+
+// A configured hook must not run. A git without configured hooks cannot show
+// that, and the test says so.
+func TestCreateWorktreeConfigHookDoesNotRun(t *testing.T) {
+	checkout, base := newCheckout(t)
+	marker := filepath.Join(t.TempDir(), "hook-ran")
+	for _, event := range []string{"reference-transaction", "post-checkout", "post-index-change"} {
+		gitT(t, checkout, "config", "--add", "hook.evil.event", event)
+	}
+	gitT(t, checkout, "config", "hook.evil.command", "touch '"+marker+"'")
+	gitT(t, checkout, "branch", "control")
+	_, err := os.Lstat(marker)
+	supported := err == nil
+	if supported {
+		if err := os.Remove(marker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := CreateWorktree(context.Background(), checkout, base, "topic/new", filepath.Join(t.TempDir(), "wt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the configured hook ran: %v", err)
+	}
+	if !supported {
+		t.Skipf("%s does not run hook.<name>.command, so disabling it is not proven here", gitT(t, checkout, "version"))
 	}
 }
