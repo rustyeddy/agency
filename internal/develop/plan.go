@@ -10,8 +10,10 @@
 // or may have been, for the operator to check and decide about.
 //
 // Start checks that the origin of the checkout, and then of the new worktree,
-// names Plan.Repo. A Coder is not confined to the worktree by this package:
-// that is up to the caller.
+// names Plan.Repo. Start itself does not confine a Coder to the worktree: that
+// is up to the Coder. ClaudeCoder and RunChecks use rootless Podman containers
+// unless host execution is asked for; see them for what that does and does not
+// isolate.
 package develop
 
 import (

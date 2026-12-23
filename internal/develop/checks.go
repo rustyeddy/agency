@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"time"
 
@@ -15,14 +17,40 @@ import (
 const (
 	defaultCheckTimeout = 10 * time.Minute
 	checkTailLimit      = 2 << 10
+
+	// boxGoCache is where a check's container has its Go build cache.
+	boxGoCache = "/var/cache/agency/go-build"
 )
 
 // Check is one command to run against a worktree. It is run without a shell.
 type Check struct {
-	// Argv is the executable, a name looked up on PATH or an absolute path,
-	// followed by its arguments.
+	// Argv is the executable, a name looked up on PATH (the image's, or the
+	// host's in Host mode) or an absolute path, followed by its arguments.
 	Argv    []string
-	Timeout time.Duration // Zero means 10 minutes.
+	Timeout time.Duration // Zero means CheckOptions.Timeout.
+}
+
+// CheckOptions says where RunChecks runs checks.
+type CheckOptions struct {
+	// Image is a local container image to run each check in; it is never
+	// pulled. Required unless Host is true.
+	Image string
+	// Timeout is for a check that names none. Zero means 10 minutes.
+	Timeout time.Duration
+	// Host runs checks directly on the host, with NO isolation: as the
+	// operator, with the operator's HOME, files, network and stored
+	// credentials (gh, git credential helpers, ~/.ssh). Image and PodmanPath
+	// are then ignored. Only for repositories the operator marked
+	// trust_host_checks.
+	Host bool
+	// PodmanPath is the podman executable; empty means "podman" on PATH.
+	PodmanPath string
+	// GoCache is the host directory that keeps the Go build cache of
+	// containerized checks. Empty means agency/check-gocache under
+	// os.UserCacheDir. It is created with mode 0700 if missing. Host builds must
+	// never use it: a check can write anything there. A path that is, holds or
+	// is inside the host's GOCACHE is refused. Not used in Host mode.
+	GoCache string
 }
 
 // CheckResult is what one check did, as observed by this package.
@@ -30,7 +58,7 @@ type CheckResult struct {
 	Argv []string
 	// ExitCode is -1 if the command did not start or was killed by a signal.
 	ExitCode int
-	// Commit is HEAD of the worktree before the first check ran. It does not
+	// Commit is HEAD of the worktree just before this check ran. It does not
 	// say the tree was clean: uncommitted changes are checked too.
 	Commit     string
 	StdoutTail string // The last 2 KiB.
@@ -39,29 +67,84 @@ type CheckResult struct {
 }
 
 // RunChecks runs checks in order in the worktree at dir and stops at the first
-// that fails. Each gets only PATH and HOME.
+// that fails. dir must be the root of a linked git worktree and checks must not
+// be empty.
 //
 // The results cover the checks that ran, a failing one last. The error is
 // non-nil if any check failed, ctx was cancelled, or the checks could not be
 // run at all; only a nil error means every check passed.
 //
-// RunChecks itself writes nothing to the worktree or to git. The checks are not
-// confined: whatever they write stays.
-func RunChecks(ctx context.Context, dir string, checks []Check) ([]CheckResult, error) {
-	if err := requireWorktree(dir); err != nil {
+// A check during which HEAD changes fails. HEAD is compared only before and
+// after, so a check that moves it and moves it back is not detected.
+//
+// Unless opts.Host is set, each check runs in its own rootless Podman container
+// made from opts.Image and removed afterwards. It has no network, a read-only
+// root, a private /tmp (also its HOME), limits on processes, memory and CPU,
+// and none of the host's environment. Of the host's files it sees only these,
+// at their host paths:
+//
+//   - the worktree, writable, except its .git file;
+//   - the repository's git common directory, read-only: all of its history and
+//     its configuration, including anything secret stored there, such as a
+//     token in a remote URL;
+//   - the Go module cache, read-only, when it exists on the host;
+//
+// and, not at its host path, a Go build cache kept for checks alone (see
+// CheckOptions.GoCache), writable, as the container's GOCACHE. The host's own
+// build cache is never mounted.
+//
+// What this does not isolate. The kernel is shared with the host. Whatever a
+// check writes to the worktree stays, and host tools run there later may act on
+// it (a Makefile, a nested .git). The checks' build cache persists and is shared
+// by all runs that name it, whatever the repository: a hostile check can plant
+// entries in it that later checks trust, and so falsify their results. A check's
+// output is returned to the caller.
+//
+// RunChecks itself writes nothing to the worktree or to git. In Host mode each
+// check inherits only PATH and HOME and nothing else is restricted.
+func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOptions) ([]CheckResult, error) {
+	if len(checks) == 0 {
+		return nil, errors.New("run checks: no checks to run")
+	}
+	if !opts.Host && opts.Image == "" {
+		return nil, errors.New("run checks: an image is required unless host execution is asked for")
+	}
+	if err := requireWorktree(ctx, dir); err != nil {
 		return nil, fmt.Errorf("run checks: %w", err)
 	}
-	head, err := git(ctx, dir, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return nil, fmt.Errorf("run checks: %w", err)
+	var box *checkBox
+	if !opts.Host {
+		var err error
+		if box, err = newCheckBox(ctx, dir, opts); err != nil {
+			return nil, fmt.Errorf("run checks: %w", err)
+		}
 	}
 	var results []CheckResult
 	for i, c := range checks {
 		if err := ctx.Err(); err != nil {
 			return results, fmt.Errorf("run checks: %w", err)
 		}
+		head, err := git(ctx, dir, "rev-parse", "--verify", "HEAD")
+		if err != nil {
+			return results, fmt.Errorf("run checks: %w", err)
+		}
 		res := CheckResult{Argv: slices.Clone(c.Argv), ExitCode: -1, Commit: head}
-		err := runCheck(ctx, dir, c, &res)
+		if c.Timeout == 0 {
+			c.Timeout = opts.Timeout
+		}
+		err = runCheck(ctx, dir, box, c, &res)
+		// Looked at even when ctx was cancelled during the check.
+		after, herr := git(context.WithoutCancel(ctx), dir, "rev-parse", "--verify", "HEAD")
+		switch {
+		case herr != nil:
+			err = errors.Join(fmt.Errorf("HEAD could not be read after the check (was %s): %w", head, herr), err)
+		case after != head:
+			moved := fmt.Errorf("HEAD moved from %s to %s", head, after)
+			if err != nil {
+				moved = fmt.Errorf("%w: %w", moved, err)
+			}
+			err = moved
+		}
 		if err != nil {
 			res.Err = err.Error()
 		}
@@ -73,25 +156,143 @@ func RunChecks(ctx context.Context, dir string, checks []Check) ([]CheckResult, 
 	return results, nil
 }
 
-// runCheck runs c and fills in what it did. It does not use proc.Run, which
-// keeps the start of the output and not its end.
-func runCheck(ctx context.Context, dir string, c Check, res *CheckResult) error {
+// checkBox is what every containerized check of one run shares.
+type checkBox struct {
+	podman string
+	image  string
+	args   []string // Mounts, working directory and environment.
+}
+
+func newCheckBox(ctx context.Context, dir string, opts CheckOptions) (*checkBox, error) {
+	if err := checkImage(opts.Image); err != nil {
+		return nil, err
+	}
+	podman, err := lookPodman(opts.PodmanPath, os.Getenv("PATH"))
+	if err != nil {
+		return nil, err
+	}
+	tree, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("worktree directory: %w", err)
+	}
+	common, err := git(ctx, tree, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(tree, common)
+	}
+	if common, err = filepath.EvalSymlinks(common); err != nil {
+		return nil, fmt.Errorf("git common directory: %w", err)
+	}
+	modCache, hostBuildCache, err := goCaches(ctx)
+	if err != nil {
+		return nil, err
+	}
+	buildCache, err := checkGoCache(opts.GoCache, hostBuildCache)
+	if err != nil {
+		return nil, err
+	}
+	args, err := worktreeMounts(tree)
+	if err != nil {
+		return nil, err
+	}
+	env := []string{"HOME=/tmp", "GOPROXY=off", "GOTOOLCHAIN=local", "GOFLAGS=-mod=readonly",
+		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+	for _, m := range []struct{ src, dst, mode, env string }{
+		{common, common, "ro", ""}, {modCache, modCache, "ro", "GOMODCACHE"},
+		{buildCache, boxGoCache, "rw", "GOCACHE"},
+	} {
+		if m.src == "" {
+			continue
+		}
+		v, err := volume(m.src, m.dst, m.mode)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "-v", v)
+		if m.env != "" {
+			env = append(env, m.env+"="+m.dst)
+		}
+	}
+	for _, e := range env {
+		args = append(args, "--env", e)
+	}
+	return &checkBox{podman: podman, image: opts.Image, args: args}, nil
+}
+
+// checkGoCache returns the build cache directory for containerized checks, path
+// or the default, made if missing and with symlinks resolved. It refuses one
+// that overlaps hostCache, the host's GOCACHE.
+func checkGoCache(path, hostCache string) (string, error) {
+	if path == "" {
+		base, err := os.UserCacheDir()
+		if err != nil {
+			return "", fmt.Errorf("check build cache: %w", err)
+		}
+		path = filepath.Join(base, "agency", "check-gocache")
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("check build cache %q must be an absolute path", path)
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return "", fmt.Errorf("check build cache: %w", err)
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("check build cache: %w", err)
+	}
+	if hostCache == "" {
+		return real, nil
+	}
+	host, err := filepath.EvalSymlinks(hostCache)
+	if err != nil {
+		host = filepath.Clean(hostCache) // Not made yet.
+	}
+	for _, pair := range [][2]string{{host, real}, {real, host}} {
+		if rel, err := filepath.Rel(pair[0], pair[1]); err == nil && filepath.IsLocal(rel) {
+			return "", fmt.Errorf("check build cache %s overlaps the host's GOCACHE %s", path, hostCache)
+		}
+	}
+	return real, nil
+}
+
+// command is the podman argument list that runs argv in the container name.
+func (b *checkBox) command(name string, timeout time.Duration, argv []string) []string {
+	args := append(podmanRun(name, timeout), "--network=none", "--tmpfs", "/tmp")
+	args = append(append(args, b.args...), b.image)
+	return append(args, argv...)
+}
+
+// runCheck runs c, in box or if that is nil on the host, and fills in what it
+// did. It does not use proc.Run, which keeps the start of the output and not its
+// end.
+func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *CheckResult) error {
 	if len(c.Argv) == 0 {
 		return errors.New("check has no command")
-	}
-	exe, err := proc.LookPath(c.Argv[0], os.Getenv("PATH"))
-	if err != nil {
-		return err
 	}
 	timeout := c.Timeout
 	if timeout == 0 {
 		timeout = defaultCheckTimeout
 	}
+	var exe, name string
+	var args, env []string
+	var err error
+	if box == nil {
+		if exe, err = proc.LookPath(c.Argv[0], os.Getenv("PATH")); err != nil {
+			return err
+		}
+		args, env = c.Argv[1:], proc.Env(os.Getenv, []string{"PATH", "HOME"})
+	} else {
+		if name, err = containerName("agency-check-"); err != nil {
+			return err
+		}
+		exe, args, env = box.podman, box.command(name, timeout, c.Argv), proc.Env(os.Getenv, podmanEnvNames)
+	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(tctx, exe, c.Argv[1:]...)
-	cmd.Dir, cmd.WaitDelay = dir, proc.WaitDelay
-	cmd.Env = proc.Env(os.Getenv, []string{"PATH", "HOME"})
+	cmd := exec.CommandContext(tctx, exe, args...)
+	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, env, proc.WaitDelay
 	stdout, stderr := &tail{}, &tail{}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	proc.Isolate(cmd)
@@ -101,13 +302,22 @@ func runCheck(ctx context.Context, dir string, c Check, res *CheckResult) error 
 	if cmd.ProcessState != nil {
 		res.ExitCode = cmd.ProcessState.ExitCode()
 	}
+	// Whether the command ended by itself, not by a signal. Windows cannot tell
+	// a killed process from one that exited.
+	exited := cmd.ProcessState != nil && cmd.ProcessState.Exited() && runtime.GOOS != "windows"
+	var killErr error
+	if box != nil && cmd.Process != nil && (!exited || errors.Is(err, exec.ErrWaitDelay)) {
+		killErr = killContainer(ctx, box.podman, name)
+	}
 	switch {
 	case ctx.Err() != nil:
-		return ctx.Err()
-	case tctx.Err() != nil:
-		return fmt.Errorf("%w after %s and was killed", proc.ErrTimeout, timeout)
+		return errors.Join(ctx.Err(), killErr)
+	case tctx.Err() != nil && !exited:
+		return errors.Join(fmt.Errorf("%w after %s and was killed", proc.ErrTimeout, timeout), killErr)
 	case errors.Is(err, exec.ErrWaitDelay):
 		return errors.New("command left a process holding its output open; killed")
+	case exited && cmd.ProcessState.Success() && errors.Is(err, context.DeadlineExceeded):
+		return nil // It finished just as the deadline passed.
 	}
 	return err
 }
