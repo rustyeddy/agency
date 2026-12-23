@@ -411,6 +411,45 @@ class LegacyCheckpointTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.job.iterdir()), ['checkpoint.json', 'tree'])
 
 
+class OtherModelCheckpointTests(unittest.TestCase):
+    """A checkpoint recorded on a different model is not resumable and is left untouched."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict('os.environ', {'SDLC_HOME': tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.job = Path(tmp.name) / 'worktrees/example-5-abcdefabcdef'
+        (self.job / 'tree').mkdir(parents=True)
+        (self.job / 'tree/edit.txt').write_text('work in progress\n')
+        self.saved = json.dumps({'url': 'https://github.com/owner/example/issues/5', 'base': 'a' * 40,
+                                 'branch': 'sdlc/example-5-abcdefabcdef', 'checks': ['make check'],
+                                 'developer_model': 'claude-sonnet-5-5',
+                                 'claude_session': '00000000-0000-4000-8000-000000000001'})
+        (self.job / 'checkpoint.json').write_text(self.saved)
+        self.repos = parse_repos(json.dumps({'version': 1, 'repos': [
+            {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/src/example'}]}))
+        self.target = SimpleNamespace(alias='example', number=5, url='https://github.com/owner/example/issues/5',
+                                      checkout=Path('/src/example'))
+
+    def test_is_not_listed_as_resumable(self):
+        with patch('sys.stdout', new_callable=StringIO) as out:
+            self.assertEqual(d.list_resumable(self.repos), {'items': []})
+        self.assertIn('Resume with the original launcher', out.getvalue())
+
+    def test_recovery_is_rejected_and_leaves_the_run_unchanged(self):
+        for check_only in (True, False):
+            with self.subTest(check_only=check_only), patch('sdlc_develop.claude_route') as route, \
+                    self.assertRaisesRegex(LaunchError, 'Resume with the original launcher'):
+                d.recover(self.target, {}, self.repos, check_only=check_only)
+            route.assert_not_called()
+        self.assertEqual((self.job / 'checkpoint.json').read_text(), self.saved)
+        self.assertEqual((self.job / 'tree/edit.txt').read_text(), 'work in progress\n')
+        self.assertFalse((self.job / 'result.json').exists())
+        self.assertEqual(sorted(p.name for p in self.job.iterdir()), ['.run.lock', 'checkpoint.json', 'tree'])
+
+
 class DeveloperCallTests(unittest.TestCase):
     def test_resume_requires_a_checkpoint_recorded_on_the_current_model(self):
         d.require_checkpoint_model({'developer_model': 'claude-sonnet-5-6'})

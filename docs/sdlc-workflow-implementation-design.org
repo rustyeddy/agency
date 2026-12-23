@@ -153,7 +153,6 @@ migrations/                # schema changes
 * Workflow State Machine
 
 ** State definitions
-|                  |                                              |                             |
 | State            | Meaning                                      | Normal next state           |
 |------------------+----------------------------------------------+-----------------------------|
 | READY            | Issue accepted for orchestration             | PLANNING                    |
