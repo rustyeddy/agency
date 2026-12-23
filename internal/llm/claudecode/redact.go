@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf16"
@@ -60,12 +59,17 @@ func (s secret) text(v string) string {
 	return v
 }
 
-// bytes is text for what the CLI printed.
-func (s secret) bytes(b []byte) []byte {
-	if len(s.forms) == 0 {
-		return b
+// active reports that a token is in use.
+func (s secret) active() bool { return len(s.forms) > 0 }
+
+// stderrNote is what an error says of stderr: its end, or with a token only that
+// there was some, since no search finds every way a token can be written.
+func (s secret) stderrNote(stderr []byte) string {
+	msg := excerpt(stderr)
+	if msg == "" || !s.active() {
+		return msg
 	}
-	return []byte(s.text(string(b)))
+	return fmt.Sprintf("the CLI wrote to stderr (%d bytes, withheld in token mode)", len(stderr))
 }
 
 func (s secret) quota(q *llm.Quota) *llm.Quota {
@@ -97,10 +101,24 @@ func (e *callError) Error() string        { return e.msg }
 func (e *callError) Is(target error) bool { return slices.Contains(e.matched, target) }
 
 func (s secret) error(err error) error {
-	if err == nil || len(s.forms) == 0 {
+	if err == nil || !s.active() {
 		return err
 	}
-	e := &callError{msg: s.text(err.Error())}
+	return redactedError(s.text(err.Error()), err)
+}
+
+// withhold is err, or with a token an error saying only msg, which must be
+// fixed text, that still matches err's sentinels.
+func (s secret) withhold(msg string, err error) error {
+	if err == nil || !s.active() {
+		return err
+	}
+	return redactedError(msg, err)
+}
+
+// redactedError says msg and matches the sentinels err matches.
+func redactedError(msg string, err error) error {
+	e := &callError{msg: msg}
 	for _, t := range sentinels {
 		if errors.Is(err, t) {
 			e.matched = append(e.matched, t)
@@ -120,16 +138,6 @@ func (s secret) response(r llm.Response, err error) (llm.Response, error) {
 	return r, s.error(err)
 }
 
-// conventionalName is a variable name in the usual upper case with underscores,
-// which tokens are not written in.
-var conventionalName = regexp.MustCompile(`^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$`)
-
-// unsetToken is the error for a TokenEnv that names no value. A token may have
-// been given as the name by mistake, and nothing tells that from the name of an
-// unset variable, so only a conventionally written name is repeated.
-func unsetToken(name string) error {
-	if len(name) <= 64 && conventionalName.MatchString(name) {
-		return fmt.Errorf("claude code: the environment variable %s, named by TokenEnv, is empty or not set", name)
-	}
-	return errors.New("claude code: the environment variable named by TokenEnv is empty or not set (its name is not repeated, as it is not written like UPPER_CASE_NAME)")
-}
+// errUnsetToken never repeats TokenEnv: a token may have been given there by
+// mistake, and nothing tells that from the name of an unset variable.
+var errUnsetToken = errors.New("claude code: the token variable named by TokenEnv is empty or not set")

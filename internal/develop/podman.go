@@ -149,7 +149,8 @@ type executable struct {
 var rootlessPodman sync.Map
 
 // preparePodman writes agency's podman configuration, runs the preStart checks,
-// and refuses a podman that is not rootless.
+// and refuses a podman that is not rootless. Rootless status is cached per
+// executable identity and is not rechecked when Podman's configuration changes.
 func preparePodman(ctx context.Context, path string) (podmanSetup, error) {
 	s := podmanSetup{path: path}
 	base, err := os.UserCacheDir()

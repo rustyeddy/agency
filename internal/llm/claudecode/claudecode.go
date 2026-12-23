@@ -1,8 +1,9 @@
 // Package claudecode runs a role through the Claude Code CLI (`claude -p`) on
 // the operator's Claude subscription. The CLI is limited to read and search
 // tools unless the caller also allows file edits (never a shell, the web or
-// MCP), and API credentials are never passed on, so it cannot bill the API:
-// before every call the CLI itself must report a subscription login, and a
+// MCP), and API credentials are never passed on. Before every call the CLI
+// itself must report a subscription login, and a call whose billing cannot be
+// confirmed is refused afterwards, which may be after it has been charged. A
 // result is accepted as plan-billed only when every init event reports no API
 // key and the rate-limit events say the call did not use extra usage. A
 // violation reported by any event stands, whatever later events say. Nor is it
@@ -18,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"regexp"
@@ -86,7 +88,7 @@ var ErrAPIBilling = fmt.Errorf("claude code would bill the API, not the subscrip
 // it used extra usage (billed beyond the plan), or that reported no such event,
 // so nothing confirms it stayed within the plan. Terminal, like ErrAPIBilling.
 // The call has already run when this is known: any extra usage it used is
-// spent, and its result is discarded. A call that timed out or was cancelled
+// spent, and its result is discarded. A call that was interrupted (see Agent)
 // before reporting the event returns that error instead, still not plan-billed.
 var ErrExtraUsage = fmt.Errorf("claude code call was not confirmed to stay within the plan (extra usage): %w", llm.ErrRefused)
 
@@ -111,9 +113,10 @@ var ErrToolPolicy = fmt.Errorf("claude code offered tools outside the configured
 //     with billing, and accepted a key given twice. A timed-out or cancelled
 //     call that leaves part of a line is refused this way too, and its error
 //     still matches the timeout or cancellation;
-//   - a timed-out or cancelled call returns that error, wrapped as
-//     "claude code: ...", not a billing refusal, and is never plan-billed, even
-//     after it reported the plan's limit (which is still remembered);
+//   - an interrupted call (timed out, cancelled, killed, or leaving a process
+//     running) returns that error, wrapped as "claude code: ...", not a billing
+//     refusal, and is never plan-billed, even after it reported the plan's limit
+//     (which is still remembered);
 //   - the cost is reported even without a usage object; a negative or
 //     non-numeric total_cost_usd is unknown and no longer hides the event;
 //   - the tools are copied by New, and a tool or permission mode outside the
@@ -137,12 +140,13 @@ type Agent struct {
 	// TokenEnv is the name (not the value) of a host variable holding a token
 	// made by `claude setup-token`, passed to the CLI as TokenVar. It changes
 	// no check: the call is still refused unless the CLI reports the same
-	// subscription login as without it. The value, also as JSON escapes it, is
-	// removed from the CLI's output, as printed and as decoded from its JSON, and
-	// from the Response and errors of RunIn. An error then keeps only its text and
-	// which of this package's and the standard sentinels it matches; it does not
-	// unwrap. An encoding of the value that the CLI itself makes (base64, say) is
-	// not recognised.
+	// subscription login as without it. The CLI's output is judged as printed; the
+	// value, also as JSON escapes it, is then removed from the Response, the
+	// errors of RunIn and the quota kept. Errors then carry no text of the CLI's
+	// stderr, of a launch or start failure or of a failed abort, only a fixed
+	// description. An error keeps only its text and which of this package's and
+	// the standard sentinels it matches; it does not unwrap. An encoding of the
+	// value that the CLI itself makes (base64, say) is not recognised.
 	TokenEnv string
 	// Launch, if set, is used by every call that is not given one by
 	// WithLaunch.
@@ -151,7 +155,9 @@ type Agent struct {
 	// if it succeeded, requires the init event to list its tools, and adds the end
 	// of stderr to errors. A malformed result stream is refused even when it
 	// reports the plan's limit. Without it an init event that lists no tools is
-	// accepted.
+	// accepted. Even in Strict mode a missing result event is accepted when a
+	// usage limit is reported (the call fails with llm.ErrQuota), and a success
+	// result's "errors" field is not examined, even if it contradicts it.
 	Strict bool
 
 	getenv      func(string) string
@@ -277,28 +283,41 @@ func (a *Agent) environ() (env []string, token string, err error) {
 		token = a.getenv(a.TokenEnv)
 	}
 	if token == "" {
-		return nil, "", unsetToken(a.TokenEnv)
+		return nil, "", errUnsetToken
 	}
 	return append(env, TokenVar+"="+token), token, nil
 }
 
 // exec runs the CLI, through launch if set. abortErr is a failure to stop a
 // process that did not end by itself; launchErr means nothing was run.
-func (a *Agent) exec(ctx context.Context, launch LaunchFunc, spec proc.Spec) (res proc.Result, runErr, abortErr, launchErr error) {
+func (a *Agent) exec(ctx context.Context, launch LaunchFunc, spec proc.Spec, sec secret) (res proc.Result, runErr, abortErr, launchErr error) {
 	var abort func(context.Context) error
 	spec.Path = a.Path
 	if launch != nil {
 		c, err := launch(spec.Dir, spec.Args, spec.Env)
 		if err != nil {
-			return res, nil, nil, fmt.Errorf("claude code: %w", err)
+			return res, nil, nil, sec.withhold("claude code: preparing the CLI command failed (details withheld in token mode)",
+				fmt.Errorf("claude code: %w", err))
 		}
 		spec.Path, spec.Args, spec.Env, abort = c.Path, c.Args, c.Env, c.Abort
 	}
 	res, runErr = proc.Run(ctx, spec)
-	if abort != nil && runErr != nil && (res.ExitCode == -1 || res.TimedOut || ctx.Err() != nil || leftRunning(runErr)) {
-		abortErr = abort(ctx)
+	if abort != nil && interrupted(ctx, res, runErr) {
+		abortErr = sec.withhold("stopping the interrupted CLI failed (details withheld in token mode)", abort(ctx))
+	}
+	var startErr *fs.PathError // Its text is the launcher's, path included.
+	if errors.As(runErr, &startErr) {
+		runErr = sec.withhold("the CLI could not be started (details withheld in token mode)", runErr)
 	}
 	return res, runErr, abortErr, nil
+}
+
+// interrupted reports whether a run that failed did not end by itself: it timed
+// out, was cancelled, was killed by a signal or never started (exit code -1), or
+// left a process running. Both the abort and the billing decision use it.
+func interrupted(ctx context.Context, res proc.Result, runErr error) bool {
+	return runErr != nil && (res.TimedOut || errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil ||
+		res.ExitCode == -1 || leftRunning(runErr))
 }
 
 // leftRunning reports whether proc.Run ended because a process was left holding
@@ -307,23 +326,29 @@ func leftRunning(err error) bool {
 	return errors.Is(err, exec.ErrWaitDelay) || strings.Contains(err.Error(), "left a process")
 }
 
-// redact removes the token from the decoded strings, before any of them is
-// kept, or cut short so that only part of the token would be left.
-func (ev *events) redact(s secret) {
+// redacted is ev with the token removed from its decoded strings, for what is
+// returned or kept. Redact before cutting a string short, or part of the token
+// could be left. Nothing is decided from the result.
+func (ev events) redacted(s secret) events {
 	for _, p := range []*string{&ev.apiKeySource, &ev.model, &ev.text, &ev.errText} {
 		*p = s.text(*p)
 	}
+	ev.tools = slices.Clone(ev.tools)
 	for i := range ev.tools {
 		ev.tools[i] = s.text(ev.tools[i])
 	}
 	ev.quota = s.quota(ev.quota)
+	return ev
 }
 
 // withStderr adds the end of stderr to err in Strict mode, if not already there.
-func (a *Agent) withStderr(err error, stderr []byte) error {
-	msg := excerpt(stderr)
+func (a *Agent) withStderr(err error, sec secret, stderr []byte) error {
+	msg := sec.stderrNote(stderr)
 	if !a.Strict || err == nil || msg == "" || strings.Contains(err.Error(), msg) {
 		return err
+	}
+	if sec.active() {
+		return fmt.Errorf("%w; %s", err, msg)
 	}
 	return fmt.Errorf("%w: stderr: %s", err, msg)
 }
@@ -334,18 +359,17 @@ func (a *Agent) withStderr(err error, stderr []byte) error {
 // fields of the answer.
 func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, env []string, sec secret) error {
 	res, rerr, aerr, lerr := a.exec(ctx, launch, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
-		Args: []string{"auth", "status", "--json"}})
+		Args: []string{"auth", "status", "--json"}}, sec)
 	if lerr != nil {
 		return lerr
 	}
-	res.Stdout, res.Stderr = sec.bytes(res.Stdout), sec.bytes(res.Stderr)
 	var s struct {
 		LoggedIn   bool   `json:"loggedIn"`
 		AuthMethod string `json:"authMethod"`
 		Provider   string `json:"apiProvider"`
 	}
 	fail := func(err error) error {
-		err = a.withStderr(err, res.Stderr)
+		err = a.withStderr(err, sec, res.Stderr)
 		if aerr != nil {
 			err = fmt.Errorf("%w; %w", err, aerr)
 		}
@@ -354,10 +378,14 @@ func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, en
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
+	if res.StdoutTruncated {
+		return fail(fmt.Errorf("claude code: cannot confirm the login (auth status output truncated); refusing to run: %w", ErrAPIBilling))
+	}
 	if rerr != nil { // A nonzero exit or a timeout is no confirmation, whatever it printed.
 		return fail(fmt.Errorf("claude code: `auth status` failed (%s); cannot confirm the login, refusing to run: %w", llm.Redact(rerr.Error()), ErrAPIBilling))
 	}
-	if jerr := json.Unmarshal(res.Stdout, &s); jerr != nil {
+	// The check the stream gets, so that no key given twice is decided by decoding.
+	if checkObject(res.Stdout) != nil || json.Unmarshal(res.Stdout, &s) != nil {
 		return fail(fmt.Errorf("claude code: cannot confirm the login (auth status unreadable); refusing to run: %w", ErrAPIBilling))
 	}
 	s.AuthMethod, s.Provider = sec.text(s.AuthMethod), sec.text(s.Provider)
@@ -423,13 +451,12 @@ func (a *Agent) call(ctx context.Context, launch LaunchFunc, dir string, req llm
 		Stdin: req.Instructions + "\n\n" + req.Prompt,
 		Args: []string{"-p", "--output-format", "stream-json", "--verbose", "--model", a.Model,
 			"--restricted", "--tools=" + tools, "--allowedTools=" + tools, "--permission-mode", mode,
-			"--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"}})
+			"--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"}}, sec)
 	if lerr != nil {
 		return llm.Response{}, lerr
 	}
-	res.Stdout, res.Stderr = sec.bytes(res.Stdout), sec.bytes(res.Stderr)
 	out, err := a.judge(ctx, allowed, sec, res, runErr)
-	err = a.withStderr(err, res.Stderr)
+	err = a.withStderr(err, sec, res.Stderr)
 	if err != nil && abortErr != nil {
 		err = fmt.Errorf("%w; %w", err, abortErr)
 	}
@@ -438,8 +465,10 @@ func (a *Agent) call(ctx context.Context, launch LaunchFunc, dir string, req llm
 
 // judge decides what a finished model call amounts to.
 func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res proc.Result, runErr error) (llm.Response, error) {
+	// Every decision is taken from ev, what the CLI printed; only shown, its
+	// redacted copy, is returned, quoted or kept.
 	ev := parse(res.Stdout)
-	ev.redact(sec)
+	shown := ev.redacted(sec)
 	unverified := ev.unverified
 	if res.StdoutTruncated {
 		unverified = errors.New("the output was truncated")
@@ -452,7 +481,7 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	default:
 		badResult = ev.badResult
 	}
-	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage, Served: llm.Served{Model: ev.model}, Quota: ev.quota}
+	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage, Served: llm.Served{Model: shown.model}, Quota: shown.quota}
 	// Exhaustion is recognised on its own, whether or not billing was
 	// confirmed: the call is then not a plan call (its billing stays unknown),
 	// but the plan is out and the fallback may take over.
@@ -464,17 +493,17 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	// since any evidence read from it may be wrong. Then an affirmative
 	// API-billing or extra-usage indication, or a tool-policy violation, is
 	// terminal, never moved to a fallback even when
-	// the same output reports a limit or the call was cut short. Then a timeout
-	// or cancellation, which is never plan-billed or a quota error (a limit
+	// the same output reports a limit or the call was cut short. Then an
+	// interruption, which is never plan-billed or a quota error (a limit
 	// reported first is still remembered) and which explains any missing
 	// evidence. Then a limit (billing unknown when it was not confirmed), unless
 	// Strict finds the result stream malformed, and then the refusals for missing
 	// evidence.
-	cut := runErr != nil && (errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil)
+	cut := interrupted(ctx, res, runErr)
 	switch {
 	case unverified != nil:
 		if limited {
-			a.block(ev)
+			a.block(shown)
 		}
 		out.Billing = ""
 		err := fmt.Errorf("claude code: stream could not be fully verified (%w), so nothing confirms how the call was billed: %w", unverified, ErrAPIBilling)
@@ -485,31 +514,31 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	case ev.initSeen && ev.apiKeySource != subscriptionKeySource:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the session authenticated with apiKeySource %q, not a subscription login: %w",
-			llm.Redact(ev.apiKeySource), ErrAPIBilling)
+			llm.Redact(shown.apiKeySource), ErrAPIBilling)
 	case ev.initSeen && (!subset(ev.tools, allowed) || a.Strict && ev.noTools):
 		out.Billing = ""
-		return out, fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(ev.tools, ",")), allowed)
+		return out, fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(shown.tools, ",")), allowed)
 	case ev.overage != nil && *ev.overage:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the rate-limit event says the call used extra usage: %w", ErrExtraUsage)
 	case cut:
 		if limited {
-			a.block(ev) // Later calls are refused until the reset.
+			a.block(shown) // Later calls are refused until the reset.
 		}
 		out.Billing = "" // The run did not finish, so nothing confirms its billing.
 		return out, fmt.Errorf("claude code: %w", runErr)
 	case limited && badResult != nil:
-		a.block(ev)
+		a.block(shown)
 		if !confirmed {
 			out.Billing = ""
 		}
 		return out, fmt.Errorf("claude code: %w", badResult)
 	case limited:
-		a.block(ev)
+		a.block(shown)
 		if !confirmed {
 			out.Billing = "" // Billing was never confirmed.
 		}
-		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(ev.errText))
+		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(shown.errText))
 	case !ev.initSeen:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: no init message, so no confirmation of a subscription login: %w", ErrAPIBilling)
@@ -527,16 +556,16 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 		}
 		return out, fmt.Errorf("claude code: %w", badResult)
 	case ev.isError:
-		return out, classify(ev.errText)
+		return out, classify(ev.errText, shown.errText)
 	case runErr != nil:
-		return out, classify(excerpt(res.Stderr) + " " + runErr.Error())
+		return out, classify(excerpt(res.Stderr)+" "+runErr.Error(), sec.stderrNote(res.Stderr)+" "+runErr.Error())
 	case !ev.resultSeen:
 		return out, errors.New("claude code: the run ended without a result")
 	case ev.text == "":
 		return out, errors.New("claude code: response has no text")
 	}
-	a.remember(ev.quota)
-	out.Text = ev.text
+	a.remember(shown.quota)
+	out.Text = shown.text
 	return out, nil
 }
 
@@ -561,9 +590,11 @@ func (a *Agent) block(ev events) {
 	}
 }
 
-func classify(msg string) error {
-	msg = trim(msg)
-	if llm.QuotaMessage(msg) {
+// classify decides from msg what the error is, and quotes shown.
+func classify(msg, shown string) error {
+	quota := llm.QuotaMessage(trim(msg))
+	msg = trim(shown)
+	if quota {
 		return fmt.Errorf("claude code: %w: %s", llm.ErrQuota, msg)
 	}
 	return fmt.Errorf("claude code: %s", msg)

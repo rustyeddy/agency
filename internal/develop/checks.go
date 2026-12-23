@@ -110,6 +110,9 @@ type CheckResult struct {
 // entries in it that later checks trust, and so falsify their results. A check's
 // output is returned to the caller.
 //
+// The host's GOCACHE and agency's own directories (under os.UserCacheDir) must
+// not be inside the worktree, which is mounted writable.
+//
 // RunChecks itself writes nothing to the worktree or to git. In Host mode each
 // check inherits only PATH and HOME and nothing else is restricted.
 func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOptions) ([]CheckResult, error) {

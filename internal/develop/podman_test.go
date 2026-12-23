@@ -402,7 +402,7 @@ func TestClaudeCoderTokenErrors(t *testing.T) {
 	// Another variable holding a value must not stand in for the empty one.
 	env := map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": value, "OTHER": value}
 	for _, host := range []bool{false, true} {
-		for name, want := range map[string]string{"MY_TOKEN": "MY_TOKEN", value: "not an environment variable name"} {
+		for name, want := range map[string]string{"MY_TOKEN": "named by TokenEnv is empty or not set", value: "not an environment variable name"} {
 			podman, seen := fakePodman(t, okEvent)
 			_, err := (&ClaudeCoder{Host: host, Path: claude, PodmanPath: podman, TokenEnv: name,
 				Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Plan{})
@@ -584,7 +584,14 @@ case "$*" in *"auth status --json") echo '` + planAuth + `';; esac`
 				t.Errorf("checks: results = %+v, err = %v", got, err)
 			}
 			started()
-			coder := &ClaudeCoder{Path: claude, PodmanPath: script(t, body), TokenEnv: "T", Getenv: func(string) string { return "a-token" }}
+			// The stored login, not a token: with a token a launch error is withheld.
+			config := t.TempDir()
+			if err := os.WriteFile(filepath.Join(config, ".credentials.json"), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			coder := &ClaudeCoder{Path: claude, PodmanPath: script(t, body), Getenv: func(n string) string {
+				return map[string]string{"CLAUDE_CONFIG_DIR": config}[n]
+			}}
 			if _, err := coder.Code(context.Background(), dir, Plan{}); err == nil || !strings.Contains(err.Error(), "not empty") {
 				t.Errorf("coder: %v", err)
 			}

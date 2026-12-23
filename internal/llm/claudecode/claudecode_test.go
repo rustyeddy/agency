@@ -667,7 +667,7 @@ func TestTokenEnv(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 
-	for name, want := range map[string]string{"NOT_SET": "NOT_SET", value: "not an environment variable name"} {
+	for name, want := range map[string]string{"NOT_SET": "named by TokenEnv is empty or not set", value: "not an environment variable name"} {
 		bin, data := fakeClaude(t, planAuth)
 		a := New(bin, "m", "", env(vars))
 		a.TokenEnv = name
@@ -803,7 +803,7 @@ func assertNoToken(t *testing.T, res llm.Response, err error) {
 	if err != nil {
 		all += err.Error()
 	}
-	if strings.Contains(all, secretToken) || !strings.Contains(all, redacted) {
+	if strings.Contains(all, secretToken) || !strings.Contains(all, redacted) && !strings.Contains(all, "withheld in token mode") {
 		t.Errorf("not redacted: %s", all)
 	}
 }
@@ -870,8 +870,8 @@ func TestTokenIsRedactedFromLaunchAbortAndStderr(t *testing.T) {
 		}
 		res, err = a.Run(context.Background(), llm.Request{})
 		assertNoToken(t, res, err)
-		if err == nil || !strings.Contains(err.Error(), "err "+redacted) {
-			t.Errorf("%s: stderr is not in the error: %v", stage, err)
+		if err == nil || !strings.Contains(err.Error(), "withheld in token mode") {
+			t.Errorf("%s: the error does not say stderr was withheld: %v", stage, err)
 		}
 	}
 }
@@ -1165,8 +1165,8 @@ func TestEveryFormOfTheTokenIsRedacted(t *testing.T) {
 				a.authTimeout, a.Timeout = time.Second, time.Second
 				_, err := a.RunIn(context.Background(), dir, llm.Request{}, WithLaunch(launch))
 				assertNoForm(t, jsonForms(t), err)
-				if !strings.Contains(err.Error(), redacted) {
-					t.Errorf("nothing was redacted: %v", err)
+				if !strings.Contains(err.Error(), "withheld in token mode") {
+					t.Errorf("nothing was withheld: %v", err)
 				}
 			})
 		}
@@ -1226,5 +1226,160 @@ func TestAbortsAProcessLeftRunning(t *testing.T) {
 				t.Fatalf("aborted %d, err = %v", aborted, err)
 			}
 		})
+	}
+}
+
+func TestAuthStatusIsValidatedAsAWholeObject(t *testing.T) {
+	for name, c := range map[string]struct{ auth, says string }{
+		"duplicate authMethod": {`{"loggedIn":true,"authMethod":"console","authMethod":"claude.ai","apiProvider":"firstParty"}`, "unreadable"},
+		"duplicate by case":    {`{"loggedIn":true,"authMethod":"console","AUTHMETHOD":"claude.ai","apiProvider":"firstParty"}`, "unreadable"},
+		"nested duplicate":     {`{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","x":[{"a":1,"a":2}]}`, "unreadable"},
+		"trailing garbage":     {planAuth + " garbage", "unreadable"},
+		"truncated":            {planAuth + strings.Repeat(" ", 1<<20), "truncated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, c.auth)
+			write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+			_, err := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"})).Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrAPIBilling) || !strings.Contains(err.Error(), c.says) {
+				t.Fatalf("err = %v", err)
+			}
+			if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+				t.Error("the model call must not run")
+			}
+		})
+	}
+}
+
+// A token equal to a JSON key must not change what the stream says.
+func TestTheStreamIsJudgedBeforeItIsRedacted(t *testing.T) {
+	const token = "apiKeySource"
+	byCase := strings.Replace(initPlan, `"apiKeySource":"none"`, `"apiKeySource":"ANTHROPIC_API_KEY","APIKEYSOURCE":"none"`, 1)
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), byCase+strings.Replace(resultOK, "hello", token, 1))
+	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
+	a.TokenEnv = "MY_TOKEN"
+	res, err := a.Run(context.Background(), llm.Request{})
+	if !errors.Is(err, ErrAPIBilling) || res.Billing != "" || strings.Contains(res.Text, token) || strings.Contains(err.Error(), token) {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+}
+
+func TestAnInterruptedCallIsNeverPlanBilled(t *testing.T) {
+	for name, end := range map[string]string{"killed by a signal": "kill -KILL $$", "left a child holding stdout": "sleep 30 &"} {
+		for evidence, c := range map[string]struct {
+			events string
+			want   error // nil means only the interruption.
+		}{
+			"clean":       {initPlan, nil},
+			"clean, done": {initPlan + resultOK, nil},
+			"api key":     {strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1), ErrAPIBilling},
+			"bad tool":    {strings.Replace(initPlan, `"Glob"`, `"Bash"`, 1), ErrToolPolicy},
+			"extra usage": {initOnly + strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":true`, 1), ErrExtraUsage},
+		} {
+			t.Run(name+"/"+evidence, func(t *testing.T) {
+				bin, data := fakeClaude(t, planAuth)
+				out := filepath.Join(data, "run.out")
+				write(t, out, c.events)
+				a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+				a.Launch = func(_ string, args, e []string) (Command, error) {
+					if args[0] == "auth" {
+						return Command{Path: bin, Args: args, Env: e}, nil
+					}
+					return Command{Path: "/bin/sh", Args: []string{"-c", "cat '" + out + "'; " + end}, Env: e}, nil
+				}
+				res, err := a.Run(context.Background(), llm.Request{})
+				if err == nil || res.Billing != "" || res.Text != "" {
+					t.Fatalf("res = %+v err = %v", res, err)
+				}
+				if c.want != nil && !errors.Is(err, c.want) {
+					t.Errorf("err = %v, want %v", err, c.want)
+				}
+				if c.want == nil && (errors.Is(err, llm.ErrRefused) || !strings.Contains(err.Error(), "claude code: command ")) {
+					t.Errorf("err = %v, want the interruption", err)
+				}
+			})
+		}
+	}
+}
+
+// No search finds every way a token can be written, so with one no error carries
+// text from stderr, the launcher or the abort.
+func TestTokenModeErrorsCarryNoForeignText(t *testing.T) {
+	const token, rest = "sk-ant-oat01-abcDEF", "k-ant-oat01-abcDEF"
+	partial := `\u0073` + rest
+	dir := t.TempDir()
+	file := filepath.Join(dir, "err")
+	write(t, file, "oops "+partial+"\n")
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+	leak := errors.New("leaked " + partial)
+	for _, stage := range []string{"auth", "-p"} {
+		for name, launch := range map[string]LaunchFunc{
+			"launch error": func(_ string, args, e []string) (Command, error) {
+				if args[0] == stage {
+					return Command{}, leak
+				}
+				return Command{Path: bin, Args: args, Env: e}, nil
+			},
+			"start error": func(_ string, args, e []string) (Command, error) {
+				if args[0] == stage {
+					return Command{Path: "/nonexistent/" + partial, Args: args, Env: e}, nil
+				}
+				return Command{Path: bin, Args: args, Env: e}, nil
+			},
+			"abort error": func(_ string, args, e []string) (Command, error) {
+				c := Command{Path: bin, Args: args, Env: e, Abort: func(context.Context) error { return leak }}
+				if args[0] == stage {
+					c.Path, c.Args = "/bin/sh", []string{"-c", "kill -KILL $$"}
+				}
+				return c, nil
+			},
+			"stderr": func(_ string, args, e []string) (Command, error) {
+				if args[0] == stage {
+					return Command{Path: "/bin/sh", Args: []string{"-c", "cat '" + file + "' >&2; exit 1"}, Env: e}, nil
+				}
+				return Command{Path: bin, Args: args, Env: e}, nil
+			},
+		} {
+			for _, mode := range []string{"token", "no token"} {
+				for _, strict := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/strict=%v", stage, name, mode, strict), func(t *testing.T) {
+						a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
+						a.Strict, a.Launch = strict, launch
+						if mode == "token" {
+							a.TokenEnv = "MY_TOKEN"
+						}
+						_, err := a.RunIn(context.Background(), dir, llm.Request{})
+						if err == nil {
+							t.Fatal("no error")
+						}
+						all := fmt.Sprintf("%v\n%#v", err, err)
+						if mode == "token" && strings.Contains(all, rest) {
+							t.Errorf("the token is in %s", all)
+						}
+						// Without a token stderr is quoted as before.
+						if mode == "no token" && name == "stderr" && strict && !strings.Contains(err.Error(), "oops ") {
+							t.Errorf("stderr is not in the error: %v", err)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestMissingTokenErrorDoesNotRepeatTheName(t *testing.T) {
+	const name, value = "ABCD_EF123456", "the-value"
+	bin, data := fakeClaude(t, planAuth)
+	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "OTHER": value}))
+	a.TokenEnv = name
+	_, err := a.Run(context.Background(), llm.Request{})
+	if err == nil || err.Error() != "claude code: the token variable named by TokenEnv is empty or not set" ||
+		strings.Contains(err.Error(), name) || strings.Contains(err.Error(), value) {
+		t.Errorf("err = %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(data, "calls")); serr == nil {
+		t.Error("the CLI ran")
 	}
 }
