@@ -120,7 +120,7 @@ class Cleanup:
             raise CleanupError('Cannot read the cleanup ownership record.') from exc
 
     def record(self, worktree):
-        """Trusted coordinator handoff only; never expose this to the desktop form."""
+        """Trusted coordinator handoff only; never expose this to end-user input."""
         path = Path(worktree).resolve(strict=True)
         branch = f'refs/heads/{self.pr.branch}'
         if path == self.checkout or not any(w.get('worktree') == str(path) and w.get('branch') == branch

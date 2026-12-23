@@ -262,7 +262,7 @@ behavior; almost no logic is wasted:
    against live targets with zero writes.
 3. **Write verbs behind preview/apply.** Implement verbs as typed tools with
    pins; drive them from the CLI only. Keep the launcher scripts functional
-   in parallel; migrate the plugin's adapter to verbs when parity is proven.
+   in parallel.
 4. **Loop states.** `revising` with comment-response sub-runs and re-review
    until approval.
 5. **Merge/cleanup + retire the duplicated launcher paths.**

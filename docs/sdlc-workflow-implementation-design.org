@@ -13,7 +13,7 @@
 
 The Python launcher is replaced by Go code inside the existing
 =agency= module, one command at a time: targets, develop, publish,
-finalize and cleanup, then the Hermes panel (rustyeddy/agency#33).
+finalize and cleanup (rustyeddy/agency#33).
 Each Python script is removed only after its Go version has worked on
 real issues and the removal is agreed.
 

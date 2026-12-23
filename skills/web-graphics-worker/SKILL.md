@@ -6,7 +6,7 @@ version: 1.0.0
 
 # Website graphics worker
 
-Coordinate one draft graphic for the website. Preferred reasoning route: `openai-codex` / `gpt-6.2-sol`. If launched from another model, the caller should start a separate `hermes -p website chat --oneshot --provider openai-codex --model gpt-6.2-sol --skills web-graphics-worker` run with the brief; loading this skill does not switch models. Do not launch another copy from inside the worker.
+Coordinate one draft graphic for the website. Preferred reasoning route: GPT-6.2 Sol (`gpt-6.2-sol`) through Codex (the ChatGPT plan). If launched from another model, the caller should start a separate session on that route with this skill and the brief; loading this skill does not switch models. Do not launch another copy from inside the worker.
 
 1. Identify the asset's purpose, destination, subject, and actual layout slot. Prefer the page/template's desktop and mobile CSS sizes and crop behavior over guesses. Record width **and** height in CSS pixels, the intended aspect ratio, and any alternate mobile crop. Ask for placement or focal point only when ambiguous enough to change the asset; otherwise state the assumption.
 2. Load `web-graphics-archi` for an editable architecture diagram, data graphic, or labels that must be exact. Load `web-graphics-img` for artwork, including hero images and editorial illustrations. Use both only when the brief independently calls for both. Keep page headlines and buttons in HTML, not generated pixels.

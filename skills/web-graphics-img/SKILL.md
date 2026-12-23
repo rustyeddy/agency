@@ -6,10 +6,10 @@ version: 1.0.0
 
 # Website raster artwork
 
-Use GPT (`openai-codex` / `gpt-6.2-sol`) to spec, art-direct, and review. Use Google Gemini **Nano Banana 3** (`gemini-nano-banana-3`) via the Gemini API to generate artwork; this is separate from the chat model. Do not substitute providers automatically. If credentials or model access are unavailable, report it and offer a manual Gemini handoff or optimize an existing asset offline.
+Use GPT-6.2 Sol (`gpt-6.2-sol`) through Codex (the ChatGPT plan) to spec, art-direct, and review. Use Google Gemini **Nano Banana 3** (`gemini-nano-banana-3`) via the Gemini API to generate artwork; this is separate from the model running this skill. Do not substitute providers automatically. If credentials or model access are unavailable, report it and offer a manual Gemini handoff or optimize an existing asset offline.
 
 1. Use `web-graphics-worker`'s size plan, or derive one from the slot. Specify composition, style references, and focal point. Keep the important subject away from crop edges; avoid text baked into hero artwork. Send only a cleared prompt. Do not send private files, credentials, or unapproved content to a provider.
-2. Set `GEMINI_API_KEY` securely in the helper process environment. Do not paste it into chat, source files, prompts, or command arguments. Use Python with Pillow and WebP support. Start with a **1K** generation; choose **2K** only when crop and target pixel dimensions need it. Generator aspect presets are independent from final dimensions.
+2. Set `GEMINI_API_KEY` securely in the helper process environment. Do not paste it into the conversation, source files, prompts, or command arguments. Use Python with Pillow and WebP support. Start with a **1K** generation; choose **2K** only when crop and target pixel dimensions need it. Generator aspect presets are independent from final dimensions.
 3. From the `web-graphics-img` skill directory, for example (set the real numbers/paths from the brief):
 
    ```sh
