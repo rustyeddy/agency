@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/internal/llm"
+	"github.com/rustyeddy/agency/internal/proc"
 )
 
 // fakeClaude writes a stand-in `claude` executable. `auth status` prints
@@ -197,6 +198,65 @@ func TestRefusesUnexpectedTools(t *testing.T) {
 	write(t, filepath.Join(data, "run.out"), strings.Replace(initPlan, `"Glob"`, `"Glob","Bash"`, 1)+resultOK)
 	if _, err := New(bin, "m", "", env(nil)).Run(context.Background(), llm.Request{}); err == nil || !strings.Contains(err.Error(), "tools") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A call cut short before the CLI reported its evidence is a timeout or a
+// cancellation, not a billing refusal, and is not plan-billed. Evidence against
+// plan billing still decides it.
+func TestCutShortCalls(t *testing.T) {
+	apiKey := strings.Replace(initOnly, `"none"`, `"ANTHROPIC_API_KEY"`, 1)
+	extraTool := strings.Replace(initOnly, `"Glob"`, `"Glob","Bash"`, 1)
+	overage := strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":true`, 1)
+	for name, tc := range map[string]struct {
+		printed string
+		want    error
+	}{
+		"nothing printed":        {"", proc.ErrTimeout},
+		"init, no rate limit":    {initOnly, proc.ErrTimeout},
+		"rate limit, no init":    {allowedEvent, proc.ErrTimeout},
+		"confirmed, no result":   {initPlan, proc.ErrTimeout},
+		"api key":                {apiKey, ErrAPIBilling},
+		"tool outside the set":   {extraTool, ErrToolPolicy},
+		"extra usage":            {initOnly + overage, ErrExtraUsage},
+		"cancelled":              {"", context.Canceled},
+		"cancelled with api key": {apiKey, ErrAPIBilling},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			out, printed := filepath.Join(dir, "out"), filepath.Join(dir, "printed")
+			write(t, out, tc.printed)
+			bin, _ := fakeClaude(t, planAuth)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if strings.HasPrefix(name, "cancelled") {
+				go func() { // Cancel once the output is written.
+					for ctx.Err() == nil {
+						if _, err := os.Stat(printed); err == nil {
+							cancel()
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}()
+				a.Timeout = 20 * time.Second
+			} else {
+				a.Timeout = time.Second
+			}
+			launch := func(_ string, args, e []string) (Command, error) {
+				if args[0] == "-p" {
+					return Command{Path: "/bin/sh", Args: []string{"-c", "cat '" + out + "'; : > '" + printed + "'; exec sleep 30"}, Env: e}, nil
+				}
+				return Command{Path: bin, Args: args, Env: e}, nil
+			}
+			res, err := a.RunIn(ctx, dir, llm.Request{}, WithLaunch(launch))
+			if !errors.Is(err, tc.want) || res.Billing != "" || res.Text != "" {
+				t.Fatalf("res = %+v err = %v, want %v", res, err, tc.want)
+			}
+			if refused := errors.Is(tc.want, llm.ErrRefused); errors.Is(err, llm.ErrRefused) != refused {
+				t.Errorf("refused = %v: %v", !refused, err)
+			}
+		})
 	}
 }
 
@@ -499,6 +559,22 @@ func TestRunInUsesAndKeepsTheDirectory(t *testing.T) {
 	}
 	if _, err := a.RunIn(context.Background(), "", llm.Request{}); err == nil {
 		t.Error("an empty dir must be refused")
+	}
+}
+
+// WithLaunch applies to its call alone and leaves the Agent's Launch.
+func TestWithLaunchIsPerCall(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+	a := New("/opt/claude", "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+	a.Launch = func(string, []string, []string) (Command, error) { return Command{}, os.ErrPermission }
+	launch := func(_ string, args, e []string) (Command, error) { return Command{Path: bin, Args: args, Env: e}, nil }
+	dir := t.TempDir()
+	if res, err := a.RunIn(context.Background(), dir, llm.Request{}, WithLaunch(launch)); err != nil || res.Text != "hello" {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	if _, err := a.RunIn(context.Background(), dir, llm.Request{}); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("err = %v", err)
 	}
 }
 

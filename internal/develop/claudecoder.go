@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/llm"
@@ -90,6 +91,16 @@ const claudePermissionMode = "acceptEdits"
 // TokenEnv, what `auth status` and the session report for a setup token has not
 // been observed: unless they report the same as a stored login, the call is
 // refused.
+//
+// # Reuse
+//
+// Use a ClaudeCoder by pointer and do not copy it or change its fields after the
+// first Code. It builds one claudecode.Agent on first use and keeps it, so what
+// a call learns about the plan's quota applies to later calls: once a call
+// reports the limit reached, Code fails with llm.ErrQuota, without starting the
+// CLI, until the reported reset. This is in memory only. Code is safe to call
+// concurrently, though calls already running when the limit is reported are not
+// stopped.
 type ClaudeCoder struct {
 	Path    string              // The claude executable; empty means "claude" on PATH.
 	Model   string              // Empty means claude-sonnet-5-6.
@@ -108,23 +119,41 @@ type ClaudeCoder struct {
 	// through Getenv, holding a token made by `claude setup-token`. Empty means
 	// the CLI uses the stored login; see Login above.
 	TokenEnv string
+
+	mu    sync.Mutex
+	built *claudeAdapter // Set by the first successful adapter call.
 }
 
-var _ Coder = ClaudeCoder{}
+// claudeAdapter is what a ClaudeCoder keeps between calls.
+type claudeAdapter struct {
+	agent *claudecode.Agent
+	// launch is nil on the host.
+	launch claudecode.LaunchFunc
+}
+
+var _ Coder = (*ClaudeCoder)(nil)
 
 // Code implements Coder. dir must be the root of a linked git worktree, such as
 // one made by CreateWorktree. On failure the Result holds the cost, if the CLI
 // reported one, and the worktree may have been changed. Errors of package
 // claudecode are wrapped, so errors.Is finds them.
-func (c ClaudeCoder) Code(ctx context.Context, dir string, plan Plan) (Result, error) {
+func (c *ClaudeCoder) Code(ctx context.Context, dir string, plan Plan) (Result, error) {
 	if err := requireWorktree(ctx, dir); err != nil {
 		return Result{}, fmt.Errorf("claude coder: %w", err)
 	}
-	agent, err := c.agent(ctx)
+	a, err := c.adapter()
 	if err != nil {
 		return Result{}, fmt.Errorf("claude coder: %w", err)
 	}
-	res, err := agent.RunIn(ctx, dir, coderRequest(plan))
+	// An unknown quota does not stop a call; only a reported limit does.
+	if q, qerr := a.agent.Quota(ctx); qerr == nil && q.Reached {
+		return Result{}, fmt.Errorf("claude coder: %w: an earlier call reported it, and it has not reset", llm.ErrQuota)
+	}
+	var opts []claudecode.RunOption
+	if a.launch != nil {
+		opts = append(opts, claudecode.WithLaunch(a.launch))
+	}
+	res, err := a.agent.RunIn(ctx, dir, coderRequest(plan), opts...)
 	out := Result{Summary: res.Text, CostUSD: res.Usage.NotionalCost}
 	if err != nil {
 		return out, fmt.Errorf("claude coder: %w", err)
@@ -132,8 +161,14 @@ func (c ClaudeCoder) Code(ctx context.Context, dir string, plan Plan) (Result, e
 	return out, nil
 }
 
-// agent is the Claude Code adapter configured for coding.
-func (c ClaudeCoder) agent(ctx context.Context) (*claudecode.Agent, error) {
+// adapter is the Claude Code adapter configured for coding, built on first use.
+// A failure to build it is not kept, so a later call tries again.
+func (c *ClaudeCoder) adapter() (*claudeAdapter, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.built != nil {
+		return c.built, nil
+	}
 	getenv, name, model, timeout := c.Getenv, c.Path, c.Model, c.Timeout
 	if getenv == nil {
 		getenv = os.Getenv
@@ -154,18 +189,20 @@ func (c ClaudeCoder) agent(ctx context.Context) (*claudecode.Agent, error) {
 	agent := claudecode.New(exe, model, "", getenv)
 	agent.Tools, agent.PermissionMode = claudeTools, claudePermissionMode
 	agent.Timeout, agent.TokenEnv, agent.Strict = timeout, c.TokenEnv, true
+	built := &claudeAdapter{agent: agent}
 	if !c.Host {
 		podman, err := lookPodman(c.PodmanPath, os.Getenv("PATH"))
 		if err != nil {
 			return nil, err
 		}
-		agent.Launch = c.launch(podman, exe, getenv, timeout)
+		built.launch = c.launch(podman, exe, getenv, timeout)
 	}
-	return agent, nil
+	c.built = built
+	return built, nil
 }
 
 // launch runs each CLI invocation, `auth status` included, in a new container.
-func (c ClaudeCoder) launch(podman, exe string, getenv func(string) string, timeout time.Duration) func(string, []string, []string) (claudecode.Command, error) {
+func (c *ClaudeCoder) launch(podman, exe string, getenv func(string) string, timeout time.Duration) claudecode.LaunchFunc {
 	return func(dir string, args, env []string) (claudecode.Command, error) {
 		name, err := containerName("agency-coder-")
 		if err != nil {
@@ -192,7 +229,7 @@ func (c ClaudeCoder) launch(podman, exe string, getenv func(string) string, time
 
 // containerArgs is the podman argument list that runs the claude executable at
 // exe, with args, on the worktree at dir.
-func (c ClaudeCoder) containerArgs(name, dir, exe string, getenv func(string) string, timeout time.Duration, args []string) ([]string, error) {
+func (c *ClaudeCoder) containerArgs(name, dir, exe string, getenv func(string) string, timeout time.Duration, args []string) ([]string, error) {
 	image := c.Image
 	if image == "" {
 		image = defaultCoderImage

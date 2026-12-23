@@ -76,7 +76,8 @@ var ErrAPIBilling = fmt.Errorf("claude code would bill the API, not the subscrip
 // it used extra usage (billed beyond the plan), or that reported no such event,
 // so nothing confirms it stayed within the plan. Terminal, like ErrAPIBilling.
 // The call has already run when this is known: any extra usage it used is
-// spent, and its result is discarded.
+// spent, and its result is discarded. A call that timed out or was cancelled
+// before reporting the event returns that error instead, still not plan-billed.
 var ErrExtraUsage = fmt.Errorf("claude code call was not confirmed to stay within the plan (extra usage): %w", llm.ErrRefused)
 
 // ErrToolPolicy is wrapped by the error of a call whose session offered tools
@@ -104,11 +105,9 @@ type Agent struct {
 	// subscription login as without it. The value is removed from the CLI's
 	// output and from errors.
 	TokenEnv string
-	// Launch, if set, turns a CLI invocation into the process to start, for
-	// example to run it in a container. args and env are what Path would have
-	// received. It is used for `auth status` and for the model call alike, so
-	// the login checked is the one the call uses.
-	Launch func(dir string, args, env []string) (Command, error)
+	// Launch, if set, is used by every call that is not given one by
+	// WithLaunch.
+	Launch LaunchFunc
 	// Strict requires exactly one well-formed result event, and adds the end of
 	// stderr to errors.
 	Strict bool
@@ -128,7 +127,24 @@ var (
 	_ llm.QuotaReader = (*Agent)(nil)
 )
 
-// Command is the process Launch wants started.
+// LaunchFunc turns a CLI invocation into the process to start, for example to
+// run it in a container. args and env are what Agent.Path would have received.
+// It is used for `auth status` and for the model call alike, so the login
+// checked is the one the call uses.
+type LaunchFunc func(dir string, args, env []string) (Command, error)
+
+// RunOption adjusts one call of RunIn, leaving the Agent as it is.
+type RunOption func(*runConfig)
+
+type runConfig struct{ launch LaunchFunc }
+
+// WithLaunch starts this call's CLI invocations through launch, in place of
+// Agent.Launch.
+func WithLaunch(launch LaunchFunc) RunOption {
+	return func(c *runConfig) { c.launch = launch }
+}
+
+// Command is the process a LaunchFunc wants started.
 type Command struct {
 	Path string
 	Args []string
@@ -223,13 +239,13 @@ func (a *Agent) environ() (env []string, token string, err error) {
 	return append(env, TokenVar+"="+token), token, nil
 }
 
-// exec runs the CLI, through Launch if set. abortErr is a failure to stop a
+// exec runs the CLI, through launch if set. abortErr is a failure to stop a
 // process that did not end by itself; launchErr means nothing was run.
-func (a *Agent) exec(ctx context.Context, spec proc.Spec) (res proc.Result, runErr, abortErr, launchErr error) {
+func (a *Agent) exec(ctx context.Context, launch LaunchFunc, spec proc.Spec) (res proc.Result, runErr, abortErr, launchErr error) {
 	var abort func(context.Context) error
 	spec.Path = a.Path
-	if a.Launch != nil {
-		c, err := a.Launch(spec.Dir, spec.Args, spec.Env)
+	if launch != nil {
+		c, err := launch(spec.Dir, spec.Args, spec.Env)
 		if err != nil {
 			return res, nil, nil, fmt.Errorf("claude code: %w", err)
 		}
@@ -263,8 +279,8 @@ func (a *Agent) withStderr(err error, stderr []byte) error {
 // before every call, how it would authenticate: a subscription login, or
 // something that bills an API. It makes no model call and reads only three
 // fields of the answer.
-func (a *Agent) checkAuth(ctx context.Context, dir string, env []string, token string) error {
-	res, rerr, aerr, lerr := a.exec(ctx, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
+func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, env []string, token string) error {
+	res, rerr, aerr, lerr := a.exec(ctx, launch, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}})
 	if lerr != nil {
 		return lerr
@@ -316,12 +332,18 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 }
 
 // RunIn is Run with dir as the CLI's working directory. It never removes dir.
-func (a *Agent) RunIn(ctx context.Context, dir string, req llm.Request) (llm.Response, error) {
+// It is safe to call concurrently, as long as the Agent's fields are not
+// changed.
+func (a *Agent) RunIn(ctx context.Context, dir string, req llm.Request, opts ...RunOption) (llm.Response, error) {
 	if len(req.Tools) > 0 || len(req.History) > 0 {
 		return llm.Response{}, errNoTools
 	}
 	if dir == "" {
 		return llm.Response{}, errors.New("claude code: no working directory")
+	}
+	cfg := runConfig{launch: a.Launch}
+	for _, o := range opts {
+		o(&cfg)
 	}
 	allowed, mode, err := a.policy()
 	if err != nil {
@@ -331,11 +353,11 @@ func (a *Agent) RunIn(ctx context.Context, dir string, req llm.Request) (llm.Res
 	if err != nil {
 		return llm.Response{}, err
 	}
-	if err := a.checkAuth(ctx, dir, env, token); err != nil {
+	if err := a.checkAuth(ctx, cfg.launch, dir, env, token); err != nil {
 		return llm.Response{}, err
 	}
 	tools := strings.Join(allowed, ",")
-	res, runErr, abortErr, lerr := a.exec(ctx, proc.Spec{Dir: dir, Env: env, Limit: outputLimit, Timeout: a.Timeout,
+	res, runErr, abortErr, lerr := a.exec(ctx, cfg.launch, proc.Spec{Dir: dir, Env: env, Limit: outputLimit, Timeout: a.Timeout,
 		Stdin: req.Instructions + "\n\n" + req.Prompt,
 		Args: []string{"-p", "--output-format", "stream-json", "--verbose", "--model", a.Model,
 			"--restricted", "--tools=" + tools, "--allowedTools=" + tools, "--permission-mode", mode,
@@ -369,8 +391,11 @@ func (a *Agent) judge(ctx context.Context, allowed []string, res proc.Result, ru
 	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource && ev.overage != nil && !*ev.overage
 	// Order matters: an affirmative API-billing or extra-usage indication, or a
 	// tool-policy violation, is terminal, never moved to a fallback even when
-	// the same output reports a limit. Only then a limit (billing unknown when
-	// it was not confirmed).
+	// the same output reports a limit or the call was cut short. Then a limit
+	// (billing unknown when it was not confirmed). Then a timeout or
+	// cancellation, which explains any missing evidence, so it comes before the
+	// refusals for missing evidence.
+	cut := runErr != nil && (errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil)
 	switch {
 	case ev.initSeen && ev.apiKeySource != subscriptionKeySource:
 		out.Billing = ""
@@ -388,14 +413,15 @@ func (a *Agent) judge(ctx context.Context, allowed []string, res proc.Result, ru
 			out.Billing = "" // Billing was never confirmed.
 		}
 		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(ev.errText))
+	case cut:
+		out.Billing = "" // The run did not finish, so nothing confirms its billing.
+		return out, fmt.Errorf("claude code: %w", runErr)
 	case !ev.initSeen:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: no init message, so no confirmation of a subscription login: %w", ErrAPIBilling)
 	case ev.overage == nil:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: no rate-limit event with isUsingOverage, so nothing confirms the call stayed within the plan: %w", ErrExtraUsage)
-	case runErr != nil && (errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil):
-		return out, runErr
 	case ev.isError:
 		return out, classify(ev.errText)
 	case badResult != nil:

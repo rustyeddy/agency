@@ -169,7 +169,7 @@ func TestLiveClaudeCoderPodman(t *testing.T) {
 		t.Log("login: credentials file mount")
 	}
 
-	got, err := ClaudeCoder{Timeout: 5 * time.Minute, TokenEnv: tokenEnv}.Code(context.Background(), dir, plan)
+	got, err := (&ClaudeCoder{Timeout: 5 * time.Minute, TokenEnv: tokenEnv}).Code(context.Background(), dir, plan)
 	t.Logf("summary: %s", got.Summary)
 	if err != nil {
 		t.Fatal(err)
