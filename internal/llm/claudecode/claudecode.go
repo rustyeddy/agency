@@ -1,7 +1,8 @@
 // Package claudecode runs a role through the Claude Code CLI (`claude -p`) on
 // the operator's Claude subscription. The CLI is limited to read and search
 // tools unless the caller also allows file edits (never a shell, the web or
-// MCP), and API credentials are never passed on.
+// MCP), and API credentials are never passed on: an Agent whose environment
+// holds any variable not named in EnvNames is refused before the CLI starts.
 //
 // The login is checked first, before every call: `auth status` must report a
 // logged-in, first-party login with the auth method of the mode, "claude.ai" for
@@ -36,6 +37,7 @@ import (
 
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/proc"
+	"github.com/rustyeddy/agency/internal/strictjson"
 )
 
 const (
@@ -84,10 +86,10 @@ var (
 // envName is a portable environment variable name.
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// EnvNames are the only variables the CLI receives, when set. ANTHROPIC_API_KEY,
-// ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, the Bedrock/Vertex switches and the
-// like are not among them, so the CLI can only use its stored subscription
-// login (CLAUDE_CODE_OAUTH_TOKEN is passed only when Agent.TokenEnv asks).
+// EnvNames are the only variables Agent.Env may hold, and New copies those that
+// are set. ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, the
+// Bedrock/Vertex switches and the like are not among them, so the CLI can only
+// use its stored subscription login (CLAUDE_CODE_OAUTH_TOKEN is added only when Agent.TokenEnv asks).
 var EnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "CLAUDE_CONFIG_DIR",
 	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
 	"SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"}
@@ -150,8 +152,9 @@ type Agent struct {
 	Model string
 	Dir   string // Working directory; empty means a fresh temporary directory per call.
 	// Env is the CLI's environment. New fills it from the allowlist EnvNames. A
-	// caller that sets it itself is not filtered, and a token put here is not
-	// redacted (see TokenEnv).
+	// caller may set it itself, but a call is refused with an error wrapping
+	// ErrAPIBilling, before the CLI starts, if it holds a variable not named in
+	// EnvNames; a token therefore goes through TokenEnv only.
 	Env []string
 
 	// Tools are the built-in tools the CLI may use, out of Read, Grep, Glob,
@@ -305,6 +308,16 @@ func (a *Agent) policy() ([]string, string, error) {
 // environ is the CLI's environment, and the token in it if TokenEnv is set.
 func (a *Agent) environ() (env []string, token string, err error) {
 	env = slices.Clone(a.Env)
+	for _, v := range env {
+		// Neither the value nor a malformed entry is echoed.
+		name, _, ok := strings.Cut(v, "=")
+		if !ok {
+			return nil, "", fmt.Errorf("claude code: Env holds an entry that is not NAME=value: %w", ErrAPIBilling)
+		}
+		if !slices.Contains(EnvNames, name) {
+			return nil, "", fmt.Errorf("claude code: Env holds a variable that is not in EnvNames: %w", ErrAPIBilling)
+		}
+	}
 	if a.TokenEnv == "" {
 		return env, "", nil
 	}
@@ -425,7 +438,7 @@ func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, en
 		return fail(fmt.Errorf("claude code: `auth status` failed (%s); cannot confirm the login, refusing to run: %w", llm.Redact(rerr.Error()), ErrAPIBilling))
 	}
 	// The check the stream gets, so that no key given twice is decided by decoding.
-	if checkObject(res.Stdout) != nil || json.Unmarshal(res.Stdout, &s) != nil {
+	if strictjson.CheckObject(res.Stdout) != nil || json.Unmarshal(res.Stdout, &s) != nil {
 		return fail(fmt.Errorf("claude code: cannot confirm the login (auth status unreadable); refusing to run: %w", ErrAPIBilling))
 	}
 	// Compared as printed, redacted only to be quoted: a token may be part of an
@@ -529,8 +542,8 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	}
 	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage, Served: llm.Served{Model: shown.model}, Quota: shown.quota}
 	// Exhaustion is recognised on its own, whether or not billing was
-	// confirmed: the call is then not a plan call (its billing stays unknown),
-	// but the plan is out and the fallback may take over.
+	// confirmed: the plan is out and the fallback may take over. The call's
+	// billing stays unknown only if it was not confirmed.
 	limited := ev.limited || (ev.isError && llm.QuotaMessage(ev.errText))
 	// Plan billing needs all of: no API key, only the configured tools, a
 	// rate-limit event that says no extra usage was used and, with a setup token,
@@ -790,7 +803,7 @@ func parseStream(r io.Reader) events {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		if err := checkObject(line); err != nil {
+		if err := strictjson.CheckObject(line); err != nil {
 			fail(err)
 			if !json.Valid(line) {
 				continue
@@ -853,6 +866,10 @@ func parseStream(r io.Reader) events {
 			}
 			ev.planWindow = ev.planWindow || e.Info.planWindow()
 			q, reset := e.Info.quota()
+			// An event without windows updates the status, not the windows.
+			if len(q.Windows) == 0 && ev.quota != nil {
+				q.Windows = ev.quota.Windows
+			}
 			if q.Reached {
 				// A rejected window and its reset time are kept: a later,
 				// allowed event (another window) must not overwrite them.

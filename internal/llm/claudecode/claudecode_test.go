@@ -1665,3 +1665,36 @@ func TestTokenModeLimit(t *testing.T) {
 		}
 	}
 }
+
+// Env set by a caller may hold only variables of EnvNames; anything else
+// refuses the call before the CLI is started at all.
+func TestEnvOutsideEnvNamesIsRefused(t *testing.T) {
+	for _, entry := range []string{"ANTHROPIC_API_KEY=sk-value-not-to-echo", TokenVar + "=value-not-to-echo",
+		"ANTHROPIC_BASE_URL=value-not-to-echo", "value-not-to-echo"} {
+		bin, data := fakeClaude(t, planAuth)
+		write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+		a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+		a.Env = append(a.Env, entry)
+		_, err := a.Run(context.Background(), llm.Request{})
+		if !errors.Is(err, ErrAPIBilling) || !errors.Is(err, llm.ErrRefused) || strings.Contains(err.Error(), "value-not-to-echo") {
+			t.Errorf("%q: err = %v", entry, err)
+		}
+		if _, err := os.Stat(filepath.Join(data, "calls")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%q: the CLI was run: %v", entry, err)
+		}
+	}
+}
+
+func TestEventWithoutWindowsKeepsTheWindows(t *testing.T) {
+	const bare = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","isUsingOverage":false}}` + "\n"
+	ev := parse([]byte(initPlan + bare + resultOK))
+	if ev.quota == nil || ev.quota.Status != "allowed_warning" || len(ev.quota.Windows) != 2 || ev.quota.Reached {
+		t.Fatalf("quota = %+v", ev.quota)
+	}
+	reset := time.Now().Add(time.Hour).Unix()
+	ev = parse([]byte(initPlan + `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":` +
+		strconv.FormatInt(reset, 10) + `}}` + "\n"))
+	if !ev.limited || ev.resetsAt != reset || ev.quota == nil || !ev.quota.Reached || ev.quota.Status != "rejected" || len(ev.quota.Windows) != 2 {
+		t.Fatalf("events = %+v quota %+v", ev, ev.quota)
+	}
+}
