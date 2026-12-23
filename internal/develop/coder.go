@@ -10,6 +10,10 @@ import (
 // Result is what a Coder reports about its work.
 type Result struct {
 	Summary string
+	// CostUSD is the cost in US dollars that the coder reported. Nil means the
+	// cost is unknown, which is not the same as zero. For ClaudeCoder on a
+	// subscription it is the CLI's notional figure, not an amount billed.
+	CostUSD *float64
 }
 
 // Coder implements a plan by changing files in the worktree at dir.

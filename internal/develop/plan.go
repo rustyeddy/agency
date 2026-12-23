@@ -3,13 +3,17 @@
 // A Plan is pinned to a base commit and identified by its Digest; an Approval
 // names that digest, so any change to the plan needs a new approval. Start
 // verifies the approval, adds a worktree on a new branch and hands it to a
-// Coder. It does not run checks or review the result, and it never commits,
+// Coder, such as ClaudeCoder. RunChecks runs commands against a worktree and
+// records what they did; Start does not call it. Nothing here reviews the
+// result, and the package itself never commits,
 // pushes, merges or deletes anything: a failure reports what was left in place,
 // or may have been, for the operator to check and decide about.
 //
 // Start checks that the origin of the checkout, and then of the new worktree,
-// names Plan.Repo. A Coder is not confined to the worktree by this package:
-// that is up to the caller.
+// names Plan.Repo. Start itself does not confine a Coder to the worktree: that
+// is up to the Coder. ClaudeCoder and RunChecks use rootless Podman containers
+// unless host execution is asked for; see them for what that does and does not
+// isolate.
 package develop
 
 import (
