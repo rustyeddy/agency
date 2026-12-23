@@ -33,7 +33,9 @@ type ResumeOptions struct {
 //
 // No old worktree or branch is used, changed or deleted: a new worktree is made
 // at opts.Dir, on the branch of the run with -r2, -r3 and so on added, at the
-// commit of the last round that was committed, or the plan's base. Edits that
+// commit of the last round that was committed, or the plan's base. Files that
+// differ from the plan's base are given their committed bytes there, so that
+// checkout's conversions do not change what is checked. Edits that
 // were not committed stay in the old worktree and are not used. A round with a
 // commit and no result has all its checks run again and is reviewed; a round
 // whose failed check or blocking findings were recorded is followed by the next
@@ -45,8 +47,9 @@ type ResumeOptions struct {
 // resumed.
 //
 // Nothing is written, and the report is empty, if the run is refused: its
-// record is unusable or final, a limit is used up, or the plan, approval,
-// origin, commits or opts.Dir do not pass. Otherwise it is as Deliver.
+// record is unusable or final, a limit is used up (the time may run out while
+// the run is being checked), or the plan, approval, origin, commits or opts.Dir
+// do not pass. Otherwise it is as Deliver.
 //
 // Resuming a run whose first process is still alive is safe for the result:
 // only one of them can record the next revision, and the other stops without an
@@ -54,16 +57,16 @@ type ResumeOptions struct {
 // killed process: it goes on by itself, in the old worktree, until it ends.
 func Resume(ctx context.Context, checkout, runID string, coder Coder, reviewer Reviewer, opts ResumeOptions) (Report, error) {
 	began := time.Now()
-	d, err := resume(ctx, checkout, runID, coder, reviewer, opts)
+	d, err := resume(ctx, began, checkout, runID, coder, reviewer, opts)
 	if err != nil {
 		return Report{}, fmt.Errorf("resume run %s: %w", runID, err)
 	}
-	d.began = began
 	return d.drive(ctx, "resume", checkout, nil)
 }
 
-// resume checks everything about going on with a run, and writes nothing.
-func resume(ctx context.Context, checkout, runID string, coder Coder, reviewer Reviewer, opts ResumeOptions) (*delivery, error) {
+// resume checks everything about going on with a run, in a session that began
+// at began, and writes nothing.
+func resume(ctx context.Context, began time.Time, checkout, runID string, coder Coder, reviewer Reviewer, opts ResumeOptions) (_ *delivery, err error) {
 	switch {
 	case coder == nil || reviewer == nil:
 		return nil, errors.New("a coder and a reviewer are required")
@@ -78,10 +81,19 @@ func resume(ctx context.Context, checkout, runID string, coder Coder, reviewer R
 		return nil, err
 	}
 	d := s.restore()
-	d.coder, d.reviewer = coder, reviewer
+	d.coder, d.reviewer, d.began = coder, reviewer, began
 	if err := d.raise(opts); err != nil {
 		return nil, err
 	}
+	// The limits are known: the rest of the session has one deadline.
+	parent := ctx
+	ctx, cancel := context.WithDeadline(ctx, d.deadline())
+	defer cancel()
+	defer func() {
+		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = errors.Join(fmt.Errorf("%w: the run's time ran out while it was being checked; raise Timeout", errLimit), err)
+		}
+	}()
 	d.opts.Dir, d.opts.Journal = opts.Dir, opts.Journal
 	if err := recordable(d.plan, d.approval, d.opts); err != nil {
 		return nil, err
@@ -113,6 +125,9 @@ func resume(ctx context.Context, checkout, runID string, coder Coder, reviewer R
 		prev = sha
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	token := random(16)
 	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
 	d.log = runLog{journal: opts.Journal, id: runID, writer: token, created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}

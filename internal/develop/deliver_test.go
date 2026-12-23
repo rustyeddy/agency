@@ -98,6 +98,7 @@ func (r *rig) deliver(t *testing.T, ctx context.Context) (Report, error) {
 		reviewer = r.reviewer
 	}
 	report, err := Deliver(ctx, r.checkout, plan, approve(plan), coder, reviewer, r.opts)
+	validRevisions(t, r.opts.Journal)
 	if (err == nil) != (report.Outcome == OutcomeApproved) {
 		t.Errorf("outcome %q with error %v", report.Outcome, err)
 	}

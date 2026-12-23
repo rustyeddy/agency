@@ -106,6 +106,7 @@ func (f *flow) options(t *testing.T, j journal.Journal) DeliverOptions {
 // deliver runs Deliver and reports whether the journal killed the process.
 func (f *flow) deliver(t *testing.T, ctx context.Context, opts DeliverOptions) (report Report, err error, dead bool) {
 	t.Helper()
+	defer validRevisions(t, f.journal)
 	defer func() {
 		if p := recover(); p != nil {
 			if _, ok := p.(died); !ok {
@@ -128,6 +129,7 @@ func (f *flow) resume(t *testing.T, ctx context.Context, id string, opts ResumeO
 		opts.Journal = f.journal
 	}
 	report, err := Resume(ctx, f.checkout, id, f.coder, f.reviewer, opts)
+	validRevisions(t, f.journal)
 	if (err == nil) != (report.Outcome == OutcomeApproved) {
 		t.Errorf("outcome %q with error %v", report.Outcome, err)
 	}
@@ -135,6 +137,37 @@ func (f *flow) resume(t *testing.T, ctx context.Context, id string, opts ResumeO
 		t.Errorf("unapproved report names commit %q", report.Commit)
 	}
 	return report, err
+}
+
+// validRevisions fails unless this package accepts every revision it wrote to j.
+func validRevisions(t *testing.T, j journal.Journal) {
+	t.Helper()
+	if j == nil {
+		return
+	}
+	ids, err := j.List(recordKind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		last, err := j.Latest(recordKind, id)
+		if errors.Is(err, journal.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := 1; n <= last.Revision; n++ {
+			rec, err := j.Get(recordKind, id, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var s runState
+			if err := decodeState(rec.Payload, &s); err != nil {
+				t.Errorf("revision %d of %s was written and is refused: %v\n%s", n, id, err, rec.Payload)
+			}
+		}
+	}
 }
 
 // runID is the ID of the only run in j, empty if there is none.
@@ -774,8 +807,11 @@ func TestResumeRefusesTamperedRecords(t *testing.T) {
 		"commit not chain":  {round2(side), "chain", true},
 		"same commit twice": {round2(s.Rounds[0].Commit), "chain", true},
 		"missing commit":    {round2(strings.Repeat("a", 40)), "not a commit", true},
-		"missing first": {func(m map[string]any) { element(m, "rounds", 0)["commit"] = strings.Repeat("a", 40) },
-			"chain", true},
+		"missing first": {func(m map[string]any) {
+			sha := strings.Repeat("a", 40)
+			element(m, "rounds", 0)["commit"] = sha
+			element(element(m, "rounds", 0), "checks", 0)["commit"] = sha
+		}, "chain", true},
 		"not a sha":       {round2("HEAD"), "full commit SHA", false},
 		"unknown version": {func(m map[string]any) { m["version"] = 2 }, "version 2 is not supported", false},
 		"no version":      {func(m map[string]any) { delete(m, "version") }, "not supported", false},
@@ -786,7 +822,7 @@ func TestResumeRefusesTamperedRecords(t *testing.T) {
 		"other branch":    {func(m map[string]any) { element(m, "sessions", 0)["branch"] = "main" }, "not one of this run", false},
 		"other start":     {func(m map[string]any) { element(m, "sessions", 0)["start"] = side }, "not one of this run", false},
 		"no checks":       {func(m map[string]any) { m["checks"] = []any{} }, "no checks", false},
-		"false approval":  {func(m map[string]any) { m["outcome"] = "approved" }, "approved without", false},
+		"false approval":  {func(m map[string]any) { m["outcome"], m["step"] = "approved", "" }, "approved without", false},
 		"negative time":   {func(m map[string]any) { m["active_ns"] = -1 }, "out of range", false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -870,22 +906,248 @@ func TestJournalHoldsNoEnvironment(t *testing.T) {
 	}
 }
 
-// Files that checkout converts, those of earlier rounds included, do not stop a
-// resumed run.
+// A resumed session's checks see the committed bytes of the files that earlier
+// rounds changed, as the session that committed them did, and what checkout
+// made of the others.
 func TestResumeWithCheckoutConversion(t *testing.T) {
 	for name, at := range map[string]int{"after round 1": 6, "round 2 committed": 9} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
-			commitBase(t, r, writes(".gitattributes", "*.txt eol=crlf\n"))
+			commitBase(t, r, func(t *testing.T, dir string) {
+				writes(".gitattributes", "*.txt eol=crlf\n*.sh eol=crlf\n", "untouched.txt", "base\n")(t, dir)
+				write(t, filepath.Join(dir, "run.sh"), "#!/bin/sh\nfalse\n", 0o755)
+				if err := os.Chmod(filepath.Join(dir, "run.sh"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			})
 			f := flowOf(t, r.checkout, r.base)
-			report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: at, after: true}))
+			code := f.coder.Func
+			f.coder.Func = func(c context.Context, dir string, task Task) (Result, error) {
+				if task.Feedback == nil {
+					writes("doc.txt", "changed\n", "a new file.txt", "added\n", "run.sh", "#!/bin/sh\nexit 0\n")(t, dir)
+				}
+				return code(c, dir, task)
+			}
+			opts := f.options(t, &crash{Journal: f.journal, at: at, after: true})
+			opts.Checks = []Check{check("sh", "-c", `cr=$(printf '\r')
+for f in doc.txt 'a new file.txt' run.sh kept.txt summary.txt; do
+	if grep -q "$cr" "$f"; then echo "converted: $f" >&2; exit 1; fi
+done
+grep -q "$cr" untouched.txt && ./run.sh && grep -q -e two -e three summary.txt`)}
+			report, _, _ := f.deliver(t, context.Background(), opts)
 			report, err := f.resume(t, context.Background(), report.RunID, ResumeOptions{})
 			want(t, report, err, OutcomeApproved, "")
-			if got := read(t, filepath.Join(report.Worktree.Path, "kept.txt")); got != "round one\r\n" {
-				t.Errorf("the checkout did not convert: %q", got)
+			dir := report.Worktree.Path
+			for file, content := range map[string]string{"doc.txt": "changed\n", "a new file.txt": "added\n",
+				"run.sh": "#!/bin/sh\nexit 0\n", "kept.txt": "round one\n", "untouched.txt": "base\r\n"} {
+				if got := read(t, filepath.Join(dir, file)); got != content {
+					t.Errorf("%s holds %q, want %q", file, got, content)
+				}
+			}
+			if fi, err := os.Stat(filepath.Join(dir, "run.sh")); err != nil || fi.Mode()&0o100 == 0 {
+				t.Errorf("run.sh is not executable: %v", err)
 			}
 		})
 	}
+}
+
+// A file too large to put back is an error, not written cut short.
+func TestResumeRestoreTooLarge(t *testing.T) {
+	r := newRig(t)
+	commitBase(t, r, writes(".gitattributes", "*.txt eol=crlf\n"))
+	f := flowOf(t, r.checkout, r.base)
+	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 6, after: true}))
+	defer func(n int) { maxRestore = n }(maxRestore)
+	maxRestore = 4
+	report, err := f.resume(t, context.Background(), report.RunID, ResumeOptions{})
+	want(t, report, err, OutcomeFailed, "put the committed bytes")
+	if got := read(t, filepath.Join(report.Worktree.Path, "kept.txt")); got != "round one\r\n" {
+		t.Errorf("kept.txt holds %q", got)
+	}
+}
+
+func TestResumeDeadlineIncludesValidation(t *testing.T) {
+	f := newFlow(t)
+	opts := f.options(t, f.journal)
+	opts.Timeout = 2 * time.Second
+	opts.Checks = []Check{check("sleep", "30")}
+	report, err, _ := f.deliver(t, context.Background(), opts)
+	want(t, report, err, OutcomeLimit, "longer than 2s")
+	s, _ := latest(t, f.journal, report.RunID)
+	// A nanosecond is left, which validation uses up.
+	refused(t, f, report.RunID, ResumeOptions{Timeout: s.ActiveNS + time.Nanosecond}, "ran out while it was being checked")
+}
+
+func TestDeliverDeadlineIncludesValidation(t *testing.T) {
+	f := newFlow(t)
+	opts := f.options(t, f.journal)
+	opts.Timeout = 2 * time.Second
+	validated = func() { time.Sleep(opts.Timeout) }
+	defer func() { validated = func() {} }()
+	report, err, _ := f.deliver(t, context.Background(), opts)
+	want(t, report, err, OutcomeLimit, "longer than 2s")
+	if _, serr := os.Lstat(opts.Dir); report.RunID != "" || runID(t, f.journal) != "" || !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("run %q, %v", report.RunID, serr)
+	}
+}
+
+// moveHead moves HEAD of the worktree just before the first checks run.
+type moveHead struct {
+	journal.Journal
+	move func()
+	done bool
+}
+
+func (m *moveHead) Append(rec journal.Record) error {
+	if !m.done && strings.Contains(string(rec.Payload), `"step":"checks"`) {
+		m.done = true
+		m.move()
+	}
+	return m.Journal.Append(rec)
+}
+
+// A check that ran on another commit is not recorded as one of the round's.
+func TestCheckOnAnotherCommitIsNotRecorded(t *testing.T) {
+	f := newFlow(t)
+	j := &moveHead{Journal: f.journal}
+	opts := f.options(t, j)
+	j.move = func() {
+		gitT(t, opts.Dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "side")
+	}
+	report, err, _ := f.deliver(t, context.Background(), opts)
+	want(t, report, err, OutcomeFailed, "ran on commit")
+	got, err := Load(f.journal, report.RunID)
+	if err != nil || len(got.Rounds) != 1 || len(got.Rounds[0].Checks) != 0 {
+		t.Errorf("loaded %+v, %v", got, err)
+	}
+}
+
+func TestRefusesImpossibleRecords(t *testing.T) {
+	// Dies when round 3 is approved and that is not yet the outcome.
+	f := newFlow(t)
+	opts := f.options(t, &crash{Journal: f.journal, at: 18, after: true})
+	opts.Checks = append([]Check{check("true")}, opts.Checks...)
+	report, _, _ := f.deliver(t, context.Background(), opts)
+	id := report.RunID
+	if _, err := Load(f.journal, id); err != nil {
+		t.Fatal(err)
+	}
+	type m = map[string]any
+	round := func(r m, i int) m { return element(r, "rounds", i) }
+	result := func(r m, i, j int) m { return element(round(r, i), "checks", j) }
+	approved := func(change func(m)) func(m) {
+		return func(r m) {
+			r["outcome"] = "approved"
+			change(r)
+		}
+	}
+	firstOnly := func(r m, i int) { round(r, i)["checks"] = round(r, i)["checks"].([]any)[:1] }
+	for name, tt := range map[string]struct {
+		change func(m)
+		reason string
+	}{
+		"too many calls": {func(r m) { object(r, "limits")["max_calls"] = 4 }, "more calls than the limit"},
+		"missing calls":  {func(r m) { delete(r, "calls") }, "fewer calls"},
+		"missing checks": {func(r m) { delete(r, "checks") }, "no checks"},
+		"too few coder calls": {func(r m) { element(r, "calls", 0)["role"] = "reviewer" },
+			"fewer calls"},
+		"too few reviewer calls": {func(r m) { element(r, "calls", 4)["role"] = "coder" }, "fewer calls"},
+		"coder step, reviewer's call": {func(r m) {
+			r["step"] = "coder"
+			element(r, "calls", 4)["billing"] = ""
+		}, "without its call"},
+		"review step, finished call": {func(r m) { r["step"] = "review" }, "without its call"},
+		"review step, costed call": {func(r m) {
+			r["step"] = "review"
+			element(r, "calls", 4)["billing"] = ""
+			element(r, "calls", 4)["cost_usd"] = 1
+		}, "without its call"},
+		"result of another commit": {func(r m) { result(r, 2, 0)["commit"] = round(r, 0)["commit"] }, "of another commit"},
+		"verdict of another commit": {func(r m) { object(round(r, 2), "verdict")["commit"] = round(r, 0)["commit"] },
+			"verdict is of another commit"},
+		"more results than checks": {func(r m) {
+			round(r, 2)["checks"] = append(round(r, 2)["checks"].([]any), result(r, 2, 1))
+		}, "more results than checks"},
+		"results out of order": {func(r m) {
+			c := round(r, 2)["checks"].([]any)
+			c[0], c[1] = c[1], c[0]
+		}, "not of the recorded check"},
+		"failed result not last": {func(r m) { result(r, 2, 0)["error"] = "no" }, "went on after"},
+		"failed check with a verdict": {func(r m) {
+			round(r, 0)["verdict"] = m{"verdict": "APPROVE", "commit": round(r, 0)["commit"], "findings": nil}
+			r["calls"] = append(r["calls"].([]any), element(r, "calls", 4))
+		}, "verdict after a failed check"},
+		"failed check that passed": {func(r m) { result(r, 0, 1)["error"] = "" }, "no failed check"},
+		"blocked, check failed":    {func(r m) { result(r, 1, 1)["error"] = "no" }, "without every check passing"},
+		"blocked, check not run":   {func(r m) { firstOnly(r, 1) }, "without every check passing"},
+		"approved, check not run":  {approved(func(r m) { firstOnly(r, 2) }), "without every check passing"},
+		"approved, check failed":   {approved(func(r m) { result(r, 2, 1)["error"] = "no" }), "without every check passing"},
+		"approved, blocking finding": {approved(func(r m) {
+			object(round(r, 2), "verdict")["findings"] = object(round(r, 1), "verdict")["findings"]
+		}), "without an approving review"},
+		"approved, pending step":    {approved(func(r m) { r["step"] = "checks" }), "pending step"},
+		"interrupted, pending step": {func(r m) { r["outcome"], r["step"] = "interrupted", "checks" }, "pending step"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &crash{Journal: f.journal}
+			j := tamper{c, edit(t, tt.change)}
+			refused(t, f, id, ResumeOptions{Journal: j}, tt.reason)
+			if _, err := Load(j, id); err == nil || !strings.Contains(err.Error(), tt.reason) {
+				t.Errorf("Load: %v, want %q", err, tt.reason)
+			}
+			if _, err := Abandon(j, id); err == nil || !strings.Contains(err.Error(), tt.reason) {
+				t.Errorf("Abandon: %v, want %q", err, tt.reason)
+			}
+			if c.n != 0 {
+				t.Errorf("%d appends", c.n)
+			}
+		})
+	}
+}
+
+// cutAppend dies inside an append to the file journal at dir: the file under
+// revisions/ is there and the record is not.
+type cutAppend struct {
+	journal.Journal
+	t     *testing.T
+	dir   string
+	at, n int
+}
+
+func (c *cutAppend) Append(rec journal.Record) error {
+	if err := c.Journal.Append(rec); err != nil {
+		return err
+	}
+	if c.n++; c.n != c.at {
+		return nil
+	}
+	name := fmt.Sprintf("%08d.json", rec.Revision)
+	if err := os.Remove(filepath.Join(c.dir, "records", rec.Kind, rec.ID, name)); err != nil {
+		c.t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(c.dir, "revisions", rec.RevisionID+".json")); err != nil {
+		c.t.Fatal(err)
+	}
+	panic(died{})
+}
+
+func TestResumeAfterLeftoverRevision(t *testing.T) {
+	f := newFlow(t)
+	dir := t.TempDir()
+	j, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.journal = j
+	if _, _, dead := f.deliver(t, context.Background(), f.options(t, &cutAppend{Journal: j, t: t, dir: dir, at: 9})); !dead {
+		t.Fatal("the process did not die")
+	}
+	id := runID(t, j)
+	if rev := revision(t, j, id); rev != 8 {
+		t.Fatalf("latest revision %d", rev)
+	}
+	report, err := f.resume(t, context.Background(), id, ResumeOptions{})
+	want(t, report, err, OutcomeApproved, "")
 }
 
 // "Nothing differs from the base" is about the plan's base, not the commit the

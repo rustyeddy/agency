@@ -47,9 +47,11 @@ type DeliverOptions struct {
 
 	// Timeout is of the whole run, all its sessions together; zero means 2
 	// hours. Time between sessions does not count, nor, after a crash, the time
-	// since the last record. The run can end later than this: creating the
-	// worktree ignores the deadline and has its own one-minute limit, and short
-	// cleanup steps (stopping a check, reading HEAD after it) still run.
+	// since the last record. The checks made before anything is written count;
+	// if they use the time up, nothing is written. The run can end later than
+	// this: creating the worktree ignores the deadline and has its own
+	// one-minute limit, and short cleanup steps (stopping a check, reading HEAD
+	// after it) still run.
 	Timeout  time.Duration
 	MaxCalls int // Model calls, coder's and reviewer's. Zero means 6.
 	// MaxUSD caps what metered calls (those not billed to a plan) may cost
@@ -88,7 +90,10 @@ type Session struct {
 
 // Report is what a delivery did, whether or not it succeeded.
 type Report struct {
-	RunID      string // Names the run in the journal; empty if nothing was recorded.
+	// RunID names the run that was attempted; empty if it was refused before it
+	// was named. If the first record could not be written, the journal may not
+	// have it.
+	RunID      string
 	Sessions   []Session
 	Outcome    Outcome
 	Reason     string // Empty when approved.
@@ -140,9 +145,11 @@ var (
 //
 // Every file that differs from the base must be in the worktree byte for byte
 // as committed, with the same type and executable bit, so a conversion such as
-// eol=crlf on a changed file fails the run. Files unchanged from the base must
-// be as checkout left them, which may itself be a conversion; one that a round
-// changed and a later one put back may also be exactly as committed.
+// eol=crlf on a changed file fails the run. In a resumed run, the committed
+// bytes are put in place of what checkout made of such files. Files unchanged
+// from the base must be as checkout left them, which may itself be a
+// conversion; one that a round changed and a later one put back may also be
+// exactly as committed.
 //
 // Checks that could not be run (see ErrCheckNotRun, and an executable missing on
 // the host) end the run without using a fix round. In a container, exit status
@@ -171,10 +178,11 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 	var err error
 	if begin != nil {
 		err = d.validate()
+		validated()
 	}
 	if err == nil {
 		var cancel context.CancelFunc
-		rctx, cancel = context.WithTimeout(ctx, d.opts.Timeout-d.prior)
+		rctx, cancel = context.WithDeadline(ctx, d.deadline())
 		defer cancel()
 		if begin != nil {
 			err = begin(rctx)
@@ -220,6 +228,13 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 	}
 	return *r, err
 }
+
+// validated runs after a new delivery was validated, before its deadline is
+// set. It is a seam for tests.
+var validated = func() {}
+
+// deadline is when this session must end.
+func (d *delivery) deadline() time.Time { return d.began.Add(d.opts.Timeout - d.prior) }
 
 // explain says which delivery err ended and what was left.
 func (d *delivery) explain(verb string, err error) error {
@@ -307,6 +322,10 @@ func (d *delivery) begin(ctx context.Context, checkout string) error {
 	}
 	branch := sessionBranch(d.plan, 1)
 	if _, err := precheck(ctx, checkout, d.plan, d.approval, d.plan.Base, branch, d.opts.Dir); err != nil {
+		return err
+	}
+	// The last look before there is anything to record.
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	digest, token := d.plan.Digest(), random(16)
@@ -555,6 +574,14 @@ func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, 
 	}
 	results, cerr := RunChecks(ctx, t.wt.Path, d.opts.Checks, opts)
 	r.Checks = results
+	// A check that ran because HEAD had moved says nothing about head, and is
+	// not recorded.
+	for i, res := range results {
+		if res.Commit != head {
+			r.Checks = results[:i]
+			return false, errors.Join(fmt.Errorf("check %q ran on commit %s, not %s", res.Argv, res.Commit, head), cerr)
+		}
+	}
 	if ctx.Err() != nil {
 		return false, errors.Join(ctx.Err(), cerr)
 	}

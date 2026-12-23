@@ -234,6 +234,8 @@ func (s *runState) validate() error {
 		return errors.New("no session")
 	case len(s.Rounds) > maxFixRounds+1:
 		return errors.New("too many rounds")
+	case len(s.Calls) > l.MaxCalls:
+		return errors.New("more calls than the limit")
 	}
 	switch s.Step {
 	case stepNone, stepWorktree, stepCoder, stepChecks, stepReview:
@@ -275,18 +277,80 @@ func (s *runState) validate() error {
 			return fmt.Errorf("session %d is not one of this run", i+1)
 		}
 	}
+	calls := map[string]int{}
 	for i, c := range s.Calls {
 		if (c.Role != "coder" && c.Role != "reviewer") || c.CostUSD != nil && (*c.CostUSD < 0 || math.IsNaN(*c.CostUSD)) {
 			return fmt.Errorf("call %d is unusable", i+1)
 		}
+		calls[c.Role]++
+	}
+	committed, verdicts := 0, 0
+	for i, r := range s.Rounds {
+		if r.Commit != "" {
+			committed++
+		}
+		if r.Verdict != nil {
+			verdicts++
+		}
+		if err := s.validateResults(r); err != nil {
+			return fmt.Errorf("round %d: %w", i+1, err)
+		}
+	}
+	if calls["coder"] < committed || calls["reviewer"] < verdicts {
+		return errors.New("fewer calls than the rounds took")
+	}
+	if role := map[string]string{stepCoder: "coder", stepReview: "reviewer"}[s.Step]; role != "" {
+		if n := len(s.Calls); n == 0 || s.Calls[n-1] != (storedCall{Role: role}) {
+			return fmt.Errorf("step %q without its call", s.Step)
+		}
+	}
+	if s.Outcome != "" && s.Step != stepNone {
+		return errors.New("an outcome with a pending step")
 	}
 	if s.Outcome == OutcomeApproved {
-		if n := len(s.Rounds); n == 0 || s.Rounds[n-1].Stage != stageCommitted ||
-			s.Rounds[n-1].Verdict == nil || s.Rounds[n-1].Verdict.Verdict != VerdictApprove {
+		n := len(s.Rounds)
+		if n == 0 || s.Rounds[n-1].Stage != stageCommitted || s.Rounds[n-1].Verdict == nil ||
+			s.Rounds[n-1].Verdict.Verdict != VerdictApprove || blocking(s.Rounds[n-1].Verdict.Findings) != nil {
 			return errors.New("approved without an approving review")
+		}
+		if !s.passed(s.Rounds[n-1]) {
+			return errors.New("approved without every check passing")
 		}
 	}
 	return nil
+}
+
+// validateResults fails unless the check results and verdict of r could be
+// those of its commit.
+func (s *runState) validateResults(r storedRound) error {
+	if len(r.Checks) > len(s.Checks) {
+		return errors.New("more results than checks")
+	}
+	for i, c := range r.Checks {
+		switch {
+		case c.Commit != r.Commit:
+			return errors.New("a check result is of another commit")
+		case !slices.Equal(c.Argv, s.Checks[i].Argv):
+			return errors.New("a result is not of the recorded check")
+		case c.Err != "" && i != len(r.Checks)-1:
+			return errors.New("checks went on after a failed one")
+		}
+	}
+	switch {
+	case r.Verdict != nil && r.Verdict.Commit != r.Commit:
+		return errors.New("the verdict is of another commit")
+	case r.Stage == stageCheckFailed && r.Verdict != nil:
+		return errors.New("a verdict after a failed check")
+	case r.Stage == stageBlocked && !s.passed(r):
+		return errors.New("reviewed without every check passing")
+	}
+	return nil
+}
+
+// passed reports whether every check ran and passed, in a round whose results
+// are valid.
+func (s *runState) passed(r storedRound) bool {
+	return len(r.Checks) == len(s.Checks) && !slices.ContainsFunc(r.Checks, func(c storedResult) bool { return c.Err != "" })
 }
 
 // sessionBranch is the branch of the n-th session of a run of plan.

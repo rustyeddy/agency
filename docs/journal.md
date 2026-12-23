@@ -261,14 +261,18 @@ with no outcome (its process died, or the journal failed), `interrupted` or
 **Resume** verifies the approval, the origin and that the recorded commits are
 there and form one chain from the plan's base. It never uses, cleans or deletes
 an old worktree or branch: it makes a new worktree on `<branch>-r2`, `-r3` and
-so on, at the last committed round. A committed round without a result is
+so on, at the last committed round. There, every file that differs from the
+plan's base is given its committed bytes, whatever checkout converted it to, so
+that checks see what was committed; files unchanged from the base stay as
+checked out. A committed round without a result is
 checked and reviewed again; a round that was not committed is done again.
 Calls, cost and running time carry over. `MaxCalls`, `MaxUSD` and `Timeout` may
 be raised, never lowered; the two fix rounds are fixed. Time while a run was
 stopped does not count, and neither does the time between the last record and a
-crash. If the `agency` process is killed, a model call it had started can go on
-by itself until it finishes or times out. It still uses the plan, and a coder's
-edits go to the old worktree only.
+crash. The time it takes to check a run before going on counts; if it uses up
+what is left, nothing is written. If the `agency` process is killed, a model
+call it had started can go on by itself until it finishes or times out. It
+still uses the plan, and a coder's edits go to the old worktree only.
 
 **Abandon** appends the outcome `abandoned` and deletes nothing. Its report, and
 `Load`'s, list each session's worktree and branch and whether the path still
@@ -285,7 +289,9 @@ exists. Those worktrees may hold uncommitted edits.
 
 A revision is written to a synced temporary file and hard-linked into place,
 which fails rather than overwriting. The `revisions/` link makes revision IDs
-globally unique. Files are indented JSON, safe to read and diff but not to edit.
+globally unique. It is made first, so a process that died in between leaves a
+file under `revisions/` without its record: a leftover, which means nothing.
+Files are indented JSON, safe to read and diff but not to edit.
 `Open` refuses a `journal.json` whose version it does not understand.
 
 ## Limitations

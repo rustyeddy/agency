@@ -61,7 +61,9 @@ type entry struct{ mode, sha string }
 type startFile struct{ committed, checkedOut entry }
 
 // openTree must be called on a new worktree, before anything can write in it:
-// it records what checkout put there.
+// it records what checkout put there. If wt.Base is not base, as in a resumed
+// run, it first puts the committed bytes in place of those checkout made of the
+// files that differ from base (see restoreBytes).
 func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*tree, error) {
 	if author.Name == "" {
 		author.Name = "agency"
@@ -78,6 +80,11 @@ func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*
 	if err != nil {
 		return nil, err
 	}
+	if wt.Base != base {
+		if err := t.restoreBytes(ctx, files); err != nil {
+			return nil, err
+		}
+	}
 	for _, f := range files {
 		b := startFile{committed: f.entry}
 		if f.mode != gitlinkMode {
@@ -88,6 +95,77 @@ func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*
 		t.start[f.path] = b
 	}
 	return t, nil
+}
+
+// maxRestore is the largest file that restoreBytes writes. A variable for
+// tests.
+var maxRestore = 64 << 20
+
+// restoreBytes makes every file of files that differs from the plan's base hold
+// the raw bytes of its blob, as it did for the checks of the session that
+// committed it, whatever checkout converted it to. Symlinks and gitlinks, and
+// files unchanged from the base, are left as checked out. No symlink is
+// followed.
+func (t *tree) restoreBytes(ctx context.Context, files []file) error {
+	list, err := t.files(ctx, t.base)
+	if err != nil {
+		return err
+	}
+	base := map[string]entry{}
+	for _, f := range list {
+		base[f.path] = f.entry
+	}
+	for _, f := range files {
+		if f.mode == gitlinkMode || f.mode == symlinkMode || base[f.path] == f.entry {
+			continue
+		}
+		if err := t.restoreFile(ctx, f); err != nil {
+			return fmt.Errorf("put the committed bytes of %q in place: %w", f.path, err)
+		}
+	}
+	return nil
+}
+
+func (t *tree) restoreFile(ctx context.Context, f file) error {
+	now, err := t.onDisk(ctx, f.path, len(f.sha))
+	if err != nil || now == asCommitted(f.entry) {
+		return err
+	}
+	path := filepath.Join(t.wt.Path, filepath.FromSlash(f.path))
+	for dir := filepath.Dir(path); dir != filepath.Clean(t.wt.Path); dir = filepath.Dir(dir) {
+		if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory: %v", dir, err)
+		}
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("checkout did not make a regular file")
+	}
+	// cat-file converts nothing, and output cut at the limit is an error.
+	blob, err := t.git(ctx, nil, maxRestore, "cat-file", "blob", f.sha)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agency-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // It is gone once renamed.
+	_, werr := tmp.WriteString(blob)
+	merr := tmp.Chmod(fi.Mode().Perm())
+	if err := errors.Join(werr, merr, tmp.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	if now, err = t.onDisk(ctx, f.path, len(f.sha)); err == nil && now != asCommitted(f.entry) {
+		err = errors.New("the file does not hold the committed bytes or mode")
+	}
+	return err
 }
 
 // file is one entry of a commit's tree.
@@ -204,10 +282,12 @@ func (t *tree) intact(ctx context.Context, head string) error {
 // before comparing.
 //
 // A file whose mode and blob are those of the commit checked out must be as
-// checkout left it, which may legitimately be a conversion of the blob; if an
-// earlier commit changed it, it may also be exactly as committed. Every other
-// file must be exactly as committed, and there must be none where the checkout
-// had one that commit does not. Gitlinks are left to emptyGitlinks.
+// checkout left it; if an earlier commit changed it, it may also be exactly as
+// committed. What checkout left may legitimately be a conversion of the blob
+// only for a file unchanged from the plan's base: openTree put the committed
+// bytes in place of the others. Every other file must be exactly as committed,
+// and there must be none where the checkout had one that commit does not.
+// Gitlinks are left to emptyGitlinks.
 func (t *tree) sameBytes(ctx context.Context, commit string) error {
 	files, err := t.files(ctx, commit)
 	if err != nil {
