@@ -27,7 +27,7 @@ func fakePodman(t *testing.T, body string) (path, seen string) {
 if [ "$1" = info ]; then echo x >> '`+seen+`/infos'; echo '{"host":{"security":{"rootless":true}}}'; exit 0; fi
 printf '%s\n' "$@" > '`+seen+`'/"$1"
 [ "$1" = run ] || exit 0
-case "$*" in *"auth status --json") mv '`+seen+`/run' '`+seen+`/auth'; echo '`+planAuth+`'; exit 0;; esac
+case "$*" in *"auth status --json") mv '`+seen+`/run' '`+seen+`/auth'; `+authReply+`; exit 0;; esac
 cat > '`+seen+`/stdin'
 `+body), seen
 }
@@ -741,7 +741,7 @@ func TestClaudeCoderContainerKilledAndGone(t *testing.T) {
 kill) echo x > '`+killed+`'; echo no-such-container >&2; exit 125;;
 container) exit 1;;
 esac
-case "$*" in *"auth status --json") echo '`+planAuth+`'; exit 0;; esac
+case "$*" in *"auth status --json") `+authReply+`; exit 0;; esac
 `+planEvents+`exit 137`)
 	_, err := (&ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "T",
 		Getenv: func(string) string { return "v" }}).Code(context.Background(), dir, Plan{})

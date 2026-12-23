@@ -48,12 +48,16 @@ const (
 	planEvents = "echo '" + initEvent + "'\necho '" + rateEvent + "'\n"
 	resultLine = `echo '{"type":"result","subtype":"success","is_error":false,"result":"did it","total_cost_usd":0.25}'`
 	okEvent    = planEvents + resultLine
+	// authReply answers `auth status` as the CLI does: a setup token in the
+	// environment is another auth method than a stored login.
+	authReply = `if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo '{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}'; ` +
+		`else echo '` + planAuth + `'; fi`
 )
 
 // claudeScript is a claude that reports a subscription login and then does body.
 func claudeScript(t *testing.T, body string) string {
 	t.Helper()
-	return script(t, "if [ \"$1\" = auth ]; then echo '"+planAuth+"'; exit 0; fi\n"+body)
+	return script(t, "if [ \"$1\" = auth ]; then "+authReply+"; exit 0; fi\n"+body)
 }
 
 func TestClaudeCoderSuccess(t *testing.T) {

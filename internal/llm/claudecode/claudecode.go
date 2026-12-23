@@ -36,9 +36,14 @@ const (
 	outputLimit = 8 << 20
 	errExcerpt  = 400
 	authTimeout = 20 * time.Second
-	// subscriptionAuth is the `claude auth status` authMethod of a claude.ai
-	// subscription login.
+	// subscriptionAuth is the `claude auth status` authMethod of a stored
+	// claude.ai subscription login, and tokenAuth the one reported for a
+	// `claude setup-token` token (observed with Claude Code 2.1.357). Each is
+	// accepted only in its own mode. "oauth_token" alone does not prove a
+	// subscription: the run's apiKeySource and isUsingOverage still decide
+	// billing.
 	subscriptionAuth = "claude.ai"
+	tokenAuth        = "oauth_token"
 	// TokenVar is where the CLI reads a token made by `claude setup-token`.
 	TokenVar = "CLAUDE_CODE_OAUTH_TOKEN"
 	// defaultPermissionMode denies whatever was not allowed, without asking.
@@ -73,9 +78,9 @@ var EnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TM
 	"SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"}
 
 // subscriptionKeySource is the only init `apiKeySource` accepted: "none", no
-// API key at all, so the session runs on the stored login that `auth status`
-// confirmed as claude.ai. Observed on a real call with a Pro subscription
-// (Claude Code 2.1.353, 2026-12-20); a subscription does not report "oauth".
+// API key at all, so the session runs on the login that `auth status` confirmed
+// (the stored one, or the token of Agent.TokenEnv). Observed on a real call
+// with a Pro subscription (Claude Code 2.1.353, 2026-12-20); a subscription does not report "oauth".
 // Every other value (an API key such as ANTHROPIC_API_KEY, a helper, "oauth",
 // empty or unknown) is refused, as is a run with no init message.
 const subscriptionKeySource = "none"
@@ -139,9 +144,10 @@ type Agent struct {
 	Timeout time.Duration
 	// TokenEnv is the name (not the value) of a host variable holding a token
 	// made by `claude setup-token`, passed to the CLI as TokenVar. It changes
-	// no check: the call is still refused unless the CLI reports the same
-	// subscription login as without it. The CLI's output is judged as printed; the
-	// value, also as JSON escapes it, is then removed from the Response, the
+	// one check: `auth status` must report the auth method "oauth_token", not
+	// "claude.ai". The checks of the run itself are the same, and are what
+	// decide billing. The CLI's output is judged as printed;
+	// the value, also as JSON escapes it, is then removed from the Response, the
 	// errors of RunIn and the quota kept. Errors then carry no text of the CLI's
 	// stderr, of a launch or start failure or of a failed abort, only a fixed
 	// description. An error keeps only its text and which of this package's and
@@ -363,9 +369,9 @@ func (a *Agent) withStderr(err error, sec secret, stderr []byte) error {
 }
 
 // checkAuth asks the CLI, with the same environment and launcher as the call and
-// before every call, how it would authenticate: a subscription login, or
-// something that bills an API. It makes no model call and reads only three
-// fields of the answer.
+// before every call, how it would authenticate: the login this mode expects
+// (see tokenAuth), or something else, which is refused. It makes no model call
+// and reads only three fields of the answer.
 func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, env []string, sec secret) error {
 	res, rerr, aerr, lerr := a.exec(ctx, launch, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}}, sec)
@@ -399,9 +405,13 @@ func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, en
 	}
 	// Compared as printed, redacted only to be quoted: a token may be part of an
 	// expected value.
-	if !s.LoggedIn || s.AuthMethod != subscriptionAuth || s.Provider != "firstParty" {
-		return fail(fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, provider %q); refusing to run: %w",
-			sec.text(s.AuthMethod), sec.text(s.Provider), ErrAPIBilling))
+	want := subscriptionAuth
+	if a.TokenEnv != "" {
+		want = tokenAuth
+	}
+	if !s.LoggedIn || s.AuthMethod != want || s.Provider != "firstParty" {
+		return fail(fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, expected %q, provider %q); refusing to run: %w",
+			sec.text(s.AuthMethod), want, sec.text(s.Provider), ErrAPIBilling))
 	}
 	return nil
 }

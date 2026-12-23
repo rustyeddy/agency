@@ -70,6 +70,9 @@ func env(m map[string]string) func(string) string { return func(k string) string
 
 const planAuth = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"someone@example.com"}`
 
+// tokenPlanAuth is planAuth as reported for a setup token (Claude Code 2.1.357).
+const tokenPlanAuth = `{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}`
+
 // initPlan is a subscription session as observed on a real call (Claude Code
 // 2.1.353, Pro plan): apiKeySource "none", the read-only tools, and a
 // rate-limit event that says no extra usage was used.
@@ -639,7 +642,7 @@ func TestLaunchAbortsWhatDidNotEnd(t *testing.T) {
 func TestTokenEnv(t *testing.T) {
 	const value = "very-secret-token-value"
 	vars := map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": value}
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), initPlan+strings.Replace(resultOK, "hello", value, 1))
 	a := New(bin, "m", "", env(vars))
 	a.TokenEnv = "MY_TOKEN"
@@ -661,7 +664,7 @@ func TestTokenEnv(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 
-	// What a setup token reports has not been observed; another value is refused.
+	// Another auth method is refused, and is redacted where it is quoted.
 	write(t, filepath.Join(data, "auth.json"), `{"loggedIn":true,"authMethod":"`+value+`","apiProvider":"firstParty"}`)
 	if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, ErrAPIBilling) || strings.Contains(err.Error(), value) {
 		t.Errorf("err = %v", err)
@@ -787,7 +790,7 @@ const (
 
 func tokenAgent(t *testing.T, run string) (*Agent, string) {
 	t.Helper()
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), run)
 	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
 	a.TokenEnv = "MY_TOKEN"
@@ -1135,7 +1138,7 @@ func TestEveryFormOfTheTokenIsRedacted(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
 	write(t, out, all+"\n")
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
 	for _, stage := range []string{"auth", "-p"} {
 		for name, launch := range map[string]LaunchFunc{
@@ -1255,7 +1258,7 @@ func TestAuthStatusIsValidatedAsAWholeObject(t *testing.T) {
 func TestTheStreamIsJudgedBeforeItIsRedacted(t *testing.T) {
 	const token = "apiKeySource"
 	byCase := strings.Replace(initPlan, `"apiKeySource":"none"`, `"apiKeySource":"ANTHROPIC_API_KEY","APIKEYSOURCE":"none"`, 1)
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), byCase+strings.Replace(resultOK, "hello", token, 1))
 	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
 	a.TokenEnv = "MY_TOKEN"
@@ -1347,7 +1350,9 @@ func TestTokenModeErrorsCarryNoForeignText(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/%s/%s/strict=%v", stage, name, mode, strict), func(t *testing.T) {
 						a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
 						a.Strict, a.Launch = strict, launch
+						write(t, filepath.Join(data, "auth.json"), planAuth)
 						if mode == "token" {
+							write(t, filepath.Join(data, "auth.json"), tokenPlanAuth)
 							a.TokenEnv = "MY_TOKEN"
 						}
 						_, err := a.RunIn(context.Background(), dir, llm.Request{})
@@ -1412,13 +1417,92 @@ func TestExitStatusesOfAKilledContainer(t *testing.T) {
 }
 
 func TestATokenWithinAnExpectedAuthValueDoesNotRefuseTheLogin(t *testing.T) {
-	for _, token := range []string{"claude", "Party"} {
-		bin, data := fakeClaude(t, planAuth)
+	for _, token := range []string{"oauth", "Party"} {
+		bin, data := fakeClaude(t, tokenPlanAuth)
 		write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
 		a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
 		a.TokenEnv = "MY_TOKEN"
 		if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan {
 			t.Errorf("%s: res = %+v err = %v", token, res, err)
 		}
+	}
+}
+
+// Each mode accepts its own auth method and no other.
+func TestAuthMethodDependsOnTheMode(t *testing.T) {
+	for mode, want := range map[string]string{"stored login": "claude.ai", "token": "oauth_token"} {
+		for _, method := range []string{"claude.ai", "oauth_token", "api_key", ""} {
+			t.Run(mode+"/"+method, func(t *testing.T) {
+				bin, data := fakeClaude(t, `{"loggedIn":true,"authMethod":"`+method+`","apiProvider":"firstParty"}`)
+				write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+				a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
+				if mode == "token" {
+					a.TokenEnv = "MY_TOKEN"
+				}
+				res, err := a.Run(context.Background(), llm.Request{})
+				if method == want {
+					if err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
+						t.Fatalf("res = %+v err = %v", res, err)
+					}
+					return
+				}
+				if !errors.Is(err, ErrAPIBilling) || !strings.Contains(err.Error(), `expected "`+want+`"`) {
+					t.Fatalf("err = %v", err)
+				}
+				if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+					t.Error("the model call must not run")
+				}
+			})
+		}
+	}
+}
+
+func TestTokenModeStillRequiresALoginAndTheFirstPartyProvider(t *testing.T) {
+	for name, auth := range map[string]string{
+		"logged out":     strings.Replace(tokenPlanAuth, "true", "false", 1),
+		"other provider": strings.Replace(tokenPlanAuth, "firstParty", "bedrock", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, bin := tokenAgent(t, initPlan+resultOK)
+			data := t.TempDir()
+			write(t, filepath.Join(data, "auth.json"), auth)
+			a.Launch = func(_ string, args, e []string) (Command, error) {
+				if args[0] != "auth" {
+					t.Error("the model call must not run")
+					return Command{Path: bin, Args: args, Env: e}, nil
+				}
+				return Command{Path: "/bin/cat", Args: []string{filepath.Join(data, "auth.json")}, Env: e}, nil
+			}
+			_, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrAPIBilling) || !strings.Contains(err.Error(), `expected "oauth_token"`) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+// "oauth_token" does not prove a subscription: the run's evidence still decides.
+func TestTokenModeStillChecksTheRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		run  string
+		want error
+	}{
+		"api key source": {strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1), ErrAPIBilling},
+		"extra usage":    {strings.Replace(initPlan, `"isUsingOverage":false`, `"isUsingOverage":true`, 1), ErrExtraUsage},
+		"no rate event":  {initOnly, ErrExtraUsage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, tokenPlanAuth)
+			write(t, filepath.Join(data, "run.out"), tc.run+resultOK)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
+			a.TokenEnv = "MY_TOKEN"
+			res, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, tc.want) || res.Billing == llm.BillingPlan || res.Text != "" {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+			if _, serr := os.Stat(filepath.Join(data, "argv")); serr != nil {
+				t.Errorf("the model call did not run: %v", serr)
+			}
+		})
 	}
 }

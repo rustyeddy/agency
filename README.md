@@ -201,10 +201,13 @@ unaffected.
 **Plan billing is checked, not assumed.** Before every Claude Code call agency
 asks `claude auth status --json` (no model call; it keeps only `loggedIn`,
 `authMethod` and `apiProvider`; a nonzero exit or a timeout refuses the run) and refuses
-anything but a claude.ai subscription login, and it requires affirmative evidence in the run itself:
+anything but a logged-in first-party claude.ai subscription login (auth method `claude.ai`).
+When a `claude setup-token` token is used instead (`TokenEnv` in the Go API), only the auth
+method `oauth_token` is accepted; that alone does not prove a subscription. In both cases it
+requires affirmative evidence in the run itself:
 
 - the init message's `apiKeySource` must be exactly `none` (no API key; the session uses
-  the stored login that `auth status` confirmed). A real call on a Pro subscription
+  the login that `auth status` confirmed). A real call on a Pro subscription
   (Claude Code 2.1.353, 2026-12-20) reported `none`, not `oauth`. Any other value (an API
   key, a helper, `oauth`), or a missing or malformed init message, refuses the result;
 - a `rate_limit_event` must say `isUsingOverage: false`. A call that used extra usage
