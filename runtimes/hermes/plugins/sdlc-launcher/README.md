@@ -14,7 +14,7 @@ The runner verifies the issue and base, asks the pinned GPT Sol coordinator to
 identify the affected packages using the issue and tracked Go package inventory,
 and checks the selected packages against the issue's scope. If scope is unclear
 or exceeds the bounded work set, it stops before creating a worktree.
-For an eligible change, it uses tool-free Claude Code Sonnet 5.5 on Pro for the test and
+For an eligible change, it uses tool-free Claude Code Sonnet 5.6 on Pro for the test and
 fix. It creates a separate branch/worktree from the verified `main` SHA, builds
 the full Go module before and after editing, and requires the named regression
 to fail before the fix and pass afterward. It checks formatting and package

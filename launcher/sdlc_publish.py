@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 
-from sdlc_develop import JOB_NAME, OLDER_RUN, command, owned_worktree, registered, repository_checks
+from sdlc_develop import CLAUDE, JOB_NAME, OLDER_RUN, PREVIOUS_CLAUDE, command, owned_worktree, registered, repository_checks
 from sdlc_launch import LaunchError, resolve_target, sdlc_home
 
 SHA = re.compile(r'[a-f0-9]{40}')
@@ -215,7 +215,8 @@ def load_evidence(target):
     summary = r.get('review', r.get('summary', ''))
     first = summary.splitlines()[0] if isinstance(summary, str) and summary.strip() else ''
     verdict = 'NO BLOCKERS' if re.match(r'^(?:\*\*)?NO BLOCKERS(?:\*\*)?(?=\s|[.:—-]|$)', first) else 'UNVERIFIED'
-    if (r.get('developer_model') != 'claude-sonnet-5-5' or r.get('reviewer_model', r.get('model')) != 'gpt-6.2-sol'
+    # A finished, independently reviewed 5.5 candidate does not need to be rewritten.
+    if (r.get('developer_model') not in (CLAUDE, PREVIOUS_CLAUDE) or r.get('reviewer_model', r.get('model')) != 'gpt-6.2-sol'
             or not r.get('reviewer_session_id', r.get('session_id'))):
         raise LaunchError('The review record does not identify the expected developer and independent reviewer.')
     checks = r.get('checks')

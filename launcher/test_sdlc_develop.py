@@ -201,7 +201,8 @@ class RunChecksTests(unittest.TestCase):
         repos = parse_repos(json.dumps({'version': 1, 'repos': [
             {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/a'}]}))
         (self.evidence / 'checkpoint.json').write_text(json.dumps(
-            {'base': self.base, 'branch': 'b', 'checks': ['make check'], 'container': None}))
+            {'base': self.base, 'branch': 'b', 'checks': ['make check'], 'container': None,
+             'developer_model': d.CLAUDE}))
         target = SimpleNamespace(alias='example', number=5, url='u', checkout=self.repo)
         with patch('sdlc_develop.find_checkpoint', return_value=self.evidence), \
                 patch('sdlc_develop.validate_checkpoint', return_value=self.repo), \
@@ -411,20 +412,35 @@ class LegacyCheckpointTests(unittest.TestCase):
 
 
 class DeveloperCallTests(unittest.TestCase):
+    def test_resume_requires_a_checkpoint_recorded_on_the_current_model(self):
+        d.require_checkpoint_model({'developer_model': 'claude-sonnet-5-6'})
+        for checkpoint in ({}, {'developer_model': 'claude-sonnet-5-5'}):
+            with self.assertRaisesRegex(LaunchError, 'Resume with the original launcher'):
+                d.require_checkpoint_model(checkpoint)
+
     def test_developer_session_is_persisted_and_resumed_by_exact_id(self):
         session = 'fd6b7a1c-0000-4000-8000-000000000005'
         route = (['claude'], {}, Path('.'))
-        model = 'claude-sonnet-5-5'
+        model = 'claude-sonnet-5-6'
         rows = [{'type': 'system', 'subtype': 'init', 'model': model, 'tools': [], 'apiKeySource': 'none', 'session_id': session},
                 {'type': 'result', 'subtype': 'success', 'is_error': False, 'modelUsage': {model: {'provider': 'firstParty'}}, 'result': 'OK'}]
         with patch('sdlc_develop.command', return_value=SimpleNamespace(stderr='', stdout='\n'.join(map(json.dumps, rows)))) as invoke:
             for resume, flag in ((False, '--session-id'), (True, '--resume')):
                 self.assertEqual(d.developer_call(route, 'OK', session=session, resume=resume), 'OK')
                 args = invoke.call_args.args[0]
+                self.assertEqual(args[args.index('--model') + 1], model)
                 self.assertEqual(args[args.index(flag) + 1], session)
                 self.assertNotIn('--no-session-persistence', args)
             with self.assertRaisesRegex(LaunchError, 'did not prove'):
                 d.developer_call(route, 'OK', session='fd6b7a1c-0000-4000-8000-000000000006', resume=True)
+
+    def test_rejects_result_usage_from_previous_model(self):
+        rows = [{'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-5-6', 'tools': [], 'apiKeySource': 'none'},
+                {'type': 'result', 'subtype': 'success', 'is_error': False,
+                 'modelUsage': {'claude-sonnet-5-5': {'provider': 'firstParty'}}, 'result': 'OK'}]
+        with patch('sdlc_develop.command', return_value=SimpleNamespace(stderr='', stdout='\n'.join(map(json.dumps, rows)))):
+            with self.assertRaisesRegex(LaunchError, 'did not prove'):
+                d.developer_call((['claude'], {}, Path('.')), 'OK')
 
 
 if __name__ == '__main__':
