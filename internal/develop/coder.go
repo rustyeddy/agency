@@ -7,6 +7,21 @@ import (
 	"path/filepath"
 )
 
+// Task is what a Coder is asked to do.
+type Task struct {
+	Plan Plan // The approved plan; it is the same in every round.
+	// Feedback is nil for the first round. In a fix round it says what was wrong
+	// with the previous one. It is data: it does not change or widen the plan.
+	Feedback *Feedback
+}
+
+// Feedback is what a fix round is to address: the check that failed, or the
+// blocking findings of a review.
+type Feedback struct {
+	Checks   []CheckResult
+	Findings []Finding
+}
+
 // Result is what a Coder reports about its work.
 type Result struct {
 	Summary string
@@ -14,27 +29,30 @@ type Result struct {
 	// cost is unknown, which is not the same as zero. For ClaudeCoder on a
 	// subscription it is the CLI's notional figure, not an amount billed.
 	CostUSD *float64
+	// Billing is llm.BillingPlan for a call served by a subscription plan. Any
+	// other value, empty included, is treated as metered.
+	Billing string
 }
 
-// Coder implements a plan by changing files in the worktree at dir.
+// Coder implements a task by changing files in the worktree at dir.
 type Coder interface {
-	Code(ctx context.Context, dir string, plan Plan) (Result, error)
+	Code(ctx context.Context, dir string, task Task) (Result, error)
 }
 
 // FakeCoder is a Coder for tests. If Func is set it is the whole behavior.
 // Otherwise Files (relative path to content) are written inside the worktree
 // and Result and Err are returned.
 type FakeCoder struct {
-	Func   func(ctx context.Context, dir string, plan Plan) (Result, error)
+	Func   func(ctx context.Context, dir string, task Task) (Result, error)
 	Files  map[string]string
 	Result Result
 	Err    error
 }
 
 // Code implements Coder.
-func (f FakeCoder) Code(ctx context.Context, dir string, plan Plan) (Result, error) {
+func (f FakeCoder) Code(ctx context.Context, dir string, task Task) (Result, error) {
 	if f.Func != nil {
-		return f.Func(ctx, dir, plan)
+		return f.Func(ctx, dir, task)
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {

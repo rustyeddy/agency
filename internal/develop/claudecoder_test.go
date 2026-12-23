@@ -78,7 +78,7 @@ echo edited > made.txt
 	}
 	plan := planFor(strings.Repeat("a", 40))
 
-	got, err := (&ClaudeCoder{Host: true, Path: path, Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, plan)
+	got, err := (&ClaudeCoder{Host: true, Path: path, Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Task{Plan: plan})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" > '`+seen+`/token'
 `+okEvent)
 	env := map[string]string{"HOME": seen, "MY_TOKEN": "tok-value", "CLAUDE_CODE_OAUTH_TOKEN": "inherited"}
 	_, err := (&ClaudeCoder{Host: true, Path: path, TokenEnv: "MY_TOKEN",
-		Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Plan{})
+		Getenv: func(n string) string { return env[n] }}).Code(context.Background(), dir, Task{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" > '`+seen+`/token'
 func TestClaudeCoderUnknownCost(t *testing.T) {
 	_, dir := fakeWorktree(t)
 	path := claudeScript(t, planEvents+`echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'`)
-	got, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Plan{})
+	got, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Task{})
 	if err != nil || got.CostUSD != nil {
 		t.Fatalf("result = %+v, err = %v", got, err)
 	}
@@ -158,7 +158,7 @@ func TestClaudeCoderPassesAdapterErrorsThrough(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := (&ClaudeCoder{Host: true, Path: claudeScript(t, tt.body)}).Code(context.Background(), dir, Plan{})
+			got, err := (&ClaudeCoder{Host: true, Path: claudeScript(t, tt.body)}).Code(context.Background(), dir, Task{})
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("error = %v, want %v", err, tt.want)
 			}
@@ -171,7 +171,7 @@ func TestClaudeCoderPassesAdapterErrorsThrough(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "ran")
 		path := script(t, `[ "$1" = auth ] && { echo '{"loggedIn":true,"authMethod":"console","apiProvider":"firstParty"}'; exit 0; }
 touch '`+marker+`'`)
-		_, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Plan{})
+		_, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Task{})
 		if !errors.Is(err, claudecode.ErrAPIBilling) || !errors.Is(err, llm.ErrRefused) {
 			t.Fatalf("error = %v", err)
 		}
@@ -185,7 +185,7 @@ touch '`+marker+`'`)
 func TestClaudeCoderIsStrict(t *testing.T) {
 	_, dir := fakeWorktree(t)
 	path := claudeScript(t, okEvent+"\n"+resultLine+"\necho oops >&2")
-	_, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Plan{})
+	_, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Task{})
 	if err == nil || !strings.Contains(err.Error(), "2 result events") || !strings.Contains(err.Error(), "stderr: oops") {
 		t.Fatalf("error = %v", err)
 	}
@@ -195,7 +195,7 @@ func TestClaudeCoderTimeout(t *testing.T) {
 	_, dir := fakeWorktree(t)
 	path := claudeScript(t, planEvents+"sleep 5")
 	start := time.Now()
-	_, err := (&ClaudeCoder{Host: true, Path: path, Timeout: 500 * time.Millisecond}).Code(context.Background(), dir, Plan{})
+	_, err := (&ClaudeCoder{Host: true, Path: path, Timeout: 500 * time.Millisecond}).Code(context.Background(), dir, Task{})
 	if !errors.Is(err, proc.ErrTimeout) {
 		t.Fatalf("error = %v", err)
 	}
@@ -218,7 +218,7 @@ func TestClaudeCoderRemembersTheLimit(t *testing.T) {
 		`echo '{"type":"result","subtype":"success","is_error":true,"result":"You have hit your session limit"}'`)
 	coder := &ClaudeCoder{Host: true, Path: path}
 	for i := range 2 {
-		if _, err := coder.Code(context.Background(), dir, Plan{}); !errors.Is(err, llm.ErrQuota) {
+		if _, err := coder.Code(context.Background(), dir, Task{}); !errors.Is(err, llm.ErrQuota) {
 			t.Fatalf("call %d: error = %v", i+1, err)
 		}
 	}
@@ -240,7 +240,7 @@ func TestClaudeCoderConcurrentCalls(t *testing.T) {
 	for _, dir := range dirs {
 		wg.Go(func() {
 			for range 2 {
-				if _, err := coder.Code(context.Background(), dir, Plan{}); err != nil {
+				if _, err := coder.Code(context.Background(), dir, Task{}); err != nil {
 					t.Error(err)
 				}
 			}
@@ -266,7 +266,7 @@ func TestClaudeCoderOneCallPerWorktree(t *testing.T) {
 fi
 `+okEvent)}
 	code := func(dir string) error {
-		_, err := coder.Code(context.Background(), dir, Plan{})
+		_, err := coder.Code(context.Background(), dir, Task{})
 		return err
 	}
 	first := make(chan error)
@@ -302,7 +302,7 @@ func TestClaudeCoderRefusesDirectory(t *testing.T) {
 	dirs := refusedDirs(t)
 	dirs["file"] = path
 	for name, dir := range dirs {
-		if _, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Plan{}); err == nil {
+		if _, err := (&ClaudeCoder{Host: true, Path: path}).Code(context.Background(), dir, Task{}); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}

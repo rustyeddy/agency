@@ -36,6 +36,10 @@ type Check struct {
 // counts as failed. A check that itself exits 125 cannot be told apart.
 var ErrCheckNotRun = errors.New("podman failed, so the check may not have run")
 
+// errCheckNotStarted is wrapped by the error of a check whose process was never
+// started, such as one naming no executable.
+var errCheckNotStarted = errors.New("the check was not started")
+
 // CheckOptions says where RunChecks runs checks.
 type CheckOptions struct {
 	// Image is a local container image to run each check in; it is never
@@ -324,7 +328,7 @@ func (b *checkBox) command(name string, timeout time.Duration, argv []string) []
 // end.
 func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *CheckResult) error {
 	if len(c.Argv) == 0 {
-		return errors.New("check has no command")
+		return fmt.Errorf("%w: check has no command", errCheckNotStarted)
 	}
 	timeout := c.Timeout
 	if timeout == 0 {
@@ -335,16 +339,16 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 	var err error
 	if box == nil {
 		if exe, err = proc.LookPath(c.Argv[0], os.Getenv("PATH")); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCheckNotStarted, err)
 		}
 		args, env = c.Argv[1:], proc.Env(os.Getenv, []string{"PATH", "HOME"})
 	} else {
 		if name, err = containerName("agency-check-"); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCheckNotStarted, err)
 		}
 		exe, args, env = box.podman.path, box.command(name, timeout, c.Argv), box.podman.env
 		if err := box.podman.preStart(); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCheckNotStarted, err)
 		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
@@ -372,6 +376,8 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 		return errors.Join(ctx.Err(), killErr)
 	case tctx.Err() != nil && !exited:
 		return errors.Join(fmt.Errorf("%w after %s and was killed", proc.ErrTimeout, timeout), killErr)
+	case err != nil && cmd.ProcessState == nil:
+		return errors.Join(fmt.Errorf("%w: %w", errCheckNotStarted, err), killErr)
 	case errors.Is(err, exec.ErrWaitDelay):
 		held := "command left a process holding its output open; killed"
 		if killErr != nil {
