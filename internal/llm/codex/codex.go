@@ -18,6 +18,7 @@ import (
 
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/proc"
+	"github.com/rustyeddy/agency/internal/strictjson"
 )
 
 const (
@@ -38,6 +39,12 @@ type Agent struct {
 	Model string
 	Dir   string   // Working directory; empty means a fresh temporary directory per call.
 	Env   []string // KEY=value, already minimal (see EnvNames).
+	// ToolFree asks the CLI to run with no tools, and refuses the result of a
+	// run whose output shows anything but messages and reasoning (see
+	// ErrToolUse). Both halves have limits: the flags are the CLI's to honour,
+	// and the output is looked at after the call, when a tool has already run.
+	// It is off by default.
+	ToolFree bool
 
 	// Getenv reads the calling environment, only to find the session logs.
 	Getenv func(string) string
@@ -51,6 +58,20 @@ const chatGPTLogin = "Logged in using ChatGPT"
 // ErrAPIBilling is wrapped by the error of a call refused because Codex is not
 // affirmatively signed in with a ChatGPT plan, so it might bill an API account.
 var ErrAPIBilling = fmt.Errorf("codex is not confirmed to be signed in with a ChatGPT plan: %w", llm.ErrRefused)
+
+// ErrToolUse is wrapped by the error of a ToolFree call whose output shows
+// something other than messages and reasoning, or cannot be read in full.
+var ErrToolUse = fmt.Errorf("codex: the run was not confirmed to be tool-free: %w", llm.ErrRefused)
+
+// toolFeatures are the CLI features a ToolFree call disables.
+var toolFeatures = []string{"shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "browser_use",
+	"browser_use_external", "computer_use", "image_generation", "multi_agent", "view_image", "hooks", "goals",
+	"sleep_tool", "tool_suggest"}
+
+// codeModeOff starts the warning that codex-cli 0.179.0 prints as an "error" item
+// in every ToolFree run, because code_mode_host is disabled. It reports that a
+// tool is missing, not that one was used. No other error item is accepted.
+const codeModeOff = "Code Mode is unavailable because code-mode host is disabled."
 
 // checkLogin asks the CLI how it is signed in, with the minimal environment,
 // before every call: a login can change between calls, and each call is only
@@ -107,12 +128,33 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 	}
 	// The prompt goes on stdin ("-"), not argv: no length limit and not visible
 	// in the process list.
+	args := []string{"exec", "-m", a.Model, "-s", "read-only", "-c", `web_search="disabled"`, "-c", "sandbox_workspace_write.network_access=false", "--ephemeral", "--skip-git-repo-check",
+		"--ignore-user-config", "--ignore-rules", "--color", "never", "--json"}
+	if a.ToolFree {
+		args = append(args, "-c", `approval_policy="never"`, "--no-subagents")
+		for _, f := range toolFeatures {
+			args = append(args, "--disable", f)
+		}
+	}
 	res, runErr := proc.Run(ctx, proc.Spec{Path: a.Path, Dir: dir, Env: a.Env, Limit: outputLimit,
 		Stdin: req.Instructions + "\n\n" + req.Prompt,
-		Args: []string{"exec", "-m", a.Model, "-s", "read-only", "-c", `web_search="disabled"`, "-c", "sandbox_workspace_write.network_access=false", "--ephemeral", "--skip-git-repo-check",
-			"--ignore-user-config", "--ignore-rules", "--color", "never", "--json", "-C", dir, "-"}})
+		Args:  append(args, "-C", dir, "-")})
 	ev := parse(res.Stdout)
 	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage}
+	if a.ToolFree {
+		// Decided first: a refusal is terminal, whatever else the output says.
+		err := checkToolFree(res.Stdout)
+		if res.StdoutTruncated {
+			err = errors.New("the output was truncated")
+		}
+		if err != nil {
+			err = fmt.Errorf("%w: %w", ErrToolUse, err)
+			if runErr != nil {
+				err = fmt.Errorf("%w; %w", err, runErr)
+			}
+			return out, err
+		}
+	}
 	switch {
 	case ev.failure != "":
 		return out, classify(ev.failure)
@@ -128,6 +170,45 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 	}
 	out.Text = ev.text
 	return out, nil
+}
+
+// checkToolFree fails unless every non-empty line of out is a JSON object and
+// every item in them is a message, reasoning or the codeModeOff warning. It
+// quotes nothing of out.
+func checkToolFree(out []byte) error {
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if err := strictjson.CheckObject(line); err != nil {
+			return err
+		}
+		var e map[string]json.RawMessage
+		var typ string
+		if json.Unmarshal(line, &e) != nil || json.Unmarshal(e["type"], &typ) != nil {
+			return errors.New("an event has no type")
+		}
+		raw, ok := e["item"]
+		if !ok && !strings.HasPrefix(typ, "item.") {
+			continue
+		}
+		var item struct {
+			Type     string `json:"type"`
+			Message  string `json:"message"`
+			Severity string `json:"severity"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			return errors.New("an item could not be read")
+		}
+		if item.Type == "error" && item.Severity == "warning" && strings.HasPrefix(item.Message, codeModeOff) {
+			continue
+		}
+		if item.Type != "agent_message" && item.Type != "reasoning" {
+			return errors.New("the output has an item that is neither a message nor reasoning")
+		}
+	}
+	return nil
 }
 
 func classify(msg string) error {
