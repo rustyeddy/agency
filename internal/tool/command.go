@@ -106,8 +106,12 @@ type command struct {
 }
 
 func newCommand(spec *workflow.CommandSpec, lookup func(string) (string, bool), extraEnv []string) (*command, error) {
-	c := &command{spec: *spec, timeout: workflow.DefaultCommandTimeoutSeconds * time.Second, limit: workflow.DefaultMaxOutputBytes,
-		env: []string{"LC_ALL=C"}}
+	c := &command{
+		spec:    *spec,
+		timeout: workflow.DefaultCommandTimeoutSeconds * time.Second,
+		limit:   workflow.DefaultMaxOutputBytes,
+		env:     []string{"LC_ALL=C"},
+	}
 	if spec.TimeoutSeconds > 0 {
 		c.timeout = time.Duration(spec.TimeoutSeconds) * time.Second
 	}
@@ -119,7 +123,8 @@ func newCommand(spec *workflow.CommandSpec, lookup func(string) (string, bool), 
 		return nil, fmt.Errorf("executable %q: %w", spec.Executable, err)
 	}
 	if !filepath.IsAbs(c.path) {
-		return nil, fmt.Errorf("executable %q resolved to the relative path %q", spec.Executable, c.path)
+		return nil, fmt.Errorf("executable %q resolved to the relative path %q",
+			spec.Executable, c.path)
 	}
 	if fi, err := os.Stat(spec.WorkDir); err != nil || !fi.IsDir() {
 		return nil, fmt.Errorf("workdir %q is not a directory", spec.WorkDir)
