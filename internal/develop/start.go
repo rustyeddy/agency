@@ -1,0 +1,67 @@
+package develop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// Options configure Start.
+type Options struct {
+	Dir string // Where to create the worktree; see CreateWorktree.
+}
+
+// Run is the outcome of Start.
+type Run struct {
+	Worktree   Worktree
+	PlanDigest string
+	Result     Result
+}
+
+// branchFor names the branch of a plan: agency/issue-<N>-<first 12 hex digits
+// of the plan digest>. The same plan always gets the same name, so starting it
+// twice in one checkout fails instead of doing the work again.
+func branchFor(p Plan) string {
+	return fmt.Sprintf("agency/issue-%d-%s", p.Issue, p.Digest()[:12])
+}
+
+// Start has coder implement an approved plan in a new worktree of checkout.
+//
+// Nothing is written unless the approval verifies, the plan and worktree inputs
+// are valid, and the checkout's one origin URL names Plan.Repo on github.com.
+// If the coder fails, the worktree and branch are kept, and
+// the returned Run still describes them alongside the error. A Run with an
+// empty Worktree means no worktree was reported created.
+func Start(ctx context.Context, checkout string, plan Plan, approval Approval, coder Coder, opts Options) (Run, error) {
+	if err := Verify(plan, approval); err != nil {
+		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
+	}
+	if err := plan.validate(); err != nil {
+		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
+	}
+	if coder == nil {
+		return Run{}, errors.New("start: a coder is required")
+	}
+	branch := branchFor(plan)
+	root, sha, err := prepare(ctx, checkout, plan.Base, branch, opts.Dir)
+	if err != nil {
+		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
+	}
+	// An annotated tag's own SHA also resolves to a commit, but is not one.
+	if sha != plan.Base {
+		return Run{}, fmt.Errorf("start issue %d: plan base %s is not a commit SHA (it resolves to %s)", plan.Issue, plan.Base, sha)
+	}
+	if err := checkOrigin(ctx, root, plan.Repo); err != nil {
+		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
+	}
+	wt, err := CreateWorktree(ctx, checkout, plan.Base, branch, opts.Dir)
+	if err != nil {
+		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
+	}
+	run := Run{Worktree: wt, PlanDigest: approval.PlanDigest}
+	run.Result, err = coder.Code(ctx, wt.Path, plan)
+	if err != nil {
+		return run, fmt.Errorf("start issue %d: coder failed; worktree %s on branch %s is kept: %w", plan.Issue, wt.Path, wt.Branch, err)
+	}
+	return run, nil
+}
