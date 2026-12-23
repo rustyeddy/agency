@@ -28,7 +28,8 @@ from uuid import UUID, uuid4
 from sdlc_launch import (LaunchError, load_repos, lookup_repo, read_command, repos_path, resolve_target,
                          result_for, run_pinned_prompt, sdlc_home)
 
-CLAUDE = 'claude-sonnet-5-5'
+CLAUDE = 'claude-sonnet-5-6'
+PREVIOUS_CLAUDE = 'claude-sonnet-5-5'
 LIMIT = 160_000
 SETTINGS_FILE = '.agency.json'
 SETTINGS_VERSION = 1
@@ -320,7 +321,7 @@ def developer_call(route, prompt, *, session=None, resume=False, timeout=200):
             or done[0].get('is_error') is not False or set(done[0].get('modelUsage') or {}) != {CLAUDE}
             or done[0]['modelUsage'][CLAUDE].get('provider') not in ({'firstParty'} if auth_mode == 'oauth' else {'firstParty', 'api_key', 'env'})
             or (auth_mode == 'oauth' and re.search(r'auth conflict|credential override|ANTHROPIC_API_KEY', response.stderr, re.I))):
-        raise LaunchError('Claude Code did not prove exact tool-free Sonnet 5.5 with the configured authentication. Result discarded.')
+        raise LaunchError(f'Claude Code did not prove exact tool-free {CLAUDE} with the configured authentication. Result discarded.')
     answer = done[0].get('result')
     if not isinstance(answer, str) or not answer or len(answer.encode()) > LIMIT:
         raise LaunchError('Sonnet returned an empty or oversized result.')
@@ -536,6 +537,15 @@ OLDER_RUN = ('was made by an older launcher that recorded no repository checks; 
              'publish it. Finish it with a checkout of that launcher. Its worktree and record were left unchanged.')
 
 
+def require_checkpoint_model(cp):
+    if not isinstance(cp, dict):
+        raise LaunchError('The saved development checkpoint is invalid.')
+    # Older launchers implicitly pinned the previous model and did not write this field.
+    if cp.get('developer_model', PREVIOUS_CLAUDE) != CLAUDE:
+        raise LaunchError(f'The saved session was not pinned to {CLAUDE}. Resume with the original launcher; '
+                          'the worktree and record were left unchanged.')
+
+
 def made_by_older_launcher(checkpoint):
     """Earlier checkpoints name Go packages and a red test, and no worktree or check list."""
     try:
@@ -562,6 +572,13 @@ def list_resumable(repos=None):
     repos = load_repos() if repos is None else repos
     by_target = {}
     for alias, number, job in saved_checkpoints(repos):
+        try:
+            require_checkpoint_model(json.loads((job / 'checkpoint.json').read_text(encoding='utf-8')))
+        except LaunchError as exc:
+            print(f'Not resumable: {job}: {exc}')
+            continue
+        except (OSError, ValueError):
+            continue
         url = f'https://github.com/{repos[alias].repo}/issues/{number}'
         if url in by_target:
             by_target[url] = None  # Do not offer an ambiguous recovery.
@@ -606,6 +623,7 @@ def recover(target, req, repos, *, check_only=False):
         with (job / '.run.lock').open('a', encoding='utf-8') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             cp = json.loads((job / 'checkpoint.json').read_text(encoding='utf-8'))
+            require_checkpoint_model(cp)
             tree = validate_checkpoint(target, job, cp)
             if check_only:
                 return {'url': target.url, 'worktree': str(tree), 'branch': cp['branch'], 'base_sha': cp['base'],
@@ -697,7 +715,7 @@ def launch(value, *, resume=False, check_only=False, container=None, repos=None)
             cp = {'url': target.url, 'base': base, 'branch': branch, 'worktree': str(tree), 'plan': plan,
                   'read': read, 'write': write, 'instructions': instruction_paths, 'checks': checks,
                   'check_source': check_source, 'container': image, 'baseline_checks': baseline,
-                  'claude_session': str(uuid4())}
+                  'claude_session': str(uuid4()), 'developer_model': CLAUDE}
             record_checkpoint(job, cp)
             fresh = False
             result = implement_candidate(target, cp, job, tree, {'requirements': req, 'plan': plan}, source, route)

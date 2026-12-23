@@ -146,7 +146,7 @@ class LoadEvidenceTests(unittest.TestCase):
         self.target = SimpleNamespace(alias='example', number=73, checkout=self.checkout, repo='owner/example',
                                       url='https://github.com/owner/example/issues/73')
         self.result = {'url': self.target.url, 'branch': self.branch, 'worktree': str(self.tree), 'base_sha': self.base,
-                       'diff_sha256': 'd' * 64, 'summary': 'NO BLOCKERS', 'developer_model': 'claude-sonnet-5-5',
+                       'diff_sha256': 'd' * 64, 'summary': 'NO BLOCKERS', 'developer_model': 'claude-sonnet-5-6',
                        'model': 'gpt-6.2-sol', 'session_id': 'r1',
                        'checks': [{'command': 'npm test', 'exit_code': 0, 'log': 'candidate-check-1.log', 'base_sha': self.base}]}
 
@@ -159,6 +159,13 @@ class LoadEvidenceTests(unittest.TestCase):
         evidence = self.load()
         self.assertEqual((evidence.tree, evidence.job, evidence.verdict), (self.tree, self.job, 'NO BLOCKERS'))
         self.assertTrue(evidence.checks_passed)
+
+    def test_accepts_previously_reviewed_sonnet_5_5_but_not_an_unapproved_model(self):
+        self.result['developer_model'] = 'claude-sonnet-5-5'
+        self.assertTrue(self.load().checks_passed)
+        self.result['developer_model'] = 'sonnet'
+        with self.assertRaisesRegex(LaunchError, 'expected developer'):
+            self.load()
 
     def test_refuses_a_worktree_outside_the_workflow_location_or_missing_logs(self):
         self.result['worktree'] = str(self.checkout)

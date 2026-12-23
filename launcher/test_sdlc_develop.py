@@ -201,7 +201,8 @@ class RunChecksTests(unittest.TestCase):
         repos = parse_repos(json.dumps({'version': 1, 'repos': [
             {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/a'}]}))
         (self.evidence / 'checkpoint.json').write_text(json.dumps(
-            {'base': self.base, 'branch': 'b', 'checks': ['make check'], 'container': None}))
+            {'base': self.base, 'branch': 'b', 'checks': ['make check'], 'container': None,
+             'developer_model': d.CLAUDE}))
         target = SimpleNamespace(alias='example', number=5, url='u', checkout=self.repo)
         with patch('sdlc_develop.find_checkpoint', return_value=self.evidence), \
                 patch('sdlc_develop.validate_checkpoint', return_value=self.repo), \
@@ -410,21 +411,75 @@ class LegacyCheckpointTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.job.iterdir()), ['checkpoint.json', 'tree'])
 
 
+class OtherModelCheckpointTests(unittest.TestCase):
+    """A checkpoint recorded on a different model is not resumable and is left untouched."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict('os.environ', {'SDLC_HOME': tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.job = Path(tmp.name) / 'worktrees/example-5-abcdefabcdef'
+        (self.job / 'tree').mkdir(parents=True)
+        (self.job / 'tree/edit.txt').write_text('work in progress\n')
+        self.saved = json.dumps({'url': 'https://github.com/owner/example/issues/5', 'base': 'a' * 40,
+                                 'branch': 'sdlc/example-5-abcdefabcdef', 'checks': ['make check'],
+                                 'developer_model': 'claude-sonnet-5-5',
+                                 'claude_session': '00000000-0000-4000-8000-000000000001'})
+        (self.job / 'checkpoint.json').write_text(self.saved)
+        self.repos = parse_repos(json.dumps({'version': 1, 'repos': [
+            {'shortcut': 'example', 'github': 'owner/example', 'checkout': '/src/example'}]}))
+        self.target = SimpleNamespace(alias='example', number=5, url='https://github.com/owner/example/issues/5',
+                                      checkout=Path('/src/example'))
+
+    def test_is_not_listed_as_resumable(self):
+        with patch('sys.stdout', new_callable=StringIO) as out:
+            self.assertEqual(d.list_resumable(self.repos), {'items': []})
+        self.assertIn('Resume with the original launcher', out.getvalue())
+
+    def test_recovery_is_rejected_and_leaves_the_run_unchanged(self):
+        for check_only in (True, False):
+            with self.subTest(check_only=check_only), patch('sdlc_develop.claude_route') as route, \
+                    self.assertRaisesRegex(LaunchError, 'Resume with the original launcher'):
+                d.recover(self.target, {}, self.repos, check_only=check_only)
+            route.assert_not_called()
+        self.assertEqual((self.job / 'checkpoint.json').read_text(), self.saved)
+        self.assertEqual((self.job / 'tree/edit.txt').read_text(), 'work in progress\n')
+        self.assertFalse((self.job / 'result.json').exists())
+        self.assertEqual(sorted(p.name for p in self.job.iterdir()), ['.run.lock', 'checkpoint.json', 'tree'])
+
+
 class DeveloperCallTests(unittest.TestCase):
+    def test_resume_requires_a_checkpoint_recorded_on_the_current_model(self):
+        d.require_checkpoint_model({'developer_model': 'claude-sonnet-5-6'})
+        for checkpoint in ({}, {'developer_model': 'claude-sonnet-5-5'}):
+            with self.assertRaisesRegex(LaunchError, 'Resume with the original launcher'):
+                d.require_checkpoint_model(checkpoint)
+
     def test_developer_session_is_persisted_and_resumed_by_exact_id(self):
         session = 'fd6b7a1c-0000-4000-8000-000000000005'
         route = (['claude'], {}, Path('.'))
-        model = 'claude-sonnet-5-5'
+        model = 'claude-sonnet-5-6'
         rows = [{'type': 'system', 'subtype': 'init', 'model': model, 'tools': [], 'apiKeySource': 'none', 'session_id': session},
                 {'type': 'result', 'subtype': 'success', 'is_error': False, 'modelUsage': {model: {'provider': 'firstParty'}}, 'result': 'OK'}]
         with patch('sdlc_develop.command', return_value=SimpleNamespace(stderr='', stdout='\n'.join(map(json.dumps, rows)))) as invoke:
             for resume, flag in ((False, '--session-id'), (True, '--resume')):
                 self.assertEqual(d.developer_call(route, 'OK', session=session, resume=resume), 'OK')
                 args = invoke.call_args.args[0]
+                self.assertEqual(args[args.index('--model') + 1], model)
                 self.assertEqual(args[args.index(flag) + 1], session)
                 self.assertNotIn('--no-session-persistence', args)
             with self.assertRaisesRegex(LaunchError, 'did not prove'):
                 d.developer_call(route, 'OK', session='fd6b7a1c-0000-4000-8000-000000000006', resume=True)
+
+    def test_rejects_result_usage_from_previous_model(self):
+        rows = [{'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-5-6', 'tools': [], 'apiKeySource': 'none'},
+                {'type': 'result', 'subtype': 'success', 'is_error': False,
+                 'modelUsage': {'claude-sonnet-5-5': {'provider': 'firstParty'}}, 'result': 'OK'}]
+        with patch('sdlc_develop.command', return_value=SimpleNamespace(stderr='', stdout='\n'.join(map(json.dumps, rows)))):
+            with self.assertRaisesRegex(LaunchError, 'did not prove'):
+                d.developer_call((['claude'], {}, Path('.')), 'OK')
 
 
 if __name__ == '__main__':
