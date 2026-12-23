@@ -29,11 +29,11 @@ func inPodman(t *testing.T) (dir string, run func(argv ...string) (CheckResult, 
 		t.Skip("set AGENCY_PODMAN_TESTS=1 to run with real Podman")
 	}
 	_, dir = fakeWorktree(t)
-	cache := t.TempDir() // Not the operator's own check cache.
+	t.Setenv("XDG_CACHE_HOME", t.TempDir()) // Not the operator's own check cache.
 	return dir, func(argv ...string) (CheckResult, error) {
 		t.Helper()
 		got, err := RunChecks(context.Background(), dir, []Check{{Argv: argv}},
-			CheckOptions{Image: testImage, Timeout: 3 * time.Minute, GoCache: cache})
+			CheckOptions{Image: testImage, Timeout: 3 * time.Minute})
 		if len(got) != 1 {
 			t.Fatalf("results = %+v, err = %v", got, err)
 		}
@@ -46,6 +46,17 @@ func TestPodmanCheckRuns(t *testing.T) {
 	got, err := run("go", "version")
 	if err != nil || !strings.Contains(got.StdoutTail, "go1.25.1") {
 		t.Fatalf("result = %+v, err = %v", got, err)
+	}
+}
+
+func TestPodmanCheckHosts(t *testing.T) {
+	_, run := inPodman(t)
+	got, err := run("cat", "/etc/hosts")
+	if err != nil || got.StdoutTail != hostsFile {
+		t.Fatalf("result = %+v, err = %v", got, err)
+	}
+	if got, err = run("getent", "hosts", "localhost"); err != nil {
+		t.Fatalf("localhost: result = %+v, err = %v", got, err)
 	}
 }
 
@@ -118,7 +129,7 @@ func TestPodmanCheckTimeoutKillsContainer(t *testing.T) {
 	dir, _ := inPodman(t)
 	start := time.Now()
 	got, err := RunChecks(context.Background(), dir, []Check{check("sleep", "60")},
-		CheckOptions{Image: testImage, Timeout: 3 * time.Second, GoCache: t.TempDir()})
+		CheckOptions{Image: testImage, Timeout: 3 * time.Second})
 	if !errors.Is(err, proc.ErrTimeout) || len(got) != 1 {
 		t.Fatalf("results = %+v, err = %v", got, err)
 	}

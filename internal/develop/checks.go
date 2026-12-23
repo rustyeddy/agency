@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/proc"
@@ -47,9 +48,13 @@ type CheckOptions struct {
 	PodmanPath string
 	// GoCache is the host directory that keeps the Go build cache of
 	// containerized checks. Empty means agency/check-gocache under
-	// os.UserCacheDir. It is created with mode 0700 if missing. Host builds must
-	// never use it: a check can write anything there. A path that is, holds or
-	// is inside the host's GOCACHE is refused. Not used in Host mode.
+	// os.UserCacheDir, and it may only name that directory or one below it. It is
+	// created with mode 0700 if missing. Host builds must never use it: a check
+	// can write anything there. Refused are a path with a symlink at or below
+	// "agency" (or, if outside, one that is not lexically under the cache
+	// directory), a directory there that the operator does not own or that group
+	// or others can write to, and one that is, holds or is inside the host's
+	// GOCACHE. Not used in Host mode.
 	GoCache string
 }
 
@@ -78,7 +83,8 @@ type CheckResult struct {
 // after, so a check that moves it and moves it back is not detected.
 //
 // Unless opts.Host is set, each check runs in its own rootless Podman container
-// made from opts.Image and removed afterwards. It has no network, a read-only
+// (see "Podman" at ClaudeCoder for what is required of the host) made from
+// opts.Image and removed afterwards. It has no network, a read-only
 // root, a private /tmp (also its HOME), limits on processes, memory and CPU,
 // and none of the host's environment. Of the host's files it sees only these,
 // at their host paths:
@@ -92,6 +98,8 @@ type CheckResult struct {
 // and, not at its host path, a Go build cache kept for checks alone (see
 // CheckOptions.GoCache), writable, as the container's GOCACHE. The host's own
 // build cache is never mounted.
+//
+// Its /etc/hosts names only localhost.
 //
 // What this does not isolate. The kernel is shared with the host. Whatever a
 // check writes to the worktree stays, and host tools run there later may act on
@@ -158,7 +166,7 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 
 // checkBox is what every containerized check of one run shares.
 type checkBox struct {
-	podman string
+	podman podmanSetup
 	image  string
 	args   []string // Mounts, working directory and environment.
 }
@@ -167,7 +175,11 @@ func newCheckBox(ctx context.Context, dir string, opts CheckOptions) (*checkBox,
 	if err := checkImage(opts.Image); err != nil {
 		return nil, err
 	}
-	podman, err := lookPodman(opts.PodmanPath, os.Getenv("PATH"))
+	exe, err := lookPodman(opts.PodmanPath, os.Getenv("PATH"))
+	if err != nil {
+		return nil, err
+	}
+	podman, err := preparePodman(ctx, exe)
 	if err != nil {
 		return nil, err
 	}
@@ -222,25 +234,37 @@ func newCheckBox(ctx context.Context, dir string, opts CheckOptions) (*checkBox,
 }
 
 // checkGoCache returns the build cache directory for containerized checks, path
-// or the default, made if missing and with symlinks resolved. It refuses one
-// that overlaps hostCache, the host's GOCACHE.
+// or the default, made if missing. It must be the default or below it (see
+// privateDir), and not overlap hostCache, the host's GOCACHE.
 func checkGoCache(path, hostCache string) (string, error) {
-	if path == "" {
-		base, err := os.UserCacheDir()
-		if err != nil {
-			return "", fmt.Errorf("check build cache: %w", err)
-		}
-		path = filepath.Join(base, "agency", "check-gocache")
-	}
-	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("check build cache %q must be an absolute path", path)
-	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return "", fmt.Errorf("check build cache: %w", err)
-	}
-	real, err := filepath.EvalSymlinks(path)
+	base, err := os.UserCacheDir()
 	if err != nil {
 		return "", fmt.Errorf("check build cache: %w", err)
+	}
+	parts := []string{"agency", "check-gocache"}
+	root, err := privateDir(base, parts...)
+	if err != nil {
+		return "", fmt.Errorf("check build cache: %w", err)
+	}
+	real := root
+	if path != "" {
+		if !filepath.IsAbs(path) {
+			return "", fmt.Errorf("check build cache %q must be an absolute path", path)
+		}
+		// Under the root as configured, or as resolved.
+		rel, err := filepath.Rel(filepath.Join(base, parts[0], parts[1]), path)
+		if err != nil || !filepath.IsLocal(rel) {
+			rel, err = filepath.Rel(root, path)
+		}
+		if err != nil || !filepath.IsLocal(rel) {
+			return "", fmt.Errorf("check build cache %s is not under %s", path, root)
+		}
+		if rel != "." {
+			parts = append(parts, strings.Split(rel, string(filepath.Separator))...)
+			if real, err = privateDir(base, parts...); err != nil {
+				return "", fmt.Errorf("check build cache: %w", err)
+			}
+		}
 	}
 	if hostCache == "" {
 		return real, nil
@@ -251,7 +275,7 @@ func checkGoCache(path, hostCache string) (string, error) {
 	}
 	for _, pair := range [][2]string{{host, real}, {real, host}} {
 		if rel, err := filepath.Rel(pair[0], pair[1]); err == nil && filepath.IsLocal(rel) {
-			return "", fmt.Errorf("check build cache %s overlaps the host's GOCACHE %s", path, hostCache)
+			return "", fmt.Errorf("check build cache %s overlaps the host's GOCACHE %s", real, hostCache)
 		}
 	}
 	return real, nil
@@ -259,7 +283,7 @@ func checkGoCache(path, hostCache string) (string, error) {
 
 // command is the podman argument list that runs argv in the container name.
 func (b *checkBox) command(name string, timeout time.Duration, argv []string) []string {
-	args := append(podmanRun(name, timeout), "--network=none", "--tmpfs", "/tmp")
+	args := append(b.podman.run(name, timeout), "--network=none", "--tmpfs", "/tmp")
 	args = append(append(args, b.args...), b.image)
 	return append(args, argv...)
 }
@@ -287,7 +311,7 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 		if name, err = containerName("agency-check-"); err != nil {
 			return err
 		}
-		exe, args, env = box.podman, box.command(name, timeout, c.Argv), proc.Env(os.Getenv, podmanEnvNames)
+		exe, args, env = box.podman.path, box.command(name, timeout, c.Argv), box.podman.env
 	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -315,11 +339,17 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 	case tctx.Err() != nil && !exited:
 		return errors.Join(fmt.Errorf("%w after %s and was killed", proc.ErrTimeout, timeout), killErr)
 	case errors.Is(err, exec.ErrWaitDelay):
-		return errors.New("command left a process holding its output open; killed")
+		held := "command left a process holding its output open; killed"
+		if killErr != nil {
+			held = "command left a process holding its output open"
+		}
+		return errors.Join(errors.New(held), killErr)
 	case exited && cmd.ProcessState.Success() && errors.Is(err, context.DeadlineExceeded):
 		return nil // It finished just as the deadline passed.
+	case err != nil:
+		return errors.Join(err, killErr)
 	}
-	return err
+	return nil
 }
 
 // tail keeps the last checkTailLimit bytes written to it.

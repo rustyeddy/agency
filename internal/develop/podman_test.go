@@ -22,7 +22,9 @@ import (
 func fakePodman(t *testing.T, body string) (path, seen string) {
 	t.Helper()
 	seen = t.TempDir()
-	return script(t, `printf '%s\n' "$@" > '`+seen+`'/"$1"
+	return script(t, `env > '`+seen+`'/env-"$1"
+if [ "$1" = info ]; then echo x >> '`+seen+`/infos'; echo '{"host":{"security":{"rootless":true}}}'; exit 0; fi
+printf '%s\n' "$@" > '`+seen+`'/"$1"
 [ "$1" = run ] || exit 0
 case "$*" in *"auth status --json") mv '`+seen+`/run' '`+seen+`/auth'; echo '`+planAuth+`'; exit 0;; esac
 cat > '`+seen+`/stdin'
@@ -54,11 +56,26 @@ func assertArgs(t *testing.T, got, want []string) {
 	}
 }
 
+// agencyCache is where agency keeps its files under the current XDG_CACHE_HOME.
+func agencyCache(t *testing.T) string {
+	t.Helper()
+	base, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(realPath(t, base), "agency")
+}
+
 // runFlags is what every "podman run" starts with.
-func runFlags(seconds string) []string {
+func runFlags(t *testing.T, seconds string) []string {
+	t.Helper()
 	return []string{"run", "--rm", "--pull=never", "--name", "NAME", "--read-only", "--userns=keep-id",
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--http-proxy=false",
-		"--pids-limit=512", "--memory=4g", "--cpus=2", "--timeout=" + seconds}
+		"--pids-limit=512", "--memory=4g", "--cpus=2", "--timeout=" + seconds,
+		"--no-hosts", "-v", filepath.Join(agencyCache(t), "podman", "hosts") + ":/etc/hosts:ro"}
 }
 
 func realPath(t *testing.T, p string) string {
@@ -91,7 +108,7 @@ func TestRunChecksContainerArguments(t *testing.T) {
 	}
 	tree, common := realPath(t, dir), filepath.Join(realPath(t, checkout), ".git")
 	args, _ := recorded(t, seen, "agency-check-")
-	assertArgs(t, args, append(runFlags("630"), "--network=none", "--tmpfs", "/tmp",
+	assertArgs(t, args, append(runFlags(t, "630"), "--network=none", "--tmpfs", "/tmp",
 		"--workdir", tree, "-v", tree+":"+tree+":rw", "-v", tree+"/.git:"+tree+"/.git:ro",
 		"-v", common+":"+common+":ro", "-v", mod+":"+mod+":ro", "-v", dedicated+":/var/cache/agency/go-build:rw",
 		"--env", "HOME=/tmp", "--env", "GOPROXY=off", "--env", "GOTOOLCHAIN=local", "--env", "GOFLAGS=-mod=readonly",
@@ -110,25 +127,65 @@ func TestRunChecksContainerArguments(t *testing.T) {
 
 func TestRunChecksContainerGoCache(t *testing.T) {
 	_, dir := fakeWorktree(t)
-	parent := realPath(t, t.TempDir())
-	host := filepath.Join(parent, "host")
-	t.Setenv("GOCACHE", host) // Not made yet.
-	t.Setenv("GOMODCACHE", filepath.Join(parent, "none"))
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	root := filepath.Join(agencyCache(t), "check-gocache")
+	host := filepath.Join(root, "x", "host")
+	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "elsewhere"))
+	t.Setenv("GOMODCACHE", filepath.Join(root, "none"))
 	podman, seen := fakePodman(t, "")
 	run := func(cache string) error {
 		_, err := RunChecks(context.Background(), dir, []Check{check("true")},
 			CheckOptions{Image: "i", PodmanPath: podman, GoCache: cache})
 		return err
 	}
-	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(parent, link); err != nil {
+	if err := run(""); err != nil {
+		t.Fatalf("the default: %v", err)
+	}
+	if args := read(t, filepath.Join(seen, "run")); !strings.Contains(args, "\n"+root+":/var/cache/agency/go-build:rw\n") {
+		t.Errorf("the default is not mounted:\n%s", args)
+	}
+	if err := os.Remove(filepath.Join(seen, "run")); err != nil {
 		t.Fatal(err)
 	}
-	for name, cache := range map[string]string{"relative": "cache", "the host's": host,
-		"inside the host's": filepath.Join(host, "sub"), "holding the host's": parent, "a link holding it": link} {
-		if _, err := exec.LookPath("go"); err != nil && name != "relative" {
-			continue // Without go there is no host cache to compare with.
+
+	t.Setenv("GOCACHE", host)           // Not made yet.
+	private := realPath(t, t.TempDir()) // Like ~/.ssh.
+	mkdir := func(p string, mode os.FileMode) string {
+		t.Helper()
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
 		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	symlink := func(to, p string) string {
+		t.Helper()
+		if err := os.Symlink(to, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	open := mkdir(filepath.Join(root, "open"), 0o770)
+	file := filepath.Join(root, "file")
+	write(t, file, "", 0o600)
+	cases := map[string]string{
+		"relative":             "cache",
+		"outside the root":     private,
+		"dot-dot out":          root + "/../../x",
+		"a link out":           symlink(private, filepath.Join(root, "out")),
+		"below a link out":     filepath.Join(root, "out", "sub"),
+		"a link inside":        symlink(mkdir(filepath.Join(root, "real"), 0o700), filepath.Join(root, "in")),
+		"a link from outside":  symlink(root, filepath.Join(t.TempDir(), "alias")),
+		"group writable":       open,
+		"below group writable": filepath.Join(open, "sub"),
+		"not a directory":      file,
+	}
+	if _, err := exec.LookPath("go"); err == nil { // Else there is no host cache.
+		cases["the host's"], cases["inside the host's"], cases["holding the host's"] = host, filepath.Join(host, "sub"), filepath.Dir(host)
+	}
+	for name, cache := range cases {
 		if err := run(cache); err == nil {
 			t.Errorf("%s: no error", name)
 		}
@@ -136,12 +193,24 @@ func TestRunChecksContainerGoCache(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(seen, "run")); err == nil {
 		t.Fatal("podman ran with a refused cache")
 	}
-	mine := filepath.Join(realPath(t, t.TempDir()), "mine")
+	if entries, err := os.ReadDir(private); err != nil || len(entries) != 0 {
+		t.Errorf("something was made outside the root: %v, %v", entries, err)
+	}
+	mine := filepath.Join(root, "mine")
 	if err := run(mine); err != nil {
 		t.Fatal(err)
 	}
 	if args := read(t, filepath.Join(seen, "run")); !strings.Contains(args, "\n"+mine+":/var/cache/agency/go-build:rw\n") {
 		t.Errorf("the override is not mounted:\n%s", args)
+	}
+
+	// The root itself may not be a link.
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	symlink(private, root)
+	if err := run(""); err == nil {
+		t.Error("a link as the root: no error")
 	}
 }
 
@@ -244,7 +313,7 @@ func TestClaudeCoderContainerArguments(t *testing.T) {
 	}
 	tree := realPath(t, dir)
 	args, _ := recorded(t, seen, "agency-coder-")
-	assertArgs(t, args, append(runFlags("1830"), "-i", "--tmpfs", "/tmp",
+	assertArgs(t, args, append(runFlags(t, "1830"), "-i", "--tmpfs", "/tmp",
 		"--tmpfs", "/home/agency:rw,mode=1777", "--tmpfs", "/home/agency/.claude:rw,mode=1777",
 		"--workdir", tree, "-v", tree+":"+tree+":rw", "-v", tree+"/.git:"+tree+"/.git:ro",
 		"-v", binary+":/usr/local/bin/claude:ro",
@@ -313,7 +382,7 @@ func TestClaudeCoderContainerToken(t *testing.T) {
 	}
 	tree := realPath(t, dir)
 	args, _ := recorded(t, seen, "agency-coder-")
-	assertArgs(t, args, append(runFlags("1830"), "-i", "--tmpfs", "/tmp",
+	assertArgs(t, args, append(runFlags(t, "1830"), "-i", "--tmpfs", "/tmp",
 		"--tmpfs", "/home/agency:rw,mode=1777", "--tmpfs", "/home/agency/.claude:rw,mode=1777",
 		"--workdir", tree, "-v", tree+":"+tree+":rw", "-v", tree+"/.git:"+tree+"/.git:ro",
 		"-v", binary+":/usr/local/bin/claude:ro",
@@ -359,5 +428,111 @@ func TestClaudeCoderContainerTimeout(t *testing.T) {
 	_, name := recorded(t, seen, "agency-coder-")
 	if k := read(t, filepath.Join(seen, "kill")); k != "kill\n"+name+"\n" {
 		t.Errorf("kill = %q, want the container %s", k, name)
+	}
+}
+
+func TestPodmanMustBeRootless(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	_, claude, _ := fakeLogin(t)
+	for _, info := range []string{`echo '{"host":{"security":{"rootless":false}}}'`, `echo '{}'`, `echo nonsense`, `exit 1`} {
+		ran := filepath.Join(t.TempDir(), "ran")
+		podman := script(t, `[ "$1" = info ] && { `+info+`; exit; }
+touch '`+ran+`'`)
+		if _, err := RunChecks(context.Background(), dir, []Check{check("true")}, CheckOptions{Image: "i", PodmanPath: podman}); err == nil {
+			t.Errorf("%s: checks ran", info)
+		}
+		coder := &ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "T", Getenv: func(string) string { return "v" }}
+		if _, err := coder.Code(context.Background(), dir, Plan{}); err == nil || !strings.Contains(err.Error(), "podman") {
+			t.Errorf("%s: coder: %v", info, err)
+		}
+		if _, err := os.Lstat(ran); err == nil {
+			t.Errorf("%s: a container was run", info)
+		}
+	}
+}
+
+func TestPodmanEnvironment(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	home, claude, _ := fakeLogin(t)
+	t.Setenv("CONTAINERS_CONF", "/theirs")
+	t.Setenv("CONTAINERS_CONF_OVERRIDE", "/theirs-too")
+	podman, seen := fakePodman(t, okEvent)
+	if _, err := (&ClaudeCoder{Path: claude, PodmanPath: podman,
+		Getenv: func(n string) string { return map[string]string{"HOME": home}[n] }}).Code(context.Background(), dir, Plan{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunChecks(context.Background(), dir, []Check{check("true")}, CheckOptions{Image: "i", PodmanPath: podman}); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(agencyCache(t), "podman", "containers.conf")
+	for _, call := range []string{"info", "run"} {
+		env := "\n" + read(t, filepath.Join(seen, "env-"+call))
+		if !strings.Contains(env, "\nCONTAINERS_CONF="+conf+"\n") || strings.Contains(env, "CONTAINERS_CONF_OVERRIDE") {
+			t.Errorf("%s environment:%s", call, env)
+		}
+	}
+	if c := read(t, conf); !strings.Contains(c, "volumes = []") || !strings.Contains(c, "mounts = []") || !strings.Contains(c, "env = []") {
+		t.Errorf("containers.conf:\n%s", c)
+	}
+	// Asked once for the executable.
+	if n := read(t, filepath.Join(seen, "infos")); n != "x\n" {
+		t.Errorf("podman info ran %q", n)
+	}
+}
+
+func TestPodmanMountsConfIsRefused(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	_, claude, _ := fakeLogin(t)
+	mounts := filepath.Join(t.TempDir(), "mounts.conf")
+	saved := mountsConfFiles
+	t.Cleanup(func() { mountsConfFiles = saved })
+	mountsConfFiles = func() []string { return []string{filepath.Join(t.TempDir(), "absent"), mounts} }
+	write(t, mounts, "", 0o600)
+	podman, seen := fakePodman(t, "")
+	run := func() error {
+		_, err := RunChecks(context.Background(), dir, []Check{check("true")}, CheckOptions{Image: "i", PodmanPath: podman})
+		return err
+	}
+	if err := run(); err != nil {
+		t.Fatalf("an empty file: %v", err)
+	}
+	if err := os.Remove(filepath.Join(seen, "run")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, mounts, "/etc:/leak\n", 0o600)
+	// Refused although this executable was already found rootless.
+	if err := run(); err == nil || !strings.Contains(err.Error(), mounts) {
+		t.Errorf("checks: %v", err)
+	}
+	coder := &ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "T", Getenv: func(string) string { return "v" }}
+	if _, err := coder.Code(context.Background(), dir, Plan{}); err == nil || !strings.Contains(err.Error(), mounts) {
+		t.Errorf("coder: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(seen, "run")); err == nil {
+		t.Error("a container was run")
+	}
+}
+
+func TestMountsConfFiles(t *testing.T) {
+	t.Setenv("HOME", "/h")
+	want := []string{"/etc/containers/mounts.conf", "/usr/share/containers/mounts.conf", "/h/.config/containers/mounts.conf"}
+	if got := realMountsConfFiles(); !slices.Equal(got, want) {
+		t.Errorf("files = %q", got)
+	}
+}
+
+// A failed kill is reported however the check ended.
+func TestRunChecksReportsAFailedKill(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	for name, body := range map[string]string{"output held open": "sleep 30 & exit 0", "killed by a signal": "kill -9 $$"} {
+		t.Run(name, func(t *testing.T) {
+			podman := script(t, `[ "$1" = info ] && { echo '{"host":{"security":{"rootless":true}}}'; exit 0; }
+[ "$1" = kill ] && { echo no-such-thing >&2; exit 1; }
+`+body)
+			got, err := RunChecks(context.Background(), dir, []Check{check("x")}, CheckOptions{Image: "i", PodmanPath: podman})
+			if err == nil || len(got) != 1 || !strings.Contains(got[0].Err, "podman kill") || !strings.Contains(got[0].Err, "no-such-thing") {
+				t.Fatalf("results = %+v, err = %v", got, err)
+			}
+		})
 	}
 }

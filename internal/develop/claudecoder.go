@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,8 +37,9 @@ const claudePermissionMode = "acceptEdits"
 //
 // Unless Host is set, the CLI runs in a rootless Podman container that is
 // removed afterwards, with a read-only root, temporary /tmp and HOME, limits on
-// processes, memory and CPU, and none of the host's environment. Of the host's
-// files it sees only:
+// processes, memory and CPU, and none of the host's environment. Its /etc/hosts
+// is one agency writes (see Podman below). Of the host's files it sees only,
+// besides that:
 //
 //   - the worktree, at its host path, writable except its .git file (the git
 //     directory that file names is not mounted);
@@ -59,8 +61,10 @@ const claudePermissionMode = "acceptEdits"
 // exists.
 //
 // Without TokenEnv the operator's credentials file is mounted read-write, as a
-// fallback with two risks:
+// fallback with three risks:
 //
+//   - it is the host's own file: the coder can change, truncate or corrupt it,
+//     and the change stays after the run;
 //   - the file also holds the OAuth tokens of MCP servers, all of which are
 //     thereby exposed to the coder;
 //   - a single-file mount cannot be renamed over, so a token refresh written by
@@ -68,6 +72,24 @@ const claudePermissionMode = "acceptEdits"
 //     (a refresh can invalidate the token the host still holds). Likewise a
 //     host process that replaces the file during a run is not seen by the
 //     container.
+//
+// # Podman
+//
+// Containers, for the coder and for checks, are run only by a podman whose
+// "podman info" says it is rootless (asked once per executable and process).
+// podman gets CONTAINERS_CONF naming a minimal file that agency writes under
+// os.UserCacheDir, in agency/podman, so no other containers.conf is read (the
+// operator's engine settings there do not apply either), never
+// CONTAINERS_CONF_OVERRIDE, and --no-hosts with a hosts file of agency's own.
+//
+// Prerequisite: /etc/containers/mounts.conf, /usr/share/containers/mounts.conf
+// and ~/.config/containers/mounts.conf must be absent or empty. Podman (4.9.3)
+// mounts what they list whatever containers.conf says, so a run is refused
+// otherwise. That is looked at before the run, not while it starts.
+//
+// What remains assumed: the podman, its OCI runtime and helpers, the image, the
+// system's seccomp profile and the operator's storage.conf are trusted and add
+// nothing to a container.
 //
 // What this does not isolate. The kernel is shared with the host. The container
 // has ordinary outbound network access, to anything and not only Anthropic.
@@ -98,9 +120,13 @@ const claudePermissionMode = "acceptEdits"
 // first Code. It builds one claudecode.Agent on first use and keeps it, so what
 // a call learns about the plan's quota applies to later calls: once a call
 // reports the limit reached, Code fails with llm.ErrQuota, without starting the
-// CLI, until the reported reset. This is in memory only. Code is safe to call
-// concurrently, though calls already running when the limit is reported are not
-// stopped.
+// CLI, until the reported reset. This is in memory only. A call finishing after
+// another reported a later reset does not shorten or clear it.
+//
+// Code is safe to call concurrently on different worktrees, though calls already
+// running when the limit is reported are not stopped. A second call on a
+// worktree while one is running fails at once. That holds for one ClaudeCoder;
+// others, and other processes, are the caller's to keep apart.
 type ClaudeCoder struct {
 	Path    string              // The claude executable; empty means "claude" on PATH.
 	Model   string              // Empty means claude-sonnet-5-6.
@@ -121,14 +147,17 @@ type ClaudeCoder struct {
 	TokenEnv string
 
 	mu    sync.Mutex
-	built *claudeAdapter // Set by the first successful adapter call.
+	built *claudeAdapter  // Set by the first successful adapter call.
+	busy  map[string]bool // Worktrees, symlinks resolved, with a call running.
 }
 
 // claudeAdapter is what a ClaudeCoder keeps between calls.
 type claudeAdapter struct {
 	agent *claudecode.Agent
-	// launch is nil on the host.
-	launch claudecode.LaunchFunc
+	// podman and exe are unused, and podman empty, on the host.
+	podman, exe string
+	getenv      func(string) string
+	timeout     time.Duration
 }
 
 var _ Coder = (*ClaudeCoder)(nil)
@@ -141,6 +170,11 @@ func (c *ClaudeCoder) Code(ctx context.Context, dir string, plan Plan) (Result, 
 	if err := requireWorktree(ctx, dir); err != nil {
 		return Result{}, fmt.Errorf("claude coder: %w", err)
 	}
+	release, err := c.claim(dir)
+	if err != nil {
+		return Result{}, fmt.Errorf("claude coder: %w", err)
+	}
+	defer release()
 	a, err := c.adapter()
 	if err != nil {
 		return Result{}, fmt.Errorf("claude coder: %w", err)
@@ -150,8 +184,12 @@ func (c *ClaudeCoder) Code(ctx context.Context, dir string, plan Plan) (Result, 
 		return Result{}, fmt.Errorf("claude coder: %w: an earlier call reported it, and it has not reset", llm.ErrQuota)
 	}
 	var opts []claudecode.RunOption
-	if a.launch != nil {
-		opts = append(opts, claudecode.WithLaunch(a.launch))
+	if a.podman != "" {
+		podman, err := preparePodman(ctx, a.podman)
+		if err != nil {
+			return Result{}, fmt.Errorf("claude coder: %w", err)
+		}
+		opts = append(opts, claudecode.WithLaunch(c.launch(podman, a.exe, a.getenv, a.timeout)))
 	}
 	res, err := a.agent.RunIn(ctx, dir, coderRequest(plan), opts...)
 	out := Result{Summary: res.Text, CostUSD: res.Usage.NotionalCost}
@@ -159,6 +197,28 @@ func (c *ClaudeCoder) Code(ctx context.Context, dir string, plan Plan) (Result, 
 		return out, fmt.Errorf("claude coder: %w", err)
 	}
 	return out, nil
+}
+
+// claim marks the worktree at dir as in use until release is called.
+func (c *ClaudeCoder) claim(dir string) (release func(), err error) {
+	tree, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("worktree directory: %w", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.busy[tree] {
+		return nil, fmt.Errorf("another call is already working in %s", tree)
+	}
+	if c.busy == nil {
+		c.busy = map[string]bool{}
+	}
+	c.busy[tree] = true
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.busy, tree)
+	}, nil
 }
 
 // adapter is the Claude Code adapter configured for coding, built on first use.
@@ -189,32 +249,32 @@ func (c *ClaudeCoder) adapter() (*claudeAdapter, error) {
 	agent := claudecode.New(exe, model, "", getenv)
 	agent.Tools, agent.PermissionMode = claudeTools, claudePermissionMode
 	agent.Timeout, agent.TokenEnv, agent.Strict = timeout, c.TokenEnv, true
-	built := &claudeAdapter{agent: agent}
+	built := &claudeAdapter{agent: agent, exe: exe, getenv: getenv, timeout: timeout}
 	if !c.Host {
 		podman, err := lookPodman(c.PodmanPath, os.Getenv("PATH"))
 		if err != nil {
 			return nil, err
 		}
-		built.launch = c.launch(podman, exe, getenv, timeout)
+		built.podman = podman
 	}
 	c.built = built
 	return built, nil
 }
 
 // launch runs each CLI invocation, `auth status` included, in a new container.
-func (c *ClaudeCoder) launch(podman, exe string, getenv func(string) string, timeout time.Duration) claudecode.LaunchFunc {
+func (c *ClaudeCoder) launch(podman podmanSetup, exe string, getenv func(string) string, timeout time.Duration) claudecode.LaunchFunc {
 	return func(dir string, args, env []string) (claudecode.Command, error) {
 		name, err := containerName("agency-coder-")
 		if err != nil {
 			return claudecode.Command{}, err
 		}
-		boxArgs, err := c.containerArgs(name, dir, exe, getenv, timeout, args)
+		boxArgs, err := c.containerArgs(podman.run(name, timeout), dir, exe, getenv, args)
 		if err != nil {
 			return claudecode.Command{}, err
 		}
 		// Of the CLI's host environment only the token goes on: podman copies it
 		// into the container by name.
-		podmanEnv := proc.Env(os.Getenv, podmanEnvNames)
+		podmanEnv := slices.Clone(podman.env)
 		if c.TokenEnv != "" {
 			for _, v := range env {
 				if strings.HasPrefix(v, claudecode.TokenVar+"=") {
@@ -222,14 +282,14 @@ func (c *ClaudeCoder) launch(podman, exe string, getenv func(string) string, tim
 				}
 			}
 		}
-		return claudecode.Command{Path: podman, Args: boxArgs, Env: podmanEnv,
+		return claudecode.Command{Path: podman.path, Args: boxArgs, Env: podmanEnv,
 			Abort: func(ctx context.Context) error { return killContainer(ctx, podman, name) }}, nil
 	}
 }
 
 // containerArgs is the podman argument list that runs the claude executable at
 // exe, with args, on the worktree at dir.
-func (c *ClaudeCoder) containerArgs(name, dir, exe string, getenv func(string) string, timeout time.Duration, args []string) ([]string, error) {
+func (c *ClaudeCoder) containerArgs(run []string, dir, exe string, getenv func(string) string, args []string) ([]string, error) {
 	image := c.Image
 	if image == "" {
 		image = defaultCoderImage
@@ -267,7 +327,7 @@ func (c *ClaudeCoder) containerArgs(name, dir, exe string, getenv func(string) s
 	// only this container's one user can reach them. The second is for the CLI's
 	// configuration; a directory made only to hold the credentials file would
 	// not be writable.
-	out := append(podmanRun(name, timeout), "-i", "--tmpfs", "/tmp",
+	out := append(run, "-i", "--tmpfs", "/tmp",
 		"--tmpfs", boxHome+":rw,mode=1777", "--tmpfs", boxConfig+":rw,mode=1777")
 	out = append(append(out, mounts...), "-v", binaryMount)
 	out = append(append(out, login...), "--env", "HOME="+boxHome, "--env", "CLAUDE_CONFIG_DIR="+boxConfig, image, boxClaude)

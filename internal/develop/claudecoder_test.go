@@ -222,14 +222,17 @@ func TestClaudeCoderRemembersTheLimit(t *testing.T) {
 	}
 }
 
-// Run with -race: concurrent calls share the adapter.
+// Run with -race: concurrent calls, each in its own worktree, share the adapter.
 func TestClaudeCoderConcurrentCalls(t *testing.T) {
-	_, dir := fakeWorktree(t)
+	dirs := make([]string, 8)
+	for i := range dirs {
+		_, dirs[i] = fakeWorktree(t)
+	}
 	windows := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false,` +
 		`"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":99999999999,"status":"allowed"}}}}`
 	coder := &ClaudeCoder{Host: true, Path: claudeScript(t, "echo '"+initEvent+"'\necho '"+windows+"'\n"+resultLine)}
 	var wg sync.WaitGroup
-	for range 8 {
+	for _, dir := range dirs {
 		wg.Go(func() {
 			for range 2 {
 				if _, err := coder.Code(context.Background(), dir, Plan{}); err != nil {
@@ -239,6 +242,53 @@ func TestClaudeCoderConcurrentCalls(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// A worktree takes one call at a time, by whatever path it is named; others and
+// later calls are not affected.
+func TestClaudeCoderOneCallPerWorktree(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	_, other := fakeWorktree(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	flags := t.TempDir()
+	started, finish := filepath.Join(flags, "started"), filepath.Join(flags, "finish")
+	coder := &ClaudeCoder{Host: true, Path: claudeScript(t, `if [ ! -e '`+started+`' ]; then
+  touch '`+started+`'
+  while [ ! -e '`+finish+`' ]; do sleep 0.05; done
+fi
+`+okEvent)}
+	code := func(dir string) error {
+		_, err := coder.Code(context.Background(), dir, Plan{})
+		return err
+	}
+	first := make(chan error)
+	go func() { first <- code(dir) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first call did not start")
+		}
+	}
+	for _, d := range []string{dir, link} {
+		if err := code(d); err == nil || !strings.Contains(err.Error(), "already working") {
+			t.Errorf("%s: err = %v", d, err)
+		}
+	}
+	if err := code(other); err != nil {
+		t.Errorf("another worktree: %v", err)
+	}
+	write(t, finish, "", 0o600)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := code(dir); err != nil {
+		t.Errorf("afterwards: %v", err)
+	}
 }
 
 func TestClaudeCoderRefusesDirectory(t *testing.T) {

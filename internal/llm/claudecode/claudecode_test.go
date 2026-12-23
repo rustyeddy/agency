@@ -5,6 +5,7 @@ package claudecode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -692,22 +693,26 @@ func TestCostKnownAndUnknown(t *testing.T) {
 func TestStrictResultCheck(t *testing.T) {
 	const ok = `"type":"result","subtype":"success","is_error":false`
 	for name, tc := range map[string]struct{ run, want string }{
-		"two results":           {resultOK + resultOK, "2 result events"},
-		"error then success":    {`{"type":"result","subtype":"error_max_turns","is_error":true}` + "\n" + resultOK, "2 result events"},
-		"is_error result":       {`{"type":"result","subtype":"success","is_error":true,"result":"gave up"}`, "gave up"},
-		"error subtype":         {`{"type":"result","subtype":"error_max_turns"}`, "error_max_turns"},
-		"no result":             {"", "without a result"},
-		"is_error absent":       {`{"type":"result","subtype":"success","result":"x"}`, "no is_error"},
-		"is_error null":         {`{"type":"result","subtype":"success","is_error":null}`, "no is_error"},
-		"is_error not a bool":   {`{"type":"result","subtype":"success","is_error":"no"}`, "bad is_error"},
-		"subtype absent":        {`{"type":"result","is_error":false,"result":"x"}`, "claude code: x"},
-		"result not a string":   {`{` + ok + `,"result":7}`, "bad result"},
-		"cut-off after success": {resultOK + `{"type":"result","subtype":"succ`, "malformed result"},
-		"cut-off alone":         {`{"type": "result",`, "malformed result"},
-		"other case key":        {`{"Type":"result","subtype":"success","is_error":false,"result":"x"}`, "without a result"},
-		"other noise":           {"not json\n" + resultOK, ""},
-		"truncated":             {resultOK + strings.Repeat("x", outputLimit), "output exceeded"},
-		"success":               {resultOK, ""},
+		"two results":             {resultOK + resultOK, "2 result events"},
+		"error then success":      {`{"type":"result","subtype":"error_max_turns","is_error":true}` + "\n" + resultOK, "2 result events"},
+		"is_error result":         {`{"type":"result","subtype":"success","is_error":true,"result":"gave up"}`, "gave up"},
+		"error subtype":           {`{"type":"result","subtype":"error_max_turns","is_error":true}`, "error_max_turns"},
+		"no result":               {"", "without a result"},
+		"is_error absent":         {`{"type":"result","subtype":"success","result":"x"}`, "no is_error"},
+		"is_error null":           {`{"type":"result","subtype":"success","is_error":null}`, "no is_error"},
+		"is_error not a bool":     {`{"type":"result","subtype":"success","is_error":"no"}`, "bad is_error"},
+		"subtype absent":          {`{"type":"result","is_error":false,"result":"x"}`, "no subtype"},
+		"result not a string":     {`{` + ok + `,"result":7}`, "bad result"},
+		"cut-off after success":   {resultOK + `{"type":"result","subtype":"succ`, "malformed result"},
+		"cut-off alone":           {`{"type": "result",`, "malformed result"},
+		"other case key":          {`{"Type":"result","subtype":"success","is_error":false,"result":"x"}`, "without a result"},
+		"cut-off, type not first": {resultOK + `{"subtype":"success","result":"x","type":`, "malformed result"},
+		"duplicate key":           {`{` + ok + `,"result":"a","result":"b"}`, `duplicate key "result"`},
+		"duplicate by case":       {`{` + ok + `,"result":"a","Result":"b"}`, "duplicate key"},
+		"malformed error result":  {`{"type":"result","is_error":true,"result":"gave up"}`, "no subtype"},
+		"other noise":             {"not json\n" + resultOK, ""},
+		"truncated":               {resultOK + strings.Repeat("x", outputLimit), "output exceeded"},
+		"success":                 {resultOK, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bin, data := fakeClaude(t, planAuth)
@@ -738,5 +743,246 @@ func TestStrictErrorsEndWithTheEndOfStderr(t *testing.T) {
 		if !errors.Is(err, ErrAPIBilling) || strings.Contains(err.Error(), "END") != strict || strings.Contains(err.Error(), strings.Repeat("x", errExcerpt+1)) {
 			t.Errorf("strict %v: err = %v", strict, err)
 		}
+	}
+}
+
+// A timeout after the plan reported its limit is a timeout, not a quota error,
+// is not plan-billed, and the limit is still remembered.
+func TestTimeoutAfterReportedLimit(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out")
+	write(t, out, initOnly+rejectedEvent(time.Now().Add(time.Hour).Unix()))
+	bin, _ := fakeClaude(t, planAuth)
+	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+	a.Timeout = time.Second
+	res, err := a.RunIn(context.Background(), t.TempDir(), llm.Request{}, WithLaunch(func(_ string, args, e []string) (Command, error) {
+		if args[0] == "-p" {
+			return Command{Path: "/bin/sh", Args: []string{"-c", "cat '" + out + "'; exec sleep 30"}, Env: e}, nil
+		}
+		return Command{Path: bin, Args: args, Env: e}, nil
+	}))
+	if !errors.Is(err, proc.ErrTimeout) || errors.Is(err, llm.ErrQuota) || res.Billing != "" {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	if q, qerr := a.Quota(context.Background()); qerr != nil || !q.Reached {
+		t.Errorf("the limit is remembered: %+v %v", q, qerr)
+	}
+}
+
+// secretToken starts with "s", which JSON can also write as \u0073.
+const (
+	secretToken  = "secret-token-value"
+	escapedToken = `\u0073ecret-token-value`
+)
+
+func tokenAgent(t *testing.T, run string) (*Agent, string) {
+	t.Helper()
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), run)
+	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
+	a.TokenEnv = "MY_TOKEN"
+	return a, bin
+}
+
+func assertNoToken(t *testing.T, res llm.Response, err error) {
+	t.Helper()
+	all := res.Text + res.Served.Model
+	if res.Quota != nil {
+		all += fmt.Sprintf("%+v", *res.Quota)
+	}
+	if err != nil {
+		all += err.Error()
+	}
+	if strings.Contains(all, secretToken) || !strings.Contains(all, redacted) {
+		t.Errorf("not redacted: %s", all)
+	}
+}
+
+func TestTokenIsRedactedAfterDecoding(t *testing.T) {
+	init := strings.Replace(initPlan, "served-model", escapedToken, 1)
+	rate := strings.Replace(init, `"overageStatus":"rejected"`, `"overageStatus":"`+escapedToken+`"`, 1)
+	a, _ := tokenAgent(t, rate+`{"type":"result","subtype":"success","is_error":false,"result":"is `+escapedToken+`"}`+"\n")
+	res, err := a.Run(context.Background(), llm.Request{})
+	if err != nil || res.Text != "is "+redacted || res.Served.Model != redacted || res.Quota.OverageStatus != redacted {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	q, qerr := a.Quota(context.Background())
+	if qerr != nil || q.OverageStatus != redacted {
+		t.Errorf("kept quota: %+v %v", q, qerr)
+	}
+
+	// In an error, including where cutting it short would leave part of it.
+	for _, pad := range []int{0, errExcerpt - 5} {
+		a, _ = tokenAgent(t, initPlan+`{"type":"result","subtype":"success","is_error":true,"result":"`+
+			strings.Repeat("x", pad)+escapedToken+`"}`+"\n")
+		_, err = a.Run(context.Background(), llm.Request{})
+		if err == nil || strings.Contains(err.Error(), "secre") {
+			t.Errorf("pad %d: err = %v", pad, err)
+		}
+	}
+}
+
+func TestTokenIsRedactedFromLaunchAbortAndStderr(t *testing.T) {
+	leak := fmt.Errorf("leaked %s: %w", secretToken, os.ErrPermission)
+	for _, stage := range []string{"auth", "-p"} {
+		a, bin := tokenAgent(t, initPlan+resultOK)
+		a.Launch = func(_ string, args, e []string) (Command, error) {
+			if args[0] == stage {
+				return Command{}, leak
+			}
+			return Command{Path: bin, Args: args, Env: e}, nil
+		}
+		res, err := a.Run(context.Background(), llm.Request{})
+		assertNoToken(t, res, err)
+		if !errors.Is(err, os.ErrPermission) || errors.Unwrap(err) != nil {
+			t.Errorf("%s: err = %v", stage, err)
+		}
+
+		a, bin = tokenAgent(t, initPlan+resultOK)
+		a.authTimeout, a.Timeout = 2*time.Second, 2*time.Second
+		a.Launch = func(_ string, args, e []string) (Command, error) {
+			c := Command{Path: bin, Args: args, Env: e, Abort: func(context.Context) error { return leak }}
+			if args[0] == stage {
+				c.Path, c.Args = "/bin/sh", []string{"-c", "exec sleep 30"}
+			}
+			return c, nil
+		}
+		res, err = a.Run(context.Background(), llm.Request{})
+		assertNoToken(t, res, err)
+
+		a, bin = tokenAgent(t, initPlan+resultOK)
+		a.Strict = true
+		a.Launch = func(_ string, args, e []string) (Command, error) {
+			if args[0] == stage {
+				return Command{Path: "/bin/sh", Args: []string{"-c", `echo "err $CLAUDE_CODE_OAUTH_TOKEN" >&2; exit 1`}, Env: e}, nil
+			}
+			return Command{Path: bin, Args: args, Env: e}, nil
+		}
+		res, err = a.Run(context.Background(), llm.Request{})
+		assertNoToken(t, res, err)
+		if err == nil || !strings.Contains(err.Error(), "err "+redacted) {
+			t.Errorf("%s: stderr is not in the error: %v", stage, err)
+		}
+	}
+}
+
+func TestStrictRequiresTheToolList(t *testing.T) {
+	for name, field := range map[string]string{"absent": "", "empty": `"tools":[],`, "null": `"tools":null,`} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), `{"type":"system","subtype":"init",`+field+`"apiKeySource":"none"}`+"\n"+allowedEvent+resultOK)
+			a := New(bin, "m", "", env(nil))
+			if _, err := a.Run(context.Background(), llm.Request{}); err != nil {
+				t.Errorf("default mode: %v", err)
+			}
+			a.Strict = true
+			if res, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, ErrToolPolicy) || res.Billing != "" || res.Text != "" {
+				t.Errorf("strict: res = %+v err = %v", res, err)
+			}
+		})
+	}
+}
+
+func TestViolationsAreStickyAcrossTheStream(t *testing.T) {
+	overage := strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":true`, 1)
+	apiKey := strings.Replace(initOnly, `"none"`, `"ANTHROPIC_API_KEY"`, 1)
+	noSource := strings.Replace(initOnly, `"apiKeySource":"none",`, "", 1)
+	badTool := strings.Replace(initOnly, `"Glob"`, `"Glob","Bash"`, 1)
+	noTools := strings.Replace(initOnly, `"tools":["Glob","Grep","Read"],`, "", 1)
+	for name, c := range map[string]struct {
+		events     string
+		want       error // nil means the call succeeds.
+		strictOnly bool
+	}{
+		"api key then clean init":       {apiKey + initOnly + allowedEvent, ErrAPIBilling, false},
+		"clean init then api key":       {initOnly + apiKey + allowedEvent, ErrAPIBilling, false},
+		"no key source then clean init": {noSource + initOnly + allowedEvent, ErrAPIBilling, false},
+		"clean init then no key source": {initOnly + noSource + allowedEvent, ErrAPIBilling, false},
+		"bad tool then clean init":      {badTool + initOnly + allowedEvent, ErrToolPolicy, false},
+		"clean init then bad tool":      {initOnly + badTool + allowedEvent, ErrToolPolicy, false},
+		"overage true then false":       {initOnly + overage + allowedEvent, ErrExtraUsage, false},
+		"overage false then true":       {initOnly + allowedEvent + overage, ErrExtraUsage, false},
+		"no tool list then clean init":  {noTools + initOnly + allowedEvent, ErrToolPolicy, true},
+		"clean init then no tool list":  {initOnly + noTools + allowedEvent, ErrToolPolicy, true},
+		"two clean inits":               {initOnly + initOnly + allowedEvent, nil, false},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(name+"/strict="+strconv.FormatBool(strict), func(t *testing.T) {
+				bin, data := fakeClaude(t, planAuth)
+				write(t, filepath.Join(data, "run.out"), c.events+resultOK)
+				a := New(bin, "m", "", env(nil))
+				a.Strict = strict
+				res, err := a.Run(context.Background(), llm.Request{})
+				if c.want == nil || c.strictOnly && !strict {
+					if err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
+						t.Errorf("res = %+v err = %v", res, err)
+					}
+					return
+				}
+				if !errors.Is(err, c.want) || res.Billing != "" || res.Text != "" {
+					t.Errorf("res = %+v err = %v, want %v", res, err, c.want)
+				}
+			})
+		}
+	}
+}
+
+func TestUndecodableBillingEventsFailClosed(t *testing.T) {
+	badInit := strings.Replace(initOnly, `["Glob","Grep","Read"]`, `"Glob,Grep,Read"`, 1)
+	badLimit := strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":"false"`, 1)
+	unrelated := `{"type":"assistant","subtype":"init","tools":"Bash"}` + "\n" +
+		`{"type":"system","subtype":"status","model":1}` + "\n"
+	limit := `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Claude usage limit reached"}` + "\n"
+	for name, c := range map[string]struct {
+		events string
+		want   error // nil means the call succeeds.
+	}{
+		"bad init then clean init":        {badInit + initOnly + allowedEvent + resultOK, ErrAPIBilling},
+		"bad init with a limit":           {badInit + initOnly + allowedEvent + limit, ErrAPIBilling},
+		"bad rate limit then clean event": {initOnly + badLimit + allowedEvent + resultOK, ErrExtraUsage},
+		"bad rate limit with a limit":     {initOnly + badLimit + allowedEvent + limit, ErrExtraUsage},
+		"bad unrelated events":            {unrelated + initPlan + resultOK, nil},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(name+"/strict="+strconv.FormatBool(strict), func(t *testing.T) {
+				bin, data := fakeClaude(t, planAuth)
+				write(t, filepath.Join(data, "run.out"), c.events)
+				a := New(bin, "m", "", env(nil))
+				a.Strict = strict
+				res, err := a.Run(context.Background(), llm.Request{})
+				if c.want == nil {
+					if err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
+						t.Errorf("res = %+v err = %v", res, err)
+					}
+					return
+				}
+				if !errors.Is(err, c.want) || errors.Is(err, llm.ErrQuota) || res.Billing != "" || res.Text != "" {
+					t.Errorf("res = %+v err = %v, want %v", res, err, c.want)
+				}
+			})
+		}
+	}
+}
+
+func TestLaterFinishingLimitDoesNotShortenTheBlock(t *testing.T) {
+	a := New("claude", "m", "", env(nil))
+	now := time.Now()
+	block := func(reset time.Time) {
+		a.block(events{resetsAt: reset.Unix(), quota: &llm.Quota{Reached: true}})
+	}
+	block(now.Add(2 * time.Hour))
+	block(now.Add(time.Hour)) // An older call, finishing after.
+	a.now = func() time.Time { return now.Add(90 * time.Minute) }
+	if q, err := a.Quota(context.Background()); err != nil || !q.Reached {
+		t.Errorf("the block was shortened: %+v %v", q, err)
+	}
+	a.remember(&llm.Quota{Windows: []llm.QuotaWindow{{Name: "five_hour"}}})
+	if q, err := a.Quota(context.Background()); err != nil || !q.Reached {
+		t.Errorf("a successful call cleared the block: %+v %v", q, err)
+	}
+}
+
+func TestDeprecatedToolsAlias(t *testing.T) {
+	if len(Tools) == 0 || &Tools[0] != &DefaultTools[0] {
+		t.Errorf("Tools = %v", Tools)
 	}
 }
