@@ -34,9 +34,11 @@ func branchFor(p Plan) string {
 // The caller must not use a directory an attacker can modify. CreateWorktree
 // documents which repository configuration is disabled during checkout.
 //
-// If the coder fails, the worktree and branch are kept, and
-// the returned Run still describes them alongside the error. A Run with an
-// empty Worktree means no worktree was reported created.
+// Nothing is ever deleted. If the checkout of the new worktree or the coder
+// fails, the worktree and branch are left in place, and the returned Run
+// describes them alongside the error. A Run with an empty Worktree means no
+// worktree was reported created; if "git worktree add" itself failed, the error
+// says so, and the branch and directory may still exist.
 func Start(ctx context.Context, checkout string, plan Plan, approval Approval, coder Coder, opts Options) (Run, error) {
 	if err := Verify(plan, approval); err != nil {
 		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
@@ -61,7 +63,11 @@ func Start(ctx context.Context, checkout string, plan Plan, approval Approval, c
 	}
 	wt, err := CreateWorktree(ctx, checkout, plan.Base, branch, opts.Dir)
 	if err != nil {
-		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
+		err = fmt.Errorf("start issue %d: %w", plan.Issue, err)
+		if wt == (Worktree{}) {
+			return Run{}, err
+		}
+		return Run{Worktree: wt, PlanDigest: approval.PlanDigest}, err
 	}
 	run := Run{Worktree: wt, PlanDigest: approval.PlanDigest}
 	run.Result, err = coder.Code(ctx, wt.Path, plan)

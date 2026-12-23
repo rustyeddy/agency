@@ -521,6 +521,11 @@ func TestStartChecksOrigin(t *testing.T) {
 		{"encoded slash", set("https://github.com/example%2Fdocument-review.git"), "different repository"},
 		{"encoded letter", set("https://github.com/example/%64ocument-review.git"), "different repository"},
 		{"scp-like double slash", set("git@github.com://example/document-review.git"), "different repository"},
+		{"scp-like leading slash", set("github.com:/example/document-review.git"), "different repository"},
+		{"scp-like leading slash with user", set("git@github.com:/example/document-review"), "different repository"},
+		{"rewritten to add a space", [][]string{
+			{"config", "url.https://github.com/example/document-review.git .insteadOf", "https://github.com/example/document-review.git"},
+		}, "rewritten to a different repository"},
 		{"rewritten to github", [][]string{
 			{"remote", "set-url", "origin", "file:///tmp/example/x.git"},
 			{"config", "url.https://github.com/example/document-review.git.insteadOf", "file:///tmp/example/x.git"},
@@ -596,40 +601,66 @@ func wrapGit(t *testing.T, before string) (log string) {
 	return log
 }
 
-// assertRolledBack fails if a failed CreateWorktree left anything behind.
-func assertRolledBack(t *testing.T, checkout, dir, before, refs, trees string) {
+// assertLeft fails unless a failure after the add reported and kept the
+// worktree and branch, and left the checkout alone.
+func assertLeft(t *testing.T, checkout, dir, base, before string, wt Worktree, err error) {
 	t.Helper()
-	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("worktree directory is left: %v", err)
+	if err == nil {
+		t.Fatal("no error")
 	}
-	if got := worktrees(t, checkout); got != trees {
-		t.Errorf("worktrees:\n%s\nwant:\n%s", got, trees)
+	if want := (Worktree{Path: dir, Branch: "topic/new", Base: base}); wt != want {
+		t.Errorf("worktree = %+v, want %+v", wt, want)
 	}
-	if got := branches(t, checkout); got != refs {
-		t.Errorf("branches:\n%s\nwant:\n%s", got, refs)
+	for _, want := range []string{
+		"check out worktree " + dir + " on branch topic/new", "left in place",
+		"worktree remove " + dir + " && git -C ", "branch -D topic/new", "--force",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Errorf("the worktree is gone: %v", err)
+	}
+	if got := gitT(t, checkout, "rev-parse", "--verify", "refs/heads/topic/new"); got != base {
+		t.Errorf("branch = %s, want %s", got, base)
 	}
 	if got := state(t, checkout); got != before {
 		t.Errorf("checkout changed:\n%s\nwas:\n%s", got, before)
 	}
 }
 
-func TestCreateWorktreeRollsBack(t *testing.T) {
+// assertNoDelete fails if git was asked to remove anything.
+func assertNoDelete(t *testing.T, log string) {
+	t.Helper()
+	got := read(t, log)
+	for _, cmd := range []string{"cmd worktree remove", "cmd worktree prune", "cmd branch", "cmd update-ref"} {
+		if strings.Contains(got, cmd) {
+			t.Errorf("git ran %q:\n%s", cmd, got)
+		}
+	}
+}
+
+func TestCreateWorktreeFailureAfterAddKeepsEverything(t *testing.T) {
+	// $PWD tells the queries made inside the new worktree from earlier ones.
+	inWorktree := func(pattern string) string {
+		return `[ "$PWD" = "$DIR" ] && case "$*" in *'` + pattern + `'*) echo injected >&2; exit 2;; esac`
+	}
 	tests := []struct {
 		name, script string
 		cancel       bool // Cancel ctx once git has added the worktree.
-		want         []string
+		want         string
 	}{
-		{"checkout fails", `[ "$1" = read-tree ] && { echo injected >&2; exit 1; }`, false, []string{"injected"}},
-		{"cancelled after add", `[ "$1 $2" = "worktree add" ] && { "$REAL" "$@" || exit; : >"$FLAG"; sleep 1; exit 0; }`, true, []string{"context canceled"}},
-		{"rollback fails", `[ "$1" = read-tree ] && exit 1
-[ "$1 $2" = "worktree remove" ] && { echo stuck >&2; exit 1; }`, false, []string{"rollback failed", "stuck"}},
+		{"checkout fails", `[ "$1" = read-tree ] && { echo injected >&2; exit 1; }`, false, "injected"},
+		{"filter list fails", inWorktree(`^filter`), false, "list content filters"},
+		{"hook list fails", inWorktree(`^hook`), false, "list configured hooks"},
+		{"cancelled after add", `[ "$1 $2" = "worktree add" ] && { "$REAL" "$@" || exit; : >"$FLAG"; sleep 1; exit 0; }`, true, "context canceled"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			checkout, base := newCheckout(t)
-			gitT(t, checkout, "branch", "other")
 			dirty(t, checkout)
-			before, refs, trees := state(t, checkout), branches(t, checkout), worktrees(t, checkout)
+			before := state(t, checkout)
 			dir := filepath.Join(t.TempDir(), "wt")
 			real, err := exec.LookPath("git")
 			if err != nil {
@@ -637,7 +668,7 @@ func TestCreateWorktreeRollsBack(t *testing.T) {
 			}
 			flag := filepath.Join(t.TempDir(), "added")
 			path := os.Getenv("PATH")
-			wrapGit(t, "REAL='"+real+"'; FLAG='"+flag+"'\n"+tt.script)
+			log := wrapGit(t, "REAL='"+real+"'; FLAG='"+flag+"'; DIR='"+dir+"'\n"+tt.script)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if tt.cancel {
@@ -651,24 +682,87 @@ func TestCreateWorktreeRollsBack(t *testing.T) {
 				}()
 			}
 
-			_, err = CreateWorktree(ctx, checkout, base, "topic/new", dir)
-			if err == nil {
-				t.Fatal("no error")
-			}
-			for _, want := range tt.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error = %q, want %q", err, want)
-				}
+			wt, err := CreateWorktree(ctx, checkout, base, "topic/new", dir)
+			t.Setenv("PATH", path)
+			assertLeft(t, checkout, dir, base, before, wt, err)
+			assertNoDelete(t, log)
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want %q", err, tt.want)
 			}
 			if tt.cancel && !errors.Is(err, context.Canceled) {
 				t.Errorf("error = %v, want context.Canceled", err)
 			}
-			t.Setenv("PATH", path)
-			if tt.name == "rollback fails" {
-				return // What is left is what the error reports.
-			}
-			assertRolledBack(t, checkout, dir, before, refs, trees)
 		})
+	}
+}
+
+// git adds a worktree into an existing empty directory, so one that another
+// process made after validation may become the worktree. It, and what is put in
+// it, must survive a later failure.
+func TestCreateWorktreeKeepsDirectoryMadeAfterValidation(t *testing.T) {
+	checkout, base := newCheckout(t)
+	before := state(t, checkout)
+	dir := filepath.Join(t.TempDir(), "wt")
+	path := os.Getenv("PATH")
+	log := wrapGit(t, `[ "$1 $2" = "worktree add" ] && { mkdir '`+dir+`' || exit 3; }
+[ "$1" = read-tree ] && { echo theirs >keep.txt; exit 1; }`)
+
+	wt, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir)
+	t.Setenv("PATH", path)
+	assertLeft(t, checkout, dir, base, before, wt, err)
+	assertNoDelete(t, log)
+	if got := read(t, filepath.Join(dir, "keep.txt")); got != "theirs\n" {
+		t.Errorf("file = %q", got)
+	}
+}
+
+func TestStartReportsFailedCheckout(t *testing.T) {
+	checkout, base := newCheckout(t)
+	plan := planFor(base)
+	dir := filepath.Join(t.TempDir(), "wt")
+	path := os.Getenv("PATH")
+	log := wrapGit(t, `[ "$1" = read-tree ] && exit 1`)
+	coder := FakeCoder{Func: func(context.Context, string, Plan) (Result, error) {
+		t.Error("coder was called")
+		return Result{}, nil
+	}}
+
+	run, err := Start(context.Background(), checkout, plan, approve(plan), coder, Options{Dir: dir})
+	t.Setenv("PATH", path)
+	branch := branchFor(plan)
+	want := Run{Worktree: Worktree{Path: dir, Branch: branch, Base: base}, PlanDigest: plan.Digest()}
+	if err == nil || run != want {
+		t.Fatalf("run = %+v, err = %v, want %+v and an error", run, err, want)
+	}
+	if !strings.Contains(err.Error(), "left in place") {
+		t.Errorf("error = %q", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("the worktree is gone: %v", err)
+	}
+	gitT(t, checkout, "rev-parse", "--verify", "refs/heads/"+branch)
+	assertNoDelete(t, log)
+}
+
+func TestOneLine(t *testing.T) {
+	for out, ok := range map[string]bool{
+		"a\n": true, " a \r\n": true, "a": true,
+		"": false, "\n": false, "a\n\n": false, "a\nb\n": false, "\na\n": false,
+	} {
+		got, gotOK := oneLine(out)
+		if gotOK != ok || (ok && got != strings.TrimSuffix(out, "\n")) {
+			t.Errorf("oneLine(%q) = %q, %v", out, got, gotOK)
+		}
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"/tmp/wt": "/tmp/wt", "/tmp/a b": "'/tmp/a b'", "x;$y": "'x;$y'", "it's": `'it'\''s'`,
+	} {
+		if got := shellQuote(in); got != want {
+			t.Errorf("shellQuote(%q) = %s, want %s", in, got, want)
+		}
 	}
 }
 
@@ -683,12 +777,16 @@ func TestCreateWorktreeFailedAddRemovesNothing(t *testing.T) {
 	}
 	// Another caller wins the race between validation and the add.
 	log := wrapGit(t, `[ "$1 $2" = "worktree add" ] && '`+real+`' "$@"`)
-	if _, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir); err == nil {
-		t.Fatal("no error")
+	wt, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir)
+	if err == nil || wt != (Worktree{}) {
+		t.Fatalf("worktree = %+v, err = %v", wt, err)
 	}
-	if got := read(t, log); strings.Contains(got, "cmd worktree remove") || strings.Contains(got, "cmd branch") {
-		t.Errorf("rollback ran:\n%s", got)
+	for _, want := range []string{"add worktree " + dir + " on branch topic/new", "state is unknown", "may or may not", "nothing was removed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err, want)
+		}
 	}
+	assertNoDelete(t, log)
 	gitT(t, checkout, "rev-parse", "--verify", "refs/heads/topic/new")
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("the other caller's worktree is gone: %v", err)
@@ -702,7 +800,7 @@ func TestCreateWorktreeTooManyFilters(t *testing.T) {
 	gitT(t, checkout, "add", ".gitattributes")
 	gitT(t, checkout, "commit", "-q", "-m", "attributes")
 	base := gitT(t, checkout, "rev-parse", "HEAD")
-	before, refs, trees := state(t, checkout), branches(t, checkout), worktrees(t, checkout)
+	before := state(t, checkout)
 	marker := filepath.Join(t.TempDir(), "filter-ran")
 	var config strings.Builder
 	for i := range 3000 {
@@ -714,7 +812,7 @@ func TestCreateWorktreeTooManyFilters(t *testing.T) {
 	write(t, path, original+config.String(), 0o644)
 	dir := filepath.Join(t.TempDir(), "wt")
 
-	_, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir)
+	wt, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir)
 	if err == nil || !strings.Contains(err.Error(), "list content filters") || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("error = %v, want an incomplete filter list", err)
 	}
@@ -722,7 +820,7 @@ func TestCreateWorktreeTooManyFilters(t *testing.T) {
 		t.Errorf("the filter ran: %v", err)
 	}
 	write(t, path, original, 0o644)
-	assertRolledBack(t, checkout, dir, before, refs, trees)
+	assertLeft(t, checkout, dir, base, before, wt, err)
 }
 
 // Every configured hook, one behind a conditional include too, is overridden

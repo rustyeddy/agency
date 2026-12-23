@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -57,12 +58,22 @@ type Worktree struct {
 // is not detected, so the caller must not use a checkout or destination in a
 // directory an attacker can modify.
 //
-// If anything fails after git has added the worktree, a cancelled ctx included,
-// the worktree at dir and the new branch are removed again; a failure to remove
-// them is part of the returned error. Parent directories of dir that git made
-// are kept. If "git worktree add" itself fails or takes longer than a minute,
-// nothing is removed, because what is there cannot be told apart from another
-// caller's work.
+// Nothing is ever deleted: after a failure there is no way to prove that the
+// directory or branch is still this call's own, so a failure reports what may
+// have been left and the operator removes it.
+//
+//   - A failure before "git worktree add" creates nothing and returns an empty
+//     Worktree.
+//   - If "git worktree add" fails or takes longer than a minute, the state is
+//     unknown: the branch and dir may or may not have been created. The
+//     returned Worktree is empty and the error names both, to be checked.
+//   - If anything fails after the add succeeded, a cancelled ctx included, the
+//     worktree at dir and the new branch are left in place. A non-empty
+//     Worktree is returned with the error, and means these resources exist. Its
+//     checkout is incomplete or missing.
+//
+// Cancelling ctx does not interrupt "git worktree add" once it has started, so
+// that it is not cut off mid-write; it has its own one-minute limit.
 func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Worktree, error) {
 	root, sha, err := prepare(ctx, checkout, base, branch, dir)
 	if err != nil {
@@ -75,41 +86,40 @@ func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Wo
 	if err := ctx.Err(); err != nil {
 		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
 	}
-	// Cancellation waits for git to finish adding: a killed add would leave
-	// state that cannot safely be attributed to this call.
-	addCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitGrace)
+	// Cancellation waits for git to finish adding, so that it is not cut off
+	// mid-write.
+	addCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), addTimeout)
 	defer cancel()
 	// Check out in a second step: only inside the new worktree do conditional
 	// includes resolve as they will during checkout.
 	if _, err := runGit(addCtx, root, hooks, "worktree", "add", "--no-checkout", "-b", branch, dir, sha); err != nil {
-		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
+		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: the state is unknown: the branch and directory may or may not have been created, and nothing was removed; check both: %w", dir, branch, err)
 	}
+	wt := Worktree{Path: dir, Branch: branch, Base: sha}
 	err = ctx.Err()
 	if err == nil {
 		err = checkoutUnfiltered(ctx, dir, hooks)
 	}
 	if err != nil {
-		err = fmt.Errorf("check out worktree %s on branch %s: %w", dir, branch, err)
-		if rerr := rollback(context.WithoutCancel(ctx), root, branch, dir, hooks); rerr != nil {
-			return Worktree{}, fmt.Errorf("%w; rollback failed, remove them by hand: %w", err, rerr)
-		}
-		return Worktree{}, err
+		return wt, fmt.Errorf("check out worktree %s on branch %s: %w; the worktree and branch were left in place, and you must remove them yourself: git -C %s worktree remove %s && git -C %s branch -D %s (git refuses to remove an incomplete checkout without --force: look in the directory first)",
+			dir, branch, err, shellQuote(root), shellQuote(dir), shellQuote(root), shellQuote(branch))
 	}
-	return Worktree{Path: dir, Branch: branch, Base: sha}, nil
+	return wt, nil
 }
 
-// gitGrace bounds the git commands that must run even when ctx is cancelled.
-const gitGrace = time.Minute
+// addTimeout bounds "git worktree add", which ignores the caller's
+// cancellation.
+const addTimeout = time.Minute
 
-// rollback removes the worktree at dir and then branch. Call it only when this
-// call's "git worktree add -b" succeeded, which is what makes both its own.
-func rollback(ctx context.Context, root, branch, dir string, config [][2]string) error {
-	ctx, cancel := context.WithTimeout(ctx, gitGrace)
-	defer cancel()
-	_, werr := runGit(ctx, root, config, "worktree", "remove", "--force", dir)
-	// git refuses to delete a branch that is still checked out somewhere.
-	_, berr := runGit(ctx, root, config, "branch", "-D", branch)
-	return errors.Join(werr, berr)
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
+
+// shellQuote makes s one word of a POSIX shell command, for commands that are
+// shown to the operator and never run here.
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // checkoutUnfiltered fills the empty worktree at dir from its HEAD with every

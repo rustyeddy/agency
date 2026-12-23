@@ -4,7 +4,8 @@
 // names that digest, so any change to the plan needs a new approval. Start
 // verifies the approval, adds a worktree on a new branch and hands it to a
 // Coder. It does not run checks or review the result, and it never commits,
-// pushes, merges or removes anything.
+// pushes, merges or deletes anything: a failure reports what was left in place,
+// or may have been, for the operator to remove.
 //
 // Start checks that the checkout's origin names Plan.Repo. A Coder is not
 // confined to the worktree by this package: that is up to the caller.

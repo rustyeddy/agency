@@ -29,11 +29,12 @@ func checkOrigin(ctx context.Context, root, repo string) error {
 		err = errors.New("its origin is a different repository or not a GitHub URL")
 	default:
 		// The stored URL may be rewritten to somewhere else when used.
-		used, uerr := git(ctx, root, "remote", "get-url", "--all", "origin")
+		res, uerr := runGit(ctx, root, nil, "remote", "get-url", "--all", "origin")
+		used, ok := oneLine(string(res.Stdout))
 		switch {
 		case ctx.Err() != nil:
 			err = ctx.Err()
-		case uerr != nil:
+		case uerr != nil || res.StdoutTruncated || !ok:
 			err = errors.New("it has no readable origin remote")
 		case !isGitHubRepo(used, repo):
 			err = errors.New("its origin is rewritten to a different repository or not a GitHub URL")
@@ -45,9 +46,18 @@ func checkOrigin(ctx context.Context, root, repo string) error {
 	return nil
 }
 
+// oneLine returns out without its single trailing newline. It fails if nothing
+// is left or another newline is: nothing else is trimmed, as any other
+// character is part of the URL.
+func oneLine(out string) (string, bool) {
+	line := strings.TrimSuffix(out, "\n")
+	return line, line != "" && !strings.Contains(line, "\n")
+}
+
 // isGitHubRepo reports whether the remote URL raw names repo (OWNER/NAME) on
 // github.com, ignoring case. Only three forms are accepted: an https URL, an
-// ssh URL, and the scp-like [user@]github.com:OWNER/NAME. Every other scheme,
+// ssh URL, and the scp-like [user@]github.com:OWNER/NAME, whose path has no
+// leading slash. Every other scheme,
 // an explicit port (the default one included), a query and a fragment are
 // refused, as are extra slashes and percent-encoding in the path.
 func isGitHubRepo(raw, repo string) bool {
@@ -62,7 +72,7 @@ func isGitHubRepo(raw, repo string) bool {
 		}
 		// Host keeps any port, so one never matches; the path stays encoded.
 		host, path = u.Host, u.EscapedPath()
-	} else if m := scpLike.FindStringSubmatch(raw); m != nil {
+	} else if m := scpLike.FindStringSubmatch(raw); m != nil && !strings.HasPrefix(m[2], "/") {
 		host, path = m[1], m[2]
 	}
 	// One slash at each end at most; any other leaves a mismatch with repo.
