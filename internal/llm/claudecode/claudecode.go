@@ -1,13 +1,19 @@
 // Package claudecode runs a role through the Claude Code CLI (`claude -p`) on
 // the operator's Claude subscription. The CLI is limited to read and search
 // tools unless the caller also allows file edits (never a shell, the web or
-// MCP), and API credentials are never passed on. Before every call the CLI
-// itself must report a subscription login, and a call whose billing cannot be
-// confirmed is refused afterwards, which may be after it has been charged. A
-// result is accepted as plan-billed only when every init event reports no API
-// key and the rate-limit events say the call did not use extra usage. A
-// violation reported by any event stands, whatever later events say. Nor is it
-// accepted unless the whole of the CLI's output could be verified (see Agent).
+// MCP), and API credentials are never passed on.
+//
+// The login is checked first, before every call: `auth status` must report a
+// logged-in, first-party login with the auth method of the mode, "claude.ai" for
+// the stored login or "oauth_token" for a setup token (see Agent.TokenEnv).
+//
+// Then the run's own output decides billing, so a call that cannot be confirmed
+// is refused only afterwards, which may be after it has been charged. A result
+// is accepted as plan-billed only when the init events report no API key, the
+// rate-limit events say the call did not use extra usage and, with a setup
+// token, a rate-limit event reports a plan usage window. A violation reported by
+// any event stands, whatever later events say. Nor is it accepted unless the
+// whole of the CLI's output could be verified (see Agent).
 // Nothing here reads a credential file.
 package claudecode
 
@@ -36,9 +42,23 @@ const (
 	outputLimit = 8 << 20
 	errExcerpt  = 400
 	authTimeout = 20 * time.Second
-	// subscriptionAuth is the `claude auth status` authMethod of a claude.ai
-	// subscription login.
+	// subscriptionAuth is the `claude auth status` authMethod of a stored
+	// claude.ai subscription login, and tokenAuth the one reported for a
+	// `claude setup-token` token (observed with Claude Code 2.1.357). Each is
+	// accepted only in its own mode.
+	//
+	// "oauth_token" does not prove a subscription. Anthropic's documentation
+	// (https://code.claude.com/docs/en/authentication) says a setup token uses
+	// the subscription and requires a paid plan, but also describes signing in to
+	// a pay-per-use Console account with an OAuth token and no API key, so such a
+	// token put in the variable by mistake also reports "oauth_token" and
+	// apiKeySource "none". Token mode therefore also requires a plan usage window
+	// in the run (see planWindows). That rests on an assumption: these windows are
+	// plan limits as observed, and no documentation was found that says a Console
+	// OAuth login never reports them. The check is also made after the call, so it
+	// refuses the result but cannot undo a charge.
 	subscriptionAuth = "claude.ai"
+	tokenAuth        = "oauth_token"
 	// TokenVar is where the CLI reads a token made by `claude setup-token`.
 	TokenVar = "CLAUDE_CODE_OAUTH_TOKEN"
 	// defaultPermissionMode denies whatever was not allowed, without asking.
@@ -73,16 +93,18 @@ var EnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TM
 	"SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"}
 
 // subscriptionKeySource is the only init `apiKeySource` accepted: "none", no
-// API key at all, so the session runs on the stored login that `auth status`
-// confirmed as claude.ai. Observed on a real call with a Pro subscription
-// (Claude Code 2.1.353, 2026-12-20); a subscription does not report "oauth".
-// Every other value (an API key such as ANTHROPIC_API_KEY, a helper, "oauth",
-// empty or unknown) is refused, as is a run with no init message.
+// API key at all, so the session runs on the login that `auth status` confirmed
+// (the stored one, or the token of Agent.TokenEnv). Observed on a real call
+// with a Pro subscription (Claude Code 2.1.353, 2026-12-20); a subscription
+// does not report "oauth". Every other value (an API key such as
+// ANTHROPIC_API_KEY, a helper, "oauth", empty or unknown) is refused, as is a
+// run with no init message.
 const subscriptionKeySource = "none"
 
 // ErrAPIBilling is wrapped by the error of a call refused because it would be
-// billed to an API account, not the plan. It is never retried or switched.
-var ErrAPIBilling = fmt.Errorf("claude code would bill the API, not the subscription plan: %w", llm.ErrRefused)
+// billed to an API account, or because the login or the billing could not be
+// confirmed as the plan's. It is never retried or switched.
+var ErrAPIBilling = fmt.Errorf("claude code: billing to the subscription plan is not confirmed: %w", llm.ErrRefused)
 
 // ErrExtraUsage is wrapped by the error of a call whose rate-limit event says
 // it used extra usage (billed beyond the plan), or that reported no such event,
@@ -127,7 +149,10 @@ type Agent struct {
 	Path  string
 	Model string
 	Dir   string // Working directory; empty means a fresh temporary directory per call.
-	Env   []string
+	// Env is the CLI's environment. New fills it from the allowlist EnvNames. A
+	// caller that sets it itself is not filtered, and a token put here is not
+	// redacted (see TokenEnv).
+	Env []string
 
 	// Tools are the built-in tools the CLI may use, out of Read, Grep, Glob,
 	// Edit and Write; empty means DefaultTools. A call with any other name is
@@ -139,14 +164,20 @@ type Agent struct {
 	Timeout time.Duration
 	// TokenEnv is the name (not the value) of a host variable holding a token
 	// made by `claude setup-token`, passed to the CLI as TokenVar. It changes
-	// no check: the call is still refused unless the CLI reports the same
-	// subscription login as without it. The CLI's output is judged as printed; the
-	// value, also as JSON escapes it, is then removed from the Response, the
-	// errors of RunIn and the quota kept. Errors then carry no text of the CLI's
-	// stderr, of a launch or start failure or of a failed abort, only a fixed
-	// description. An error keeps only its text and which of this package's and
-	// the standard sentinels it matches; it does not unwrap. An encoding of the
-	// value that the CLI itself makes (base64, say) is not recognised.
+	// the login check: `auth status` must report the auth method "oauth_token",
+	// not "claude.ai". It adds one check of the run: a rate-limit event must
+	// report a plan usage window, or the call is refused with ErrAPIBilling. A
+	// reported limit is llm.ErrQuota with or without one, but without one its
+	// billing stays unknown. The check is made after the call, and rests on an
+	// assumption (see tokenAuth in the source).
+	//
+	// The CLI's output is judged as printed; the value, also as JSON escapes it,
+	// is then removed from the Response, the errors of RunIn and the quota kept.
+	// Errors then carry no text of the CLI's stderr, of a launch or start failure
+	// or of a failed abort, only a fixed description. An error keeps only its
+	// text and which of this package's and the standard sentinels it matches; it
+	// does not unwrap. An encoding of the value that the CLI itself makes
+	// (base64, say) is not recognised.
 	TokenEnv string
 	// Launch, if set, is used by every call that is not given one by
 	// WithLaunch.
@@ -363,9 +394,9 @@ func (a *Agent) withStderr(err error, sec secret, stderr []byte) error {
 }
 
 // checkAuth asks the CLI, with the same environment and launcher as the call and
-// before every call, how it would authenticate: a subscription login, or
-// something that bills an API. It makes no model call and reads only three
-// fields of the answer.
+// before every call, how it would authenticate: the login this mode expects
+// (see tokenAuth), or something else, which is refused. It makes no model call
+// and reads only three fields of the answer.
 func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, env []string, sec secret) error {
 	res, rerr, aerr, lerr := a.exec(ctx, launch, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}}, sec)
@@ -399,9 +430,14 @@ func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, en
 	}
 	// Compared as printed, redacted only to be quoted: a token may be part of an
 	// expected value.
-	if !s.LoggedIn || s.AuthMethod != subscriptionAuth || s.Provider != "firstParty" {
-		return fail(fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, provider %q); refusing to run: %w",
-			sec.text(s.AuthMethod), sec.text(s.Provider), ErrAPIBilling))
+	want := subscriptionAuth
+	if a.TokenEnv != "" {
+		want = tokenAuth
+	}
+	if !s.LoggedIn || s.AuthMethod != want || s.Provider != "firstParty" {
+		return fail(fmt.Errorf("claude code: `auth status` reported logged in %t, auth method %q, provider %q; this mode expected %q, "+
+			"logged in, provider \"firstParty\"; refusing to run: %w",
+			s.LoggedIn, sec.text(s.AuthMethod), sec.text(s.Provider), want, ErrAPIBilling))
 	}
 	return nil
 }
@@ -496,9 +532,11 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	// confirmed: the call is then not a plan call (its billing stays unknown),
 	// but the plan is out and the fallback may take over.
 	limited := ev.limited || (ev.isError && llm.QuotaMessage(ev.errText))
-	// Plan billing needs all three: no API key, only the configured tools, and a
-	// rate-limit event that says no extra usage was used.
-	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource && ev.overage != nil && !*ev.overage
+	// Plan billing needs all of: no API key, only the configured tools, a
+	// rate-limit event that says no extra usage was used and, with a setup token,
+	// one that reports a plan usage window.
+	windowless := a.TokenEnv != "" && !ev.planWindow
+	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource && ev.overage != nil && !*ev.overage && !windowless
 	// Order matters: output that could not be verified as a whole decides first,
 	// since any evidence read from it may be wrong. Then an affirmative
 	// API-billing or extra-usage indication, or a tool-policy violation, is
@@ -555,6 +593,9 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	case ev.overage == nil:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: no rate-limit event with isUsingOverage, so nothing confirms the call stayed within the plan: %w", ErrExtraUsage)
+	case windowless: // After the limit cases: a limit is llm.ErrQuota, billing unknown.
+		out.Billing = ""
+		return out, fmt.Errorf("claude code: no plan usage window was reported, so nothing confirms the token is a subscription's: %w", ErrAPIBilling)
 	case a.Strict && ev.results == 0 && badResult == nil:
 		if runErr != nil {
 			return out, fmt.Errorf("claude code: the run ended without a result event: %w", runErr)
@@ -655,6 +696,8 @@ type events struct {
 	// overage is isUsingOverage from the rate-limit events: nil when no event
 	// carried it, true when any did.
 	overage *bool
+	// planWindow is true once any rate-limit event reported a plan usage window.
+	planWindow bool
 	// unverified says why the output could not be verified as a whole, if not.
 	unverified error
 	results    int   // Result events.
@@ -677,8 +720,21 @@ type rateLimitInfo struct {
 	} `json:"unifiedWindows"`
 }
 
+// planWindows are the names of the subscription plan's usage windows, as
+// observed.
+var planWindows = []string{"five_hour", "seven_day"}
+
 // windowOrder fixes the order of the known windows; others follow by name.
 var windowOrder = []string{"five_hour", "seven_day"}
+
+// planWindow reports that the event has a plan usage window with a utilization
+// that is not negative and a reset time above zero.
+func (i rateLimitInfo) planWindow() bool {
+	return slices.ContainsFunc(planWindows, func(n string) bool {
+		w := i.Windows[n]
+		return w.Utilization != nil && *w.Utilization >= 0 && w.ResetsAt != nil && *w.ResetsAt > 0
+	})
+}
 
 // quota turns the event into a snapshot: utilization becomes a percentage, and
 // a rejected status, overall or of any window, means the limit is reached.
@@ -795,6 +851,7 @@ func parseStream(r io.Reader) events {
 				used := *o || (ev.overage != nil && *ev.overage)
 				ev.overage = &used
 			}
+			ev.planWindow = ev.planWindow || e.Info.planWindow()
 			q, reset := e.Info.quota()
 			if q.Reached {
 				// A rejected window and its reset time are kept: a later,

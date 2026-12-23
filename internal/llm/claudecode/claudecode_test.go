@@ -70,6 +70,9 @@ func env(m map[string]string) func(string) string { return func(k string) string
 
 const planAuth = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"someone@example.com"}`
 
+// tokenPlanAuth is planAuth as reported for a setup token (Claude Code 2.1.357).
+const tokenPlanAuth = `{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}`
+
 // initPlan is a subscription session as observed on a real call (Claude Code
 // 2.1.353, Pro plan): apiKeySource "none", the read-only tools, and a
 // rate-limit event that says no extra usage was used.
@@ -639,7 +642,7 @@ func TestLaunchAbortsWhatDidNotEnd(t *testing.T) {
 func TestTokenEnv(t *testing.T) {
 	const value = "very-secret-token-value"
 	vars := map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": value}
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), initPlan+strings.Replace(resultOK, "hello", value, 1))
 	a := New(bin, "m", "", env(vars))
 	a.TokenEnv = "MY_TOKEN"
@@ -661,7 +664,7 @@ func TestTokenEnv(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 
-	// What a setup token reports has not been observed; another value is refused.
+	// Another auth method is refused, and is redacted where it is quoted.
 	write(t, filepath.Join(data, "auth.json"), `{"loggedIn":true,"authMethod":"`+value+`","apiProvider":"firstParty"}`)
 	if _, err := a.Run(context.Background(), llm.Request{}); !errors.Is(err, ErrAPIBilling) || strings.Contains(err.Error(), value) {
 		t.Errorf("err = %v", err)
@@ -787,7 +790,7 @@ const (
 
 func tokenAgent(t *testing.T, run string) (*Agent, string) {
 	t.Helper()
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), run)
 	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
 	a.TokenEnv = "MY_TOKEN"
@@ -1135,7 +1138,7 @@ func TestEveryFormOfTheTokenIsRedacted(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
 	write(t, out, all+"\n")
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
 	for _, stage := range []string{"auth", "-p"} {
 		for name, launch := range map[string]LaunchFunc{
@@ -1255,7 +1258,7 @@ func TestAuthStatusIsValidatedAsAWholeObject(t *testing.T) {
 func TestTheStreamIsJudgedBeforeItIsRedacted(t *testing.T) {
 	const token = "apiKeySource"
 	byCase := strings.Replace(initPlan, `"apiKeySource":"none"`, `"apiKeySource":"ANTHROPIC_API_KEY","APIKEYSOURCE":"none"`, 1)
-	bin, data := fakeClaude(t, planAuth)
+	bin, data := fakeClaude(t, tokenPlanAuth)
 	write(t, filepath.Join(data, "run.out"), byCase+strings.Replace(resultOK, "hello", token, 1))
 	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
 	a.TokenEnv = "MY_TOKEN"
@@ -1347,7 +1350,9 @@ func TestTokenModeErrorsCarryNoForeignText(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/%s/%s/strict=%v", stage, name, mode, strict), func(t *testing.T) {
 						a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
 						a.Strict, a.Launch = strict, launch
+						write(t, filepath.Join(data, "auth.json"), planAuth)
 						if mode == "token" {
+							write(t, filepath.Join(data, "auth.json"), tokenPlanAuth)
 							a.TokenEnv = "MY_TOKEN"
 						}
 						_, err := a.RunIn(context.Background(), dir, llm.Request{})
@@ -1412,13 +1417,251 @@ func TestExitStatusesOfAKilledContainer(t *testing.T) {
 }
 
 func TestATokenWithinAnExpectedAuthValueDoesNotRefuseTheLogin(t *testing.T) {
-	for _, token := range []string{"claude", "Party"} {
-		bin, data := fakeClaude(t, planAuth)
+	for _, token := range []string{"oauth", "Party"} {
+		bin, data := fakeClaude(t, tokenPlanAuth)
 		write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
 		a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
 		a.TokenEnv = "MY_TOKEN"
 		if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan {
 			t.Errorf("%s: res = %+v err = %v", token, res, err)
+		}
+	}
+}
+
+// Each mode accepts its own auth method and no other.
+func TestAuthMethodDependsOnTheMode(t *testing.T) {
+	for mode, want := range map[string]string{"stored login": "claude.ai", "token": "oauth_token"} {
+		for _, method := range []string{"claude.ai", "oauth_token", "api_key", ""} {
+			t.Run(mode+"/"+method, func(t *testing.T) {
+				bin, data := fakeClaude(t, `{"loggedIn":true,"authMethod":"`+method+`","apiProvider":"firstParty"}`)
+				write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+				a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
+				if mode == "token" {
+					a.TokenEnv = "MY_TOKEN"
+				}
+				res, err := a.Run(context.Background(), llm.Request{})
+				if method == want {
+					if err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
+						t.Fatalf("res = %+v err = %v", res, err)
+					}
+					return
+				}
+				if !errors.Is(err, ErrAPIBilling) || !strings.Contains(err.Error(), `expected "`+want+`"`) {
+					t.Fatalf("err = %v", err)
+				}
+				if _, serr := os.Stat(filepath.Join(data, "argv")); serr == nil {
+					t.Error("the model call must not run")
+				}
+			})
+		}
+	}
+}
+
+func TestTokenModeStillRequiresALoginAndTheFirstPartyProvider(t *testing.T) {
+	for name, auth := range map[string]string{
+		"logged out":     strings.Replace(tokenPlanAuth, "true", "false", 1),
+		"other provider": strings.Replace(tokenPlanAuth, "firstParty", "bedrock", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, bin := tokenAgent(t, initPlan+resultOK)
+			data := t.TempDir()
+			write(t, filepath.Join(data, "auth.json"), auth)
+			a.Launch = func(_ string, args, e []string) (Command, error) {
+				if args[0] != "auth" {
+					t.Error("the model call must not run")
+					return Command{Path: bin, Args: args, Env: e}, nil
+				}
+				return Command{Path: "/bin/cat", Args: []string{filepath.Join(data, "auth.json")}, Env: e}, nil
+			}
+			_, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrAPIBilling) || !strings.Contains(err.Error(), `expected "oauth_token"`) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+// "oauth_token" does not prove a subscription: the run's evidence still decides.
+func TestTokenModeStillChecksTheRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		run  string
+		want error
+	}{
+		"api key source": {strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1), ErrAPIBilling},
+		"extra usage":    {strings.Replace(initPlan, `"isUsingOverage":false`, `"isUsingOverage":true`, 1), ErrExtraUsage},
+		"no rate event":  {initOnly, ErrExtraUsage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, tokenPlanAuth)
+			write(t, filepath.Join(data, "run.out"), tc.run+resultOK)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
+			a.TokenEnv = "MY_TOKEN"
+			res, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, tc.want) || res.Billing == llm.BillingPlan || res.Text != "" {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+			if _, serr := os.Stat(filepath.Join(data, "argv")); serr != nil {
+				t.Errorf("the model call did not run: %v", serr)
+			}
+		})
+	}
+}
+
+// window is a rate-limit event with windows as its unifiedWindows, none if empty.
+func window(windows string) string {
+	if windows != "" {
+		windows = `,"unifiedWindows":` + windows
+	}
+	return `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false` + windows + "}}\n"
+}
+
+// assertRefused checks that nothing of the call is accepted as plan-billed.
+func assertRefused(t *testing.T, res llm.Response, err error, want error) {
+	t.Helper()
+	if !errors.Is(err, want) || res.Billing != "" || res.Text != "" {
+		t.Errorf("res = %+v err = %v, want %v", res, err, want)
+	}
+}
+
+// Token mode needs a plan usage window; a stored login does not.
+func TestTokenModeRequiresAPlanWindow(t *testing.T) {
+	const good = `{"utilization":0.25,"resetsAt":99999999999}`
+	for name, c := range map[string]struct {
+		events string
+		ok     bool
+	}{
+		"no windows":                {window(""), false},
+		"null windows":              {window("null"), false},
+		"no window in the object":   {window(`{}`), false},
+		"empty window object":       {window(`{"five_hour":{}}`), false},
+		"null window":               {window(`{"five_hour":null}`), false},
+		"other name":                {window(`{"one_hour":` + good + `}`), false},
+		"name in another case":      {window(`{"Five_Hour":` + good + `}`), false},
+		"null utilization":          {window(`{"five_hour":{"utilization":null,"resetsAt":99999999999}}`), false},
+		"negative utilization":      {window(`{"five_hour":{"utilization":-0.1,"resetsAt":99999999999}}`), false},
+		"null resetsAt":             {window(`{"five_hour":{"utilization":0.25,"resetsAt":null}}`), false},
+		"zero resetsAt":             {window(`{"five_hour":{"utilization":0.25,"resetsAt":0}}`), false},
+		"halves in two windows":     {window(`{"five_hour":{"utilization":0.25},"seven_day":{"resetsAt":99999999999}}`), false},
+		"only five_hour":            {window(`{"five_hour":` + good + `}`), true},
+		"only seven_day":            {window(`{"seven_day":` + good + `}`), true},
+		"zero utilization":          {window(`{"five_hour":{"utilization":0,"resetsAt":99999999999}}`), true},
+		"window then windowless":    {window(`{"five_hour":`+good+`}`) + window(""), true},
+		"windowless then window":    {window("") + window(`{"seven_day":`+good+`}`), true},
+		"one bad and one good name": {window(`{"five_hour":{},"seven_day":` + good + `}`), true},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(name+"/strict="+strconv.FormatBool(strict), func(t *testing.T) {
+				a, _ := tokenAgent(t, initOnly+c.events+resultOK)
+				a.Strict = strict
+				res, err := a.Run(context.Background(), llm.Request{})
+				if c.ok {
+					if err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
+						t.Fatalf("res = %+v err = %v", res, err)
+					}
+					return
+				}
+				assertRefused(t, res, err, ErrAPIBilling)
+				if !errors.Is(err, llm.ErrRefused) || errors.Is(err, llm.ErrQuota) || !strings.Contains(err.Error(), "no plan usage window was reported") {
+					t.Errorf("err = %v", err)
+				}
+				if _, qerr := a.Quota(context.Background()); !errors.Is(qerr, llm.ErrQuotaUnknown) {
+					t.Errorf("a refused call's windows are kept: %v", qerr)
+				}
+			})
+		}
+	}
+}
+
+func TestStoredLoginAcceptsAWindowlessEvent(t *testing.T) {
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initOnly+window("")+resultOK)
+	for _, strict := range []bool{false, true} {
+		a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+		a.Strict = strict
+		if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
+			t.Errorf("strict %v: res = %+v err = %v", strict, res, err)
+		}
+	}
+}
+
+// A window never outweighs missing or adverse evidence.
+func TestTokenModeAWindowDoesNotOutweighOtherEvidence(t *testing.T) {
+	overage := strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":true`, 1)
+	for name, c := range map[string]struct {
+		run  string
+		want error
+	}{
+		"missing init":           {allowedEvent + resultOK, ErrAPIBilling},
+		"missing apiKeySource":   {strings.Replace(initPlan, `"apiKeySource":"none",`, "", 1) + resultOK, ErrAPIBilling},
+		"null apiKeySource":      {strings.Replace(initPlan, `"apiKeySource":"none"`, `"apiKeySource":null`, 1) + resultOK, ErrAPIBilling},
+		"missing isUsingOverage": {strings.Replace(initPlan, `"isUsingOverage":false,`, "", 1) + resultOK, ErrExtraUsage},
+		"null isUsingOverage":    {strings.Replace(initPlan, `"isUsingOverage":false`, `"isUsingOverage":null`, 1) + resultOK, ErrExtraUsage},
+		"overage false, true":    {initPlan + overage + resultOK, ErrExtraUsage},
+		"overage true, false":    {initOnly + overage + allowedEvent + resultOK, ErrExtraUsage},
+		"malformed line":         {initPlan + "not json\n" + resultOK, ErrAPIBilling},
+		"truncated":              {initPlan + resultOK + strings.Repeat("\n", outputLimit), ErrAPIBilling},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(name+"/strict="+strconv.FormatBool(strict), func(t *testing.T) {
+				a, _ := tokenAgent(t, c.run)
+				a.Strict = strict
+				res, err := a.Run(context.Background(), llm.Request{})
+				assertRefused(t, res, err, c.want)
+			})
+		}
+	}
+}
+
+func TestTokenModeInterruptedAfterGoodEvidence(t *testing.T) {
+	for name, c := range map[string]struct {
+		end  string
+		says string
+	}{"timeout": {"exec sleep 30", "timed out"}, "exit 137": {"exit 137", "137"}} {
+		t.Run(name, func(t *testing.T) {
+			a, bin := tokenAgent(t, initPlan+resultOK)
+			out := filepath.Join(t.TempDir(), "out")
+			write(t, out, initPlan+resultOK)
+			a.Timeout = time.Second
+			res, err := a.RunIn(context.Background(), t.TempDir(), llm.Request{}, WithLaunch(func(_ string, args, e []string) (Command, error) {
+				if args[0] == "-p" {
+					return Command{Path: "/bin/sh", Args: []string{"-c", "cat '" + out + "'; " + c.end}, Env: e}, nil
+				}
+				return Command{Path: bin, Args: args, Env: e}, nil
+			}))
+			if err == nil || res.Billing != "" || res.Text != "" || errors.Is(err, llm.ErrRefused) || !strings.Contains(err.Error(), c.says) {
+				t.Errorf("res = %+v err = %v", res, err)
+			}
+			if name == "timeout" && !errors.Is(err, proc.ErrTimeout) {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+}
+
+// A limit is a quota error with or without a window, but only with one is the
+// call's billing known.
+func TestTokenModeLimit(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Unix()
+	limit := `{"type":"result","subtype":"success","is_error":true,"result":"Claude usage limit reached"}` + "\n"
+	bare := `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":` + strconv.FormatInt(reset, 10) +
+		`,"isUsingOverage":false}}` + "\n"
+	for name, c := range map[string]struct {
+		events  string
+		billing string
+	}{
+		"with a window":    {rejectedEvent(reset), llm.BillingPlan},
+		"without a window": {bare, ""},
+		"error text only":  {window(""), ""},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(name+"/strict="+strconv.FormatBool(strict), func(t *testing.T) {
+				a, _ := tokenAgent(t, initOnly+c.events+limit)
+				a.Strict = strict
+				res, err := a.Run(context.Background(), llm.Request{})
+				if !errors.Is(err, llm.ErrQuota) || errors.Is(err, llm.ErrRefused) || res.Billing != c.billing || res.Text != "" {
+					t.Errorf("res = %+v err = %v", res, err)
+				}
+			})
 		}
 	}
 }
