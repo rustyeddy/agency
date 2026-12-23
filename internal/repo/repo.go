@@ -102,6 +102,12 @@ func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
 
 var errNoGH = errors.New("gh is required to read GitHub: install it and run `gh auth login`")
 
+// RefusePartialClone fails if the checkout at dir is a partial clone. It only
+// reads the git configuration seen from dir.
+func RefusePartialClone(ctx context.Context, dir string) error {
+	return (&Repo{Root: dir}).refusePartialClone(ctx)
+}
+
 // refusePartialClone fails for a partial clone. There a missing object makes
 // git fetch it from the promisor remote, writing to the checkout and running
 // transport programs; GIT_NO_LAZY_FETCH stops that only from git 2.44 on.

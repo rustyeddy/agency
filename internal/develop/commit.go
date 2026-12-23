@@ -3,13 +3,18 @@ package develop
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -19,7 +24,9 @@ const (
 	// listLimit bounds a file listing; a longer one is an error, not cut short.
 	listLimit = 8 << 20
 
-	gitlinkMode = "160000"
+	gitlinkMode    = "160000"
+	symlinkMode    = "120000"
+	executableMode = "100755"
 )
 
 // Identity is the author and committer of the commits Deliver makes.
@@ -101,11 +108,17 @@ func (t *tree) onBranch(ctx context.Context, head string) error {
 	return nil
 }
 
-// intact is onBranch with no tracked or unignored file differing from head, and
-// nothing in the directory of any gitlink, which git does not look into.
+// intact is onBranch with no tracked or unignored file differing from head,
+// nothing in the directory of any gitlink, which git does not look into, and
+// every file that head changed from the base holding the committed bytes (see
+// sameBytes). It rebuilds the index from head, so that a flag such as
+// assume-unchanged or skip-worktree cannot hide a change.
 // Nested repositories are not looked into, so that nothing they configure runs.
 func (t *tree) intact(ctx context.Context, head string) error {
 	if err := t.onBranch(ctx, head); err != nil {
+		return err
+	}
+	if err := t.reset(ctx, head); err != nil {
 		return err
 	}
 	if err := t.emptyGitlinks(ctx, head); err != nil {
@@ -118,7 +131,97 @@ func (t *tree) intact(ctx context.Context, head string) error {
 	if out != "" {
 		return fmt.Errorf("files differ from commit %s: %s", head, names(strings.Split(strings.TrimSuffix(out, "\n"), "\n")))
 	}
+	return t.sameBytes(ctx, head)
+}
+
+// sameBytes fails unless every file that differs between the base and commit is
+// in the worktree exactly as committed: the same raw bytes (a symlink's target
+// text), type and executable bit, and no file where one was deleted. git status
+// does not show this, as it converts a file (line endings, for one) before
+// comparing. Files unchanged from the base are not compared: checkout may
+// legitimately have converted them.
+func (t *tree) sameBytes(ctx context.Context, commit string) error {
+	list, err := t.changes(ctx, t.wt.Base, commit)
+	if err != nil {
+		return err
+	}
+	var differ []string
+	for _, c := range list {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		same, err := t.asCommitted(c)
+		if err != nil {
+			return fmt.Errorf("compare %q with commit %s: %w", c.path, commit, err)
+		}
+		if !same {
+			differ = append(differ, c.path)
+		}
+	}
+	if len(differ) > 0 {
+		return fmt.Errorf("the worktree does not hold the bytes or mode of commit %s (a line-ending or other conversion?): %s", commit, names(differ))
+	}
 	return nil
+}
+
+// asCommitted reports whether the worktree holds c's new side.
+func (t *tree) asCommitted(c change) (bool, error) {
+	path := filepath.Join(t.wt.Path, filepath.FromSlash(c.path))
+	fi, err := os.Lstat(path)
+	if c.status == "D" {
+		switch {
+		case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+			return true, nil
+		case err != nil:
+			return false, err
+		}
+		// A directory, or a path now reached through a symlink, is not the file.
+		for dir := filepath.Dir(path); dir != filepath.Clean(t.wt.Path); dir = filepath.Dir(dir) {
+			if p, err := os.Lstat(dir); err != nil || p.Mode()&fs.ModeSymlink != 0 {
+				return err == nil, err
+			}
+		}
+		return fi.IsDir(), nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	var content []byte
+	switch {
+	case c.mode == symlinkMode:
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			return false, nil
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return false, err
+		}
+		content = []byte(target)
+	case !fi.Mode().IsRegular():
+		return false, nil
+	// Windows has no executable bit.
+	case runtime.GOOS != "windows" && (fi.Mode()&0o100 != 0) != (c.mode == executableMode):
+		return false, nil
+	default:
+		if content, err = os.ReadFile(path); err != nil {
+			return false, err
+		}
+	}
+	return blobID(content, len(c.sha)) == c.sha, nil
+}
+
+// blobID is the name git gives content as a blob, in the object format whose
+// names have length digits.
+func blobID(content []byte, length int) string {
+	h := sha1.New()
+	if length == 2*sha256.Size {
+		h = sha256.New()
+	}
+	fmt.Fprintf(h, "blob %d\x00", len(content))
+	h.Write(content)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (t *tree) emptyGitlinks(ctx context.Context, rev string) error {
@@ -167,9 +270,12 @@ func (t *tree) ignored(ctx context.Context) (map[string]bool, error) {
 
 // nested lists the directories below the worktree's root, slash separated, that
 // hold a .git of their own. It runs no git.
-func (t *tree) nested() (map[string]bool, error) {
+func (t *tree) nested(ctx context.Context) (map[string]bool, error) {
 	set := map[string]bool{}
 	err := filepath.WalkDir(t.wt.Path, func(path string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil || d.Name() != ".git" {
 			return err
 		}
@@ -212,7 +318,9 @@ func names(list []string) string {
 	return fmt.Sprintf("%q", list)
 }
 
-type change struct{ mode, status, path string }
+// change is one path that differs between two trees; mode and sha are those of
+// the newer side.
+type change struct{ mode, sha, status, path string }
 
 // changes lists what differs between two trees.
 func (t *tree) changes(ctx context.Context, from, to string) ([]change, error) {
@@ -228,7 +336,7 @@ func (t *tree) changes(ctx context.Context, from, to string) ([]change, error) {
 		if len(meta) != 5 {
 			return nil, errors.New("git diff-tree: cannot read its output")
 		}
-		list = append(list, change{mode: meta[1], status: meta[4], path: fields[i+1]})
+		list = append(list, change{mode: meta[1], sha: meta[3], status: meta[4], path: fields[i+1]})
 	}
 	return list, nil
 }

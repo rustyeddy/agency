@@ -4,8 +4,11 @@ package develop
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,15 +53,96 @@ func TestLiveDeliver(t *testing.T) {
 			CheckOptions: CheckOptions{Image: "docker.io/library/golang:1.25.1-bookworm"},
 			Checks:       []Check{check("go", "vet", "./..."), check("go", "test", "./...")}})
 	for i, r := range report.Rounds {
-		t.Logf("round %d: commit %s, checks %d (last error %q), verdict %+v, summary %q",
-			i+1, r.Commit, len(r.Checks), r.Checks[len(r.Checks)-1].Err, r.Verdict, r.Summary)
+		t.Log(describeRound(i, r))
 	}
 	t.Logf("calls %+v", report.Calls)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Deliver: %v", err)
 	}
-	if len(report.Rounds) != 3 || report.Rounds[0].Verdict != nil || report.Rounds[1].Verdict == nil ||
-		report.Rounds[1].Verdict.Verdict != VerdictBlocked || report.Commit != report.Rounds[2].Commit {
-		t.Errorf("report = %+v", report)
+	if err := liveSequence(report, 2); err != nil {
+		t.Errorf("%v; report = %+v", err, report)
+	}
+}
+
+// describeRound is one log line about a round, which may have run no check.
+func describeRound(i int, r Round) string {
+	last := ""
+	if n := len(r.Checks); n > 0 {
+		last = r.Checks[n-1].Err
+	}
+	return fmt.Sprintf("round %d: commit %s, checks %d (last error %q), verdict %+v, summary %q",
+		i+1, r.Commit, len(r.Checks), last, r.Verdict, r.Summary)
+}
+
+// liveSequence fails unless round 1 failed a check on its commit, round 2
+// passed all checks and was blocked, and round 3 passed and was approved.
+func liveSequence(report Report, checks int) error {
+	if len(report.Rounds) != 3 {
+		return fmt.Errorf("%d rounds, want 3", len(report.Rounds))
+	}
+	for i, r := range report.Rounds {
+		if len(r.Checks) == 0 {
+			return fmt.Errorf("round %d ran no check", i+1)
+		}
+		for j, c := range r.Checks {
+			if c.Commit != r.Commit {
+				return fmt.Errorf("round %d check %d ran on %s, not %s", i+1, j+1, c.Commit, r.Commit)
+			}
+			if failed := c.Err != ""; failed != (i == 0 && j == len(r.Checks)-1) {
+				return fmt.Errorf("round %d check %d: error %q", i+1, j+1, c.Err)
+			}
+		}
+		if i > 0 && len(r.Checks) != checks {
+			return fmt.Errorf("round %d ran %d of %d checks", i+1, len(r.Checks), checks)
+		}
+	}
+	r := report.Rounds
+	switch {
+	case r[0].Verdict != nil:
+		return errors.New("round 1 was reviewed")
+	case r[1].Verdict == nil || r[1].Verdict.Verdict != VerdictBlocked:
+		return errors.New("round 2 was not blocked")
+	case r[2].Verdict == nil || r[2].Verdict.Verdict != VerdictApprove:
+		return errors.New("round 3 was not approved")
+	case report.Commit != r[2].Commit:
+		return errors.New("the report does not name round 3's commit")
+	}
+	return nil
+}
+
+// The live test's own checking, without models.
+func TestLiveSequence(t *testing.T) {
+	bare := Report{Rounds: []Round{{}, {}, {}}}
+	if got := describeRound(0, bare.Rounds[0]); !strings.Contains(got, "checks 0") {
+		t.Errorf("describeRound = %q", got)
+	}
+	if err := liveSequence(bare, 1); err == nil {
+		t.Error("rounds without checks passed")
+	}
+	round := func(commit, failure, verdict string) Round {
+		r := Round{Commit: commit, Checks: []CheckResult{{Commit: commit, Err: failure}}}
+		if verdict != "" {
+			r.Verdict = &Verdict{Verdict: verdict}
+		}
+		return r
+	}
+	good := func() Report {
+		return Report{Commit: "c", Rounds: []Round{round("a", "failed", ""), round("b", "", VerdictBlocked), round("c", "", VerdictApprove)}}
+	}
+	if err := liveSequence(good(), 1); err != nil {
+		t.Error(err)
+	}
+	for name, spoil := range map[string]func(*Report){
+		"round 1 passed": func(r *Report) { r.Rounds[0].Checks[0].Err = "" },
+		"round 2 failed": func(r *Report) { r.Rounds[1].Checks[0].Err = "x" },
+		"other commit":   func(r *Report) { r.Rounds[2].Checks[0].Commit = "a" },
+		"not approved":   func(r *Report) { r.Rounds[2].Verdict = nil },
+		"not the commit": func(r *Report) { r.Commit = "b" },
+	} {
+		r := good()
+		spoil(&r)
+		if err := liveSequence(r, 1); err == nil {
+			t.Errorf("%s passed", name)
+		}
 	}
 }

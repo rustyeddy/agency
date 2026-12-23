@@ -67,6 +67,10 @@ type CheckOptions struct {
 	// os.UserCacheDir and the directories above it are trusted and not checked.
 	// Not used in Host mode.
 	GoCache string
+
+	// afterEach, if set, is called after each check that ran, failed ones
+	// included. An error stops the run of checks.
+	afterEach func(Check) error
 }
 
 // CheckResult is what one check did, as observed by this package.
@@ -163,7 +167,9 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 		}
 		err = runCheck(ctx, dir, box, c, &res)
 		// Looked at even when ctx was cancelled during the check.
-		after, herr := git(context.WithoutCancel(ctx), dir, "rev-parse", "--verify", "HEAD")
+		hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), headTimeout)
+		after, herr := git(hctx, dir, "rev-parse", "--verify", "HEAD")
+		cancel()
 		switch {
 		case herr != nil:
 			err = errors.Join(fmt.Errorf("HEAD could not be read after the check (was %s): %w", head, herr), err)
@@ -178,12 +184,21 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 			res.Err = err.Error()
 		}
 		results = append(results, res)
+		if opts.afterEach != nil {
+			if aerr := opts.afterEach(c); aerr != nil {
+				return results, fmt.Errorf("run checks: %w", errors.Join(aerr, err))
+			}
+		}
 		if err != nil {
 			return results, fmt.Errorf("run checks: check %d %q failed: %w", i+1, c.Argv, err)
 		}
 	}
 	return results, nil
 }
+
+// headTimeout bounds reading HEAD after a check, which ignores the caller's
+// cancellation. A variable for tests.
+var headTimeout = 10 * time.Second
 
 // checkBox is what every containerized check of one run shares.
 type checkBox struct {

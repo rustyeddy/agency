@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/internal/llm"
+	"github.com/rustyeddy/agency/internal/repo"
 )
 
 const (
@@ -37,8 +38,12 @@ type DeliverOptions struct {
 	CheckOptions CheckOptions
 	Author       Identity // Of the commits.
 
-	Timeout  time.Duration // Of the whole run. Zero means 2 hours.
-	MaxCalls int           // Model calls, coder's and reviewer's. Zero means 6.
+	// Timeout is of the whole run; zero means 2 hours. The run can end later
+	// than this: creating the worktree ignores the deadline and has its own
+	// one-minute limit, and short cleanup steps (stopping a check, reading HEAD
+	// after it) still run.
+	Timeout  time.Duration
+	MaxCalls int // Model calls, coder's and reviewer's. Zero means 6.
 	// MaxUSD caps what metered calls (those not billed to a plan) may cost
 	// together; zero means no cap. With a cap, a metered call of unknown cost
 	// ends the run. No call is started once the cap is reached, but the call that
@@ -86,6 +91,8 @@ var (
 // Deliver takes an approved plan to a reviewed commit on a new branch in a new
 // worktree of checkout. It never pushes, merges or deletes anything.
 //
+// A partial clone is refused before anything is written.
+//
 // It does what Start does, then, for at most 1 + 2 rounds: the coder changes
 // the worktree; agency commits every change on top of the previous head; the
 // checks run on that commit; and, only if all passed, the reviewer reviews it.
@@ -96,9 +103,17 @@ var (
 // configures runs when committing, and a nested repository is never committed.
 // Checks see the worktree, ignored files included, which the commit does not
 // hold; a coder call that leaves a new ignored file therefore fails the run.
-// A change to an ignored file that already existed is NOT detected. A check or
-// reviewer that moves HEAD, or changes tracked or unignored files, fails the
-// run.
+// A change to an ignored file that already existed is NOT detected. A reviewer,
+// or any one check, that moves HEAD or changes tracked or unignored files fails
+// the run; the worktree is looked at after each check. Not detected is a check
+// that changes files and restores them itself. New ignored files that checks
+// make are allowed, as builds make them, so a later check or round may see what
+// an earlier one left there.
+//
+// Every file that differs from the base must be in the worktree byte for byte
+// as committed, with the same type and executable bit, so a conversion such as
+// eol=crlf on a changed file fails the run. Files unchanged from the base are
+// not compared, as checkout may legitimately convert them.
 //
 // Checks that could not be run (see ErrCheckNotRun, and an executable missing on
 // the host) end the run without using a fix round. In a container, exit status
@@ -188,7 +203,17 @@ func (d *delivery) validate() error {
 	return nil
 }
 
+// beforeApproval runs between the last step of a delivery and the last look at
+// the context. It is a seam for tests.
+var beforeApproval = func() {}
+
 func (d *delivery) run(ctx context.Context, checkout string, approval Approval) error {
+	// Before setup: there, reading a missing object could fetch it.
+	if checkout != "" {
+		if err := repo.RefusePartialClone(ctx, checkout); err != nil {
+			return err
+		}
+	}
 	run, err := setup(ctx, checkout, d.plan, approval, Options{Dir: d.opts.Dir})
 	d.report.Worktree, d.report.PlanDigest = run.Worktree, run.PlanDigest
 	if err != nil {
@@ -220,6 +245,10 @@ func (d *delivery) run(ctx context.Context, checkout string, approval Approval) 
 				return err
 			}
 			if len(blocking) == 0 {
+				beforeApproval()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				d.report.Commit = head
 				return nil
 			}
@@ -279,7 +308,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 	if err != nil {
 		return "", err
 	}
-	nested, err := t.nested()
+	nested, err := t.nested(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -292,7 +321,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 		return "", fmt.Errorf("after the coder: %w", err)
 	}
 	// Before any git command that could look into one.
-	after, err := t.nested()
+	after, err := t.nested(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -322,13 +351,23 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 // coder can be told about, or an error that ends the run.
 func (d *delivery) check(ctx context.Context, head string, r *Round) (*CheckResult, error) {
 	t := d.tree
-	results, cerr := RunChecks(ctx, t.wt.Path, d.opts.Checks, d.opts.CheckOptions)
+	// Looked at after each check: a later one could pass on what an earlier one
+	// changed, and put it back.
+	var changed error
+	opts := d.opts.CheckOptions
+	opts.afterEach = func(c Check) error {
+		if err := t.intact(ctx, head); err != nil {
+			changed = fmt.Errorf("after check %q: %w", c.Argv, err)
+		}
+		return changed
+	}
+	results, cerr := RunChecks(ctx, t.wt.Path, d.opts.Checks, opts)
 	r.Checks = results
 	if ctx.Err() != nil {
 		return nil, errors.Join(ctx.Err(), cerr)
 	}
-	if err := t.intact(ctx, head); err != nil {
-		return nil, errors.Join(fmt.Errorf("after the checks: %w", err), cerr)
+	if changed != nil {
+		return nil, cerr // It wraps changed.
 	}
 	if cerr == nil {
 		return nil, nil

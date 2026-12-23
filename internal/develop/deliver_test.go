@@ -477,6 +477,11 @@ func TestDeliverStaleSHA(t *testing.T) {
 	want(t, report, err, OutcomeFailed, "is about commit")
 }
 
+// Covers: hooks in the hooks directory, a content filter's clean and process
+// commands, commit signing (gpg.program), core.editor, core.fsmonitor,
+// diff.external and a configuration-defined hook (hook.evil.*). Git from before
+// configured hooks existed, 2.43 for one, ignores that last one, so there the
+// test proves nothing about it.
 func TestDeliverRunsNothingTheRepositoryConfigures(t *testing.T) {
 	r := newRig(t)
 	marker := filepath.Join(t.TempDir(), "ran")
