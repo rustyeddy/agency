@@ -9,6 +9,14 @@ import (
 	"syscall"
 )
 
+// fileID is the device and inode of the file fi describes.
+func fileID(fi fs.FileInfo) (dev, ino uint64) {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Dev), uint64(st.Ino)
+	}
+	return 0, 0
+}
+
 // checkOwner fails unless fi belongs to the operator and nobody else may write
 // to it.
 func checkOwner(fi fs.FileInfo) error {

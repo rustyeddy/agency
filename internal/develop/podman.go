@@ -28,8 +28,10 @@ const (
 
 // podmanEnvNames are the only variables of the host the podman client receives,
 // when set. None of them is passed on to the container. CONTAINERS_CONF_OVERRIDE
-// is among what is left out.
-var podmanEnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+// is among what is left out, and so is XDG_CONFIG_HOME: podman then reads the
+// operator's storage.conf and the like from $HOME/.config alone, where
+// checkMountsConf looks.
+var podmanEnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR",
 	"XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS"}
 
 // lookPodman returns the podman executable: path, or "podman" on PATH.
@@ -50,7 +52,8 @@ func containerName(prefix string) (string, error) {
 }
 
 // podmanConfig is all the containers.conf that agency's podman reads: nothing
-// added to a container. The hooks directory is one that agency keeps empty.
+// added to a container. The hooks directory is one that agency makes and
+// requires to be empty.
 const podmanConfig = `[containers]
 volumes = []
 mounts = []
@@ -68,20 +71,35 @@ hooks_dir = [%q]
 // none, and "localhost" would not resolve.
 const hostsFile = "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
 
-// mountsConfFiles lists the mounts.conf files rootless podman reads mounts from.
-// A variable so that tests do not depend on the machine's.
-var mountsConfFiles = func() []string {
-	files := []string{"/etc/containers/mounts.conf", "/usr/share/containers/mounts.conf"}
-	if home := os.Getenv("HOME"); home != "" {
-		files = append(files, filepath.Join(home, ".config", "containers", "mounts.conf"))
+// mountsConfFiles lists the mounts.conf files that rootless podman, run with
+// env, may read mounts from. A variable so that tests do not depend on the
+// machine's.
+var mountsConfFiles = func(env []string) ([]string, error) {
+	vars := map[string]string{}
+	for _, v := range env {
+		name, value, _ := strings.Cut(v, "=")
+		vars[name] = value
 	}
-	return files
+	// Without HOME podman finds a home directory itself, which this cannot know.
+	if !filepath.IsAbs(vars["HOME"]) {
+		return nil, errors.New("HOME is not an absolute path, so podman's mounts.conf cannot be found")
+	}
+	files := []string{"/etc/containers/mounts.conf", "/usr/share/containers/mounts.conf",
+		filepath.Join(vars["HOME"], ".config", "containers", "mounts.conf")}
+	if config := vars["XDG_CONFIG_HOME"]; config != "" {
+		files = append(files, filepath.Join(config, "containers", "mounts.conf"))
+	}
+	return files, nil
 }
 
 // checkMountsConf fails if a mounts.conf could add mounts to a container. No
 // containers.conf setting turns those files off.
-func checkMountsConf() error {
-	for _, f := range mountsConfFiles() {
+func checkMountsConf(env []string) error {
+	files, err := mountsConfFiles(env)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
 		fi, err := os.Stat(f)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -99,19 +117,41 @@ type podmanSetup struct {
 	path  string
 	env   []string // Of the podman client, CONTAINERS_CONF included.
 	hosts string   // The -v argument for /etc/hosts.
+	hooks string   // The hooks directory containers.conf names.
 }
 
-// rootlessPodman holds the paths of the executables that have reported running
-// rootless. Only success is kept.
+// preStart is checked immediately before every container is started: no
+// mounts.conf adds mounts and the hooks directory is empty. A change between
+// this and podman reading them is not seen.
+func (s podmanSetup) preStart() error {
+	if err := checkMountsConf(s.env); err != nil {
+		return err
+	}
+	hooks, err := os.ReadDir(s.hooks)
+	if err != nil {
+		return fmt.Errorf("podman hooks directory: %w", err)
+	}
+	if len(hooks) > 0 {
+		return fmt.Errorf("podman hooks directory %s is not empty: podman would run its hooks for agency's containers", s.hooks)
+	}
+	return nil
+}
+
+// executable identifies the file at a path, so that a replaced one is told apart.
+type executable struct {
+	path        string
+	dev, ino    uint64
+	size, mtime int64
+}
+
+// rootlessPodman holds the executables that have reported running rootless.
+// Only success is kept.
 var rootlessPodman sync.Map
 
-// preparePodman checks the host's mounts.conf files (every time), writes
-// agency's podman configuration, and refuses a podman that is not rootless.
+// preparePodman writes agency's podman configuration, runs the preStart checks,
+// and refuses a podman that is not rootless.
 func preparePodman(ctx context.Context, path string) (podmanSetup, error) {
 	s := podmanSetup{path: path}
-	if err := checkMountsConf(); err != nil {
-		return s, err
-	}
 	base, err := os.UserCacheDir()
 	if err != nil {
 		return s, fmt.Errorf("podman configuration: %w", err)
@@ -120,12 +160,11 @@ func preparePodman(ctx context.Context, path string) (podmanSetup, error) {
 	if err != nil {
 		return s, fmt.Errorf("podman configuration: %w", err)
 	}
-	hooks, err := privateDir(base, "agency", "podman", "hooks.d")
-	if err != nil {
+	if s.hooks, err = privateDir(base, "agency", "podman", "hooks.d"); err != nil {
 		return s, fmt.Errorf("podman configuration: %w", err)
 	}
 	conf, hosts := filepath.Join(dir, "containers.conf"), filepath.Join(dir, "hosts")
-	for file, content := range map[string]string{conf: fmt.Sprintf(podmanConfig, hooks), hosts: hostsFile} {
+	for file, content := range map[string]string{conf: fmt.Sprintf(podmanConfig, s.hooks), hosts: hostsFile} {
 		if err := writeFile(file, content); err != nil {
 			return s, fmt.Errorf("podman configuration: %w", err)
 		}
@@ -134,7 +173,16 @@ func preparePodman(ctx context.Context, path string) (podmanSetup, error) {
 		return s, err
 	}
 	s.env = append(proc.Env(os.Getenv, podmanEnvNames), "CONTAINERS_CONF="+conf)
-	if _, ok := rootlessPodman.Load(path); ok {
+	if err := s.preStart(); err != nil {
+		return s, err
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return s, fmt.Errorf("podman: %w", err)
+	}
+	key := executable{path: path, size: fi.Size(), mtime: fi.ModTime().UnixNano()}
+	key.dev, key.ino = fileID(fi)
+	if _, ok := rootlessPodman.Load(key); ok {
 		return s, nil
 	}
 	res, err := proc.Run(ctx, proc.Spec{Path: path, Args: []string{"info", "--format", "json"},
@@ -155,7 +203,7 @@ func preparePodman(ctx context.Context, path string) (podmanSetup, error) {
 	if !info.Host.Security.Rootless {
 		return s, errors.New("podman does not report running rootless; refusing to run containers")
 	}
-	rootlessPodman.Store(path, true)
+	rootlessPodman.Store(key, true)
 	return s, nil
 }
 

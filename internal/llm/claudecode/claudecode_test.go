@@ -3,15 +3,20 @@
 package claudecode
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
+	"unicode/utf16"
 
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/proc"
@@ -662,7 +667,7 @@ func TestTokenEnv(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 
-	for name, want := range map[string]string{"UNSET": "UNSET", value: "not an environment variable name"} {
+	for name, want := range map[string]string{"NOT_SET": "NOT_SET", value: "not an environment variable name"} {
 		bin, data := fakeClaude(t, planAuth)
 		a := New(bin, "m", "", env(vars))
 		a.TokenEnv = name
@@ -692,6 +697,7 @@ func TestCostKnownAndUnknown(t *testing.T) {
 
 func TestStrictResultCheck(t *testing.T) {
 	const ok = `"type":"result","subtype":"success","is_error":false`
+	const unverified = "could not be fully verified"
 	for name, tc := range map[string]struct{ run, want string }{
 		"two results":             {resultOK + resultOK, "2 result events"},
 		"error then success":      {`{"type":"result","subtype":"error_max_turns","is_error":true}` + "\n" + resultOK, "2 result events"},
@@ -700,18 +706,23 @@ func TestStrictResultCheck(t *testing.T) {
 		"no result":               {"", "without a result"},
 		"is_error absent":         {`{"type":"result","subtype":"success","result":"x"}`, "no is_error"},
 		"is_error null":           {`{"type":"result","subtype":"success","is_error":null}`, "no is_error"},
-		"is_error not a bool":     {`{"type":"result","subtype":"success","is_error":"no"}`, "bad is_error"},
+		"is_error not a bool":     {`{"type":"result","subtype":"success","is_error":"no"}`, unverified},
+		"result absent":           {`{` + ok + `}`, "no result string"},
+		"result null":             {`{` + ok + `,"result":null}`, "no result string"},
+		"result by other case":    {`{` + ok + `,"Result":"x"}`, "no result string"},
+		"result empty":            {`{` + ok + `,"result":""}`, "no text"},
+		"bad usage":               {`{` + ok + `,"result":"x","usage":{"input_tokens":"many"}}`, unverified},
 		"subtype absent":          {`{"type":"result","is_error":false,"result":"x"}`, "no subtype"},
-		"result not a string":     {`{` + ok + `,"result":7}`, "bad result"},
-		"cut-off after success":   {resultOK + `{"type":"result","subtype":"succ`, "malformed result"},
-		"cut-off alone":           {`{"type": "result",`, "malformed result"},
-		"other case key":          {`{"Type":"result","subtype":"success","is_error":false,"result":"x"}`, "without a result"},
-		"cut-off, type not first": {resultOK + `{"subtype":"success","result":"x","type":`, "malformed result"},
-		"duplicate key":           {`{` + ok + `,"result":"a","result":"b"}`, `duplicate key "result"`},
-		"duplicate by case":       {`{` + ok + `,"result":"a","Result":"b"}`, "duplicate key"},
+		"result not a string":     {`{` + ok + `,"result":7}`, unverified},
+		"cut-off after success":   {resultOK + `{"type":"result","subtype":"succ`, unverified},
+		"cut-off alone":           {`{"type": "result",`, unverified},
+		"other case key":          {`{"Type":"result","subtype":"success","is_error":false,"result":"x"}`, "no type"},
+		"cut-off, type not first": {resultOK + `{"subtype":"success","result":"x","type":`, unverified},
+		"duplicate key":           {`{` + ok + `,"result":"a","result":"b"}`, unverified},
+		"duplicate by case":       {`{` + ok + `,"result":"a","Result":"b"}`, unverified},
 		"malformed error result":  {`{"type":"result","is_error":true,"result":"gave up"}`, "no subtype"},
-		"other noise":             {"not json\n" + resultOK, ""},
-		"truncated":               {resultOK + strings.Repeat("x", outputLimit), "output exceeded"},
+		"other noise":             {"not json\n" + resultOK, unverified},
+		"truncated":               {resultOK + strings.Repeat("x", outputLimit), "output was truncated"},
 		"success":                 {resultOK, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -926,43 +937,6 @@ func TestViolationsAreStickyAcrossTheStream(t *testing.T) {
 	}
 }
 
-func TestUndecodableBillingEventsFailClosed(t *testing.T) {
-	badInit := strings.Replace(initOnly, `["Glob","Grep","Read"]`, `"Glob,Grep,Read"`, 1)
-	badLimit := strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":"false"`, 1)
-	unrelated := `{"type":"assistant","subtype":"init","tools":"Bash"}` + "\n" +
-		`{"type":"system","subtype":"status","model":1}` + "\n"
-	limit := `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Claude usage limit reached"}` + "\n"
-	for name, c := range map[string]struct {
-		events string
-		want   error // nil means the call succeeds.
-	}{
-		"bad init then clean init":        {badInit + initOnly + allowedEvent + resultOK, ErrAPIBilling},
-		"bad init with a limit":           {badInit + initOnly + allowedEvent + limit, ErrAPIBilling},
-		"bad rate limit then clean event": {initOnly + badLimit + allowedEvent + resultOK, ErrExtraUsage},
-		"bad rate limit with a limit":     {initOnly + badLimit + allowedEvent + limit, ErrExtraUsage},
-		"bad unrelated events":            {unrelated + initPlan + resultOK, nil},
-	} {
-		for _, strict := range []bool{false, true} {
-			t.Run(name+"/strict="+strconv.FormatBool(strict), func(t *testing.T) {
-				bin, data := fakeClaude(t, planAuth)
-				write(t, filepath.Join(data, "run.out"), c.events)
-				a := New(bin, "m", "", env(nil))
-				a.Strict = strict
-				res, err := a.Run(context.Background(), llm.Request{})
-				if c.want == nil {
-					if err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
-						t.Errorf("res = %+v err = %v", res, err)
-					}
-					return
-				}
-				if !errors.Is(err, c.want) || errors.Is(err, llm.ErrQuota) || res.Billing != "" || res.Text != "" {
-					t.Errorf("res = %+v err = %v, want %v", res, err, c.want)
-				}
-			})
-		}
-	}
-}
-
 func TestLaterFinishingLimitDoesNotShortenTheBlock(t *testing.T) {
 	a := New("claude", "m", "", env(nil))
 	now := time.Now()
@@ -984,5 +958,273 @@ func TestLaterFinishingLimitDoesNotShortenTheBlock(t *testing.T) {
 func TestDeprecatedToolsAlias(t *testing.T) {
 	if len(Tools) == 0 || &Tools[0] != &DefaultTools[0] {
 		t.Errorf("Tools = %v", Tools)
+	}
+}
+
+// Output that cannot be verified as a whole never confirms plan billing, in
+// either mode, is never moved to a fallback, and still has its limit remembered.
+func TestUnverifiableStreamsAreRefused(t *testing.T) {
+	apiKeyTwice := strings.Replace(initOnly, `"apiKeySource":"none"`, `"apiKeySource":"ANTHROPIC_API_KEY","apiKeySource":"none"`, 1)
+	byCase := strings.Replace(initOnly, `"apiKeySource":"none"`, `"apiKeySource":"ANTHROPIC_API_KEY","APIKEYSOURCE":"none"`, 1)
+	overageTwice := strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":true,"isUsingOverage":false`, 1)
+	toolsTwice := strings.Replace(initOnly, `"tools":`, `"tools":["Bash"],"tools":`, 1)
+	broken := `{"type":"system","subtype":"init","apiKeySource":"ANTHROPIC_API_KEY",` + "\n"
+	for name, events := range map[string]string{
+		"apiKeySource twice":         apiKeyTwice + allowedEvent,
+		"apiKeySource twice by case": byCase + allowedEvent,
+		"nested isUsingOverage":      initOnly + overageTwice,
+		"tools twice":                toolsTwice + allowedEvent,
+		"key twice in an array":      initPlan + `{"type":"assistant","message":{"content":[{"a":1,"a":2}]}}` + "\n",
+		"broken init then clean":     broken + initPlan,
+		"broken unrelated line":      "not json\n" + initPlan, // Ignored by earlier versions.
+		"two objects on a line":      "{} {}\n" + initPlan,
+		"not an object":              "[]\n" + initPlan,
+		"init of the wrong shape":    strings.Replace(initOnly, `["Glob","Grep","Read"]`, `"Glob,Grep,Read"`, 1) + initPlan,
+		"rate limit of wrong shape":  initPlan + strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":"false"`, 1),
+		"type not a string":          `{"type":1}` + "\n" + initPlan,
+		"over-long line":             initPlan + `{"a":"` + strings.Repeat("x", outputLimit) + `"}` + "\n",
+		"truncated":                  initPlan + resultOK + strings.Repeat("\n", outputLimit),
+	} {
+		for _, strict := range []bool{false, true} {
+			for _, end := range []string{resultOK, `{"type":"result","subtype":"success","is_error":true,"result":"Claude usage limit reached"}` + "\n"} {
+				t.Run(fmt.Sprintf("%s/strict=%v/limit=%v", name, strict, end != resultOK), func(t *testing.T) {
+					bin, data := fakeClaude(t, planAuth)
+					limit := ""
+					if end != resultOK {
+						limit = rejectedEvent(99999999999)
+					}
+					// The limit comes first, so that no case loses it.
+					write(t, filepath.Join(data, "run.out"), limit+events+end)
+					a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+					a.Strict = strict
+					res, err := a.Run(context.Background(), llm.Request{})
+					if !errors.Is(err, ErrAPIBilling) || !errors.Is(err, llm.ErrRefused) || errors.Is(err, llm.ErrQuota) ||
+						!strings.Contains(err.Error(), "stream could not be fully verified") || res.Billing != "" || res.Text != "" {
+						t.Fatalf("res = %+v err = %v", res, err)
+					}
+					if q, qerr := a.Quota(context.Background()); limit != "" && (qerr != nil || !q.Reached) {
+						t.Errorf("the limit is remembered: %+v %v", q, qerr)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestVerifiableStreamsAreAccepted(t *testing.T) {
+	unrelated := `{"type":"assistant","subtype":"init","tools":"Bash"}` + "\n" +
+		`{"type":"system","subtype":"status","model":1,"cost":1e999}` + "\n" +
+		`{"type":"user","message":{"a":{"k":1},"b":{"k":2},"c":[{"k":1},{"k":2}]}}` + "\n\n  \r\n"
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), unrelated+initPlan+resultOK)
+	for _, strict := range []bool{false, true} {
+		a := New(bin, "m", "", env(nil))
+		a.Strict = strict
+		if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan || res.Text != "hello" {
+			t.Errorf("strict %v: res = %+v err = %v", strict, res, err)
+		}
+	}
+}
+
+func TestScannerFailuresAreUnverified(t *testing.T) {
+	boom := errors.New("boom")
+	ev := parseStream(io.MultiReader(strings.NewReader(initPlan+resultOK), iotest.ErrReader(boom)))
+	if !errors.Is(ev.unverified, boom) || !ev.initSeen {
+		t.Errorf("read error: %v", ev.unverified)
+	}
+	ev = parse([]byte(initPlan + strings.Repeat("x", outputLimit+1)))
+	if !errors.Is(ev.unverified, bufio.ErrTooLong) {
+		t.Errorf("long line: %v", ev.unverified)
+	}
+	if ev = parse([]byte(initPlan + resultOK)); ev.unverified != nil {
+		t.Errorf("clean: %v", ev.unverified)
+	}
+}
+
+// A call cut short in the middle of a line cannot be verified, and is still
+// recognised as a timeout.
+func TestTimeoutInTheMiddleOfALine(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out")
+	write(t, out, initPlan+`{"type":"assi`)
+	bin, _ := fakeClaude(t, planAuth)
+	a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+	a.Timeout = time.Second
+	res, err := a.RunIn(context.Background(), t.TempDir(), llm.Request{}, WithLaunch(func(_ string, args, e []string) (Command, error) {
+		if args[0] == "-p" {
+			return Command{Path: "/bin/sh", Args: []string{"-c", "cat '" + out + "'; exec sleep 30"}, Env: e}, nil
+		}
+		return Command{Path: bin, Args: args, Env: e}, nil
+	}))
+	if !errors.Is(err, proc.ErrTimeout) || !errors.Is(err, ErrAPIBilling) || res.Billing != "" {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+}
+
+func TestStrictMalformedResultIsRefusedEvenWithALimit(t *testing.T) {
+	limit := `{"type":"result","subtype":"success","is_error":true,"result":"Claude usage limit reached"}` + "\n"
+	for name, c := range map[string]struct{ results, want string }{
+		"two results": {resultOK + limit, "2 result events"},
+		"no is_error": {`{"type":"result","subtype":"success","result":"usage limit reached"}` + "\n" + limit, "result events"},
+		"no subtype":  {`{"type":"result","is_error":true,"result":"Claude usage limit reached"}` + "\n", "no subtype"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), initOnly+rejectedEvent(99999999999)+c.results)
+			a := New(bin, "m", "", env(nil))
+			a.Strict = true
+			res, err := a.Run(context.Background(), llm.Request{})
+			if err == nil || errors.Is(err, llm.ErrQuota) || !strings.Contains(err.Error(), c.want) || res.Text != "" {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+			if q, qerr := a.Quota(context.Background()); qerr != nil || !q.Reached {
+				t.Errorf("the limit is remembered: %+v %v", q, qerr)
+			}
+		})
+	}
+}
+
+// oddToken holds characters that JSON writes in more than one way.
+const oddToken = `tok<en>&"q/uo\te-é`
+
+// jsonForms are oddToken as something other than this package might write it.
+func jsonForms(t *testing.T) map[string]string {
+	t.Helper()
+	b, err := json.Marshal(oddToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var every strings.Builder
+	for _, u := range utf16.Encode([]rune(oddToken)) {
+		fmt.Fprintf(&every, `\u%04x`, u)
+	}
+	return map[string]string{
+		"literal":      oddToken,
+		"marshalled":   strings.Trim(string(b), `"`),
+		"no HTML":      `tok<en>&\"q/uo\\te-é`,
+		"slash":        `tok<en>&\"q\/uo\\te-é`,
+		"every letter": every.String(),
+		"upper hex":    strings.ToUpper(every.String()[:2]) + every.String()[2:],
+	}
+}
+
+func assertNoForm(t *testing.T, forms map[string]string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("no error")
+	}
+	all := fmt.Sprintf("%v\n%+v\n%#v\n%s\n%q", err, err, err, err, err)
+	for u := errors.Unwrap(err); u != nil; u = errors.Unwrap(u) {
+		t.Errorf("the error unwraps to %T", u)
+	}
+	forms["quoted"] = strings.Trim(strconv.Quote(oddToken), `"`)
+	for name, f := range forms {
+		if name != "upper hex" && strings.Contains(all, f) {
+			t.Errorf("%s form in %s", name, all)
+		}
+	}
+}
+
+func TestEveryFormOfTheTokenIsRedacted(t *testing.T) {
+	forms := jsonForms(t)
+	delete(forms, "upper hex")
+	var printed []string
+	for _, f := range forms {
+		printed = append(printed, f)
+	}
+	all := strings.Join(printed, " | ")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	write(t, out, all+"\n")
+	bin, data := fakeClaude(t, planAuth)
+	write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+	for _, stage := range []string{"auth", "-p"} {
+		for name, launch := range map[string]LaunchFunc{
+			"launch error": func(_ string, args, e []string) (Command, error) {
+				if args[0] == stage {
+					return Command{}, fmt.Errorf("leaked %s: %w", all, os.ErrPermission)
+				}
+				return Command{Path: bin, Args: args, Env: e}, nil
+			},
+			"abort error": func(_ string, args, e []string) (Command, error) {
+				c := Command{Path: bin, Args: args, Env: e, Abort: func(context.Context) error { return errors.New(all) }}
+				if args[0] == stage {
+					c.Path, c.Args = "/bin/sh", []string{"-c", "exec sleep 30"}
+				}
+				return c, nil
+			},
+			"stderr": func(_ string, args, e []string) (Command, error) {
+				if args[0] == stage {
+					return Command{Path: "/bin/sh", Args: []string{"-c", "echo MARK >&2; cat '" + out + "' >&2; exit 1"}, Env: e}, nil
+				}
+				return Command{Path: bin, Args: args, Env: e}, nil
+			},
+		} {
+			t.Run(stage+" "+name, func(t *testing.T) {
+				a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": oddToken}))
+				a.TokenEnv, a.Strict = "MY_TOKEN", true
+				a.authTimeout, a.Timeout = time.Second, time.Second
+				_, err := a.RunIn(context.Background(), dir, llm.Request{}, WithLaunch(launch))
+				assertNoForm(t, jsonForms(t), err)
+				if !strings.Contains(err.Error(), redacted) {
+					t.Errorf("nothing was redacted: %v", err)
+				}
+			})
+		}
+	}
+	// The upper-case hex form, on its own.
+	if got := newSecret("\u00ff").text(`a \u00FF b`); got != "a "+redacted+" b" {
+		t.Errorf("upper hex: %q", got)
+	}
+}
+
+func TestRedactedErrorsKeepTheirSentinels(t *testing.T) {
+	sec := newSecret(secretToken)
+	for _, want := range []error{ErrAPIBilling, ErrExtraUsage, ErrToolPolicy, llm.ErrQuota, llm.ErrRefused, llm.ErrQuotaUnknown,
+		proc.ErrTimeout, context.Canceled, context.DeadlineExceeded, os.ErrNotExist, os.ErrPermission} {
+		// The token is in a wrapped value, not only in the outermost text.
+		orig := fmt.Errorf("outer: %w; %w", errors.New(secretToken), want)
+		err := sec.error(orig)
+		if !errors.Is(err, want) || errors.Unwrap(err) != nil || strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), secretToken) {
+			t.Errorf("%v: %#v", want, err)
+		}
+	}
+	if err := sec.error(fmt.Errorf("x: %w", ErrExtraUsage)); !errors.Is(err, llm.ErrRefused) || errors.Is(err, ErrAPIBilling) {
+		t.Errorf("matched: %#v", err)
+	}
+}
+
+// A token given as TokenEnv by mistake is a valid variable name, and is not
+// repeated.
+func TestTokenThatLooksLikeAVariableNameIsNotEchoed(t *testing.T) {
+	for _, token := range []string{"sk_ant_oat01_AbC123", "AbCdEf0123456789", "ABCDEF0123456789", "A_" + strings.Repeat("B", 80)} {
+		a := New("claude", "m", "", env(map[string]string{}))
+		a.TokenEnv = token
+		_, err := a.Run(context.Background(), llm.Request{})
+		if err == nil || !strings.Contains(err.Error(), "empty or not set") || strings.Contains(fmt.Sprintf("%v %#v", err, err), token) {
+			t.Errorf("%s: %v", token, err)
+		}
+	}
+}
+
+// A process that ended with status 0 but left another holding its output open is
+// aborted too, and a failed abort is reported. This runs the real proc.Run.
+func TestAbortsAProcessLeftRunning(t *testing.T) {
+	for _, stage := range []string{"auth", "-p"} {
+		t.Run(stage, func(t *testing.T) {
+			bin, data := fakeClaude(t, planAuth)
+			write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+			boom, aborted := errors.New("abort failed"), 0
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+			_, err := a.RunIn(context.Background(), t.TempDir(), llm.Request{}, WithLaunch(func(_ string, args, e []string) (Command, error) {
+				c := Command{Path: bin, Args: args, Env: e, Abort: func(context.Context) error { aborted++; return boom }}
+				if args[0] == stage {
+					c.Path, c.Args = "/bin/sh", []string{"-c", "sleep 30 & exit 0"}
+				}
+				return c, nil
+			}))
+			if !errors.Is(err, boom) || aborted != 1 {
+				t.Fatalf("aborted %d, err = %v", aborted, err)
+			}
+		})
 	}
 }

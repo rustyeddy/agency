@@ -76,16 +76,24 @@ const claudePermissionMode = "acceptEdits"
 // # Podman
 //
 // Containers, for the coder and for checks, are run only by a podman whose
-// "podman info" says it is rootless (asked once per executable and process).
+// "podman info" says it is rootless (asked once per process for each
+// executable, as told apart by path, device, inode, size and modification time;
+// a change of podman's own configuration or environment is not noticed).
 // podman gets CONTAINERS_CONF naming a minimal file that agency writes under
 // os.UserCacheDir, in agency/podman, so no other containers.conf is read (the
 // operator's engine settings there do not apply either), never
 // CONTAINERS_CONF_OVERRIDE, and --no-hosts with a hosts file of agency's own.
+// Nor does it get XDG_CONFIG_HOME: podman's other per-user configuration, such
+// as storage.conf, is read from $HOME/.config, so an operator who keeps it
+// elsewhere finds that podman does not see it. os.UserCacheDir and the
+// directories above it are trusted and not checked.
 //
 // Prerequisite: /etc/containers/mounts.conf, /usr/share/containers/mounts.conf
-// and ~/.config/containers/mounts.conf must be absent or empty. Podman (4.9.3)
-// mounts what they list whatever containers.conf says, so a run is refused
-// otherwise. That is looked at before the run, not while it starts.
+// and $HOME/.config/containers/mounts.conf must be absent or empty, and HOME set.
+// Podman (4.9.3) mounts what they list whatever containers.conf says, so a
+// container is not started otherwise. That, and that the hooks directory is
+// empty, is looked at immediately before every start. A residual race remains: a
+// file made between the look and podman reading it is not seen.
 //
 // What remains assumed: the podman, its OCI runtime and helpers, the image, the
 // system's seccomp profile and the operator's storage.conf are trusted and add
@@ -112,7 +120,8 @@ const claudePermissionMode = "acceptEdits"
 // only after the call has run, so the worktree may have been changed. With
 // TokenEnv, what `auth status` and the session report for a setup token has not
 // been observed: unless they report the same as a stored login, the call is
-// refused.
+// refused. A call whose output cannot be verified as a whole is refused too
+// (see claudecode.Agent).
 //
 // # Reuse
 //
@@ -125,8 +134,10 @@ const claudePermissionMode = "acceptEdits"
 //
 // Code is safe to call concurrently on different worktrees, though calls already
 // running when the limit is reported are not stopped. A second call on a
-// worktree while one is running fails at once. That holds for one ClaudeCoder;
-// others, and other processes, are the caller's to keep apart.
+// worktree while one is running fails at once. The lock is this instance's
+// alone and goes by the path with symlinks resolved: other ClaudeCoders, other
+// processes and other paths to the same directory, such as a bind mount, are the
+// caller's to keep apart.
 type ClaudeCoder struct {
 	Path    string              // The claude executable; empty means "claude" on PATH.
 	Model   string              // Empty means claude-sonnet-5-6.
@@ -281,6 +292,9 @@ func (c *ClaudeCoder) launch(podman podmanSetup, exe string, getenv func(string)
 					podmanEnv = append(podmanEnv, v)
 				}
 			}
+		}
+		if err := podman.preStart(); err != nil {
+			return claudecode.Command{}, err
 		}
 		return claudecode.Command{Path: podman.path, Args: boxArgs, Env: podmanEnv,
 			Abort: func(ctx context.Context) error { return killContainer(ctx, podman, name) }}, nil

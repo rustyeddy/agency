@@ -54,7 +54,9 @@ type CheckOptions struct {
 	// "agency" (or, if outside, one that is not lexically under the cache
 	// directory), a directory there that the operator does not own or that group
 	// or others can write to, and one that is, holds or is inside the host's
-	// GOCACHE. Not used in Host mode.
+	// GOCACHE, with the symlinks of as much of each path as exists resolved.
+	// os.UserCacheDir and the directories above it are trusted and not checked.
+	// Not used in Host mode.
 	GoCache string
 }
 
@@ -251,6 +253,9 @@ func checkGoCache(path, hostCache string) (string, error) {
 		if !filepath.IsAbs(path) {
 			return "", fmt.Errorf("check build cache %q must be an absolute path", path)
 		}
+		if _, err := resolvePath(path); err != nil {
+			return "", fmt.Errorf("check build cache: %w", err)
+		}
 		// Under the root as configured, or as resolved.
 		rel, err := filepath.Rel(filepath.Join(base, parts[0], parts[1]), path)
 		if err != nil || !filepath.IsLocal(rel) {
@@ -265,13 +270,21 @@ func checkGoCache(path, hostCache string) (string, error) {
 				return "", fmt.Errorf("check build cache: %w", err)
 			}
 		}
+		// What was asked for, followed as the system would, is what is mounted.
+		resolved, err := resolvePath(path)
+		if err != nil {
+			return "", fmt.Errorf("check build cache: %w", err)
+		}
+		if resolved != real {
+			return "", fmt.Errorf("check build cache %s resolves to %s, not to %s", path, resolved, real)
+		}
 	}
 	if hostCache == "" {
 		return real, nil
 	}
-	host, err := filepath.EvalSymlinks(hostCache)
+	host, err := resolvePath(hostCache) // It need not be made yet.
 	if err != nil {
-		host = filepath.Clean(hostCache) // Not made yet.
+		return "", fmt.Errorf("check build cache: the host's GOCACHE cannot be resolved: %w", err)
 	}
 	for _, pair := range [][2]string{{host, real}, {real, host}} {
 		if rel, err := filepath.Rel(pair[0], pair[1]); err == nil && filepath.IsLocal(rel) {
@@ -312,6 +325,9 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 			return err
 		}
 		exe, args, env = box.podman.path, box.command(name, timeout, c.Argv), box.podman.env
+		if err := box.podman.preStart(); err != nil {
+			return err
+		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

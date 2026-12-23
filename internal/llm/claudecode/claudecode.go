@@ -5,8 +5,9 @@
 // before every call the CLI itself must report a subscription login, and a
 // result is accepted as plan-billed only when every init event reports no API
 // key and the rate-limit events say the call did not use extra usage. A
-// violation reported by any event stands, whatever later events say. Nothing
-// here reads a credential file.
+// violation reported by any event stands, whatever later events say. Nor is it
+// accepted unless the whole of the CLI's output could be verified (see Agent).
+// Nothing here reads a credential file.
 package claudecode
 
 import (
@@ -16,7 +17,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -93,8 +96,21 @@ var ErrToolPolicy = fmt.Errorf("claude code offered tools outside the configured
 
 // Agent runs one model through `claude -p`.
 //
+// Billing is confirmed only from output that could be verified as a whole, in
+// every mode: each non-empty line of the model call's standard output is one JSON
+// object with no key twice at any depth, the output was read to its end and was
+// not truncated, and each init, rate-limit and result event decodes. Otherwise
+// the call is refused with an error wrapping ErrAPIBilling ("stream could not be
+// fully verified"), with Billing unknown, even if it reports the plan's limit
+// (which is still remembered).
+//
 // How an Agent with default settings differs from earlier versions:
 //
+//   - output that cannot be verified as above refuses the call. Earlier versions
+//     ignored a line they could not read, including one that had nothing to do
+//     with billing, and accepted a key given twice. A timed-out or cancelled
+//     call that leaves part of a line is refused this way too, and its error
+//     still matches the timeout or cancellation;
 //   - a timed-out or cancelled call returns that error, wrapped as
 //     "claude code: ...", not a billing refusal, and is never plan-billed, even
 //     after it reported the plan's limit (which is still remembered);
@@ -121,18 +137,21 @@ type Agent struct {
 	// TokenEnv is the name (not the value) of a host variable holding a token
 	// made by `claude setup-token`, passed to the CLI as TokenVar. It changes
 	// no check: the call is still refused unless the CLI reports the same
-	// subscription login as without it. The value is removed from the CLI's
-	// output, as printed and as decoded from its JSON, and from the Response and
-	// errors of RunIn. An encoding of it that the CLI itself makes (base64, say)
-	// is not recognised.
+	// subscription login as without it. The value, also as JSON escapes it, is
+	// removed from the CLI's output, as printed and as decoded from its JSON, and
+	// from the Response and errors of RunIn. An error then keeps only its text and
+	// which of this package's and the standard sentinels it matches; it does not
+	// unwrap. An encoding of the value that the CLI itself makes (base64, say) is
+	// not recognised.
 	TokenEnv string
 	// Launch, if set, is used by every call that is not given one by
 	// WithLaunch.
 	Launch LaunchFunc
-	// Strict requires exactly one well-formed result event with no duplicate
-	// top-level keys (nested ones are not looked at), requires the init event to
-	// list its tools, and adds the end of stderr to errors. Without it an init
-	// event that lists no tools is accepted.
+	// Strict requires exactly one well-formed result event, with a string result
+	// if it succeeded, requires the init event to list its tools, and adds the end
+	// of stderr to errors. A malformed result stream is refused even when it
+	// reports the plan's limit. Without it an init event that lists no tools is
+	// accepted.
 	Strict bool
 
 	getenv      func(string) string
@@ -173,7 +192,8 @@ type Command struct {
 	Args []string
 	Env  []string
 	// Abort, if set, is called when the process did not end by itself (killed,
-	// timed out, cancelled or never started), to stop what it left running.
+	// timed out, cancelled or never started) or left a process holding its output
+	// open, to stop what it left running.
 	Abort func(context.Context) error
 }
 
@@ -257,7 +277,7 @@ func (a *Agent) environ() (env []string, token string, err error) {
 		token = a.getenv(a.TokenEnv)
 	}
 	if token == "" {
-		return nil, "", fmt.Errorf("claude code: the environment variable %s, named by TokenEnv, is empty or not set", a.TokenEnv)
+		return nil, "", unsetToken(a.TokenEnv)
 	}
 	return append(env, TokenVar+"="+token), token, nil
 }
@@ -275,84 +295,28 @@ func (a *Agent) exec(ctx context.Context, launch LaunchFunc, spec proc.Spec) (re
 		spec.Path, spec.Args, spec.Env, abort = c.Path, c.Args, c.Env, c.Abort
 	}
 	res, runErr = proc.Run(ctx, spec)
-	if abort != nil && runErr != nil && (res.ExitCode == -1 || res.TimedOut || ctx.Err() != nil) {
+	if abort != nil && runErr != nil && (res.ExitCode == -1 || res.TimedOut || ctx.Err() != nil || leftRunning(runErr)) {
 		abortErr = abort(ctx)
 	}
 	return res, runErr, abortErr, nil
 }
 
-// scrub removes the token from what the CLI printed.
-func scrub(b []byte, token string) []byte {
-	if token == "" {
-		return b
-	}
-	return bytes.ReplaceAll(b, []byte(token), []byte("[redacted]"))
-}
-
-const redacted = "[redacted]"
-
-func redactToken(s, token string) string {
-	if token == "" {
-		return s
-	}
-	return strings.ReplaceAll(s, token, redacted)
-}
-
-// redactedError has a token removed from its text. It matches what the original
-// matches, but does not unwrap to it, so the token cannot be read back.
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e *redactedError) Error() string        { return e.msg }
-func (e *redactedError) Is(target error) bool { return errors.Is(e.err, target) }
-
-// redactCall is the last thing done to what RunIn returns: it removes the token
-// from the response's strings and from the error, wherever they came from.
-func redactCall(r llm.Response, err error, token string) (llm.Response, error) {
-	if token == "" {
-		return r, err
-	}
-	r.Text = redactToken(r.Text, token)
-	r.Served.Model = redactToken(r.Served.Model, token)
-	r.Served.Provider = redactToken(r.Served.Provider, token)
-	r.Served.ID = redactToken(r.Served.ID, token)
-	r.Quota = redactQuota(r.Quota, token)
-	if err != nil {
-		if msg := err.Error(); strings.Contains(msg, token) {
-			err = &redactedError{msg: redactToken(msg, token), err: err}
-		}
-	}
-	return r, err
-}
-
-func redactQuota(q *llm.Quota, token string) *llm.Quota {
-	if q == nil || token == "" {
-		return q
-	}
-	c := *q
-	c.Status, c.OverageStatus = redactToken(c.Status, token), redactToken(c.OverageStatus, token)
-	c.Windows = slices.Clone(c.Windows)
-	for i := range c.Windows {
-		c.Windows[i].Name = redactToken(c.Windows[i].Name, token)
-	}
-	return &c
+// leftRunning reports whether proc.Run ended because a process was left holding
+// the output open. proc has no sentinel for that, so its text is looked for.
+func leftRunning(err error) bool {
+	return errors.Is(err, exec.ErrWaitDelay) || strings.Contains(err.Error(), "left a process")
 }
 
 // redact removes the token from the decoded strings, before any of them is
 // kept, or cut short so that only part of the token would be left.
-func (ev *events) redact(token string) {
-	if token == "" {
-		return
-	}
-	for _, s := range []*string{&ev.apiKeySource, &ev.model, &ev.text, &ev.errText} {
-		*s = redactToken(*s, token)
+func (ev *events) redact(s secret) {
+	for _, p := range []*string{&ev.apiKeySource, &ev.model, &ev.text, &ev.errText} {
+		*p = s.text(*p)
 	}
 	for i := range ev.tools {
-		ev.tools[i] = redactToken(ev.tools[i], token)
+		ev.tools[i] = s.text(ev.tools[i])
 	}
-	ev.quota = redactQuota(ev.quota, token)
+	ev.quota = s.quota(ev.quota)
 }
 
 // withStderr adds the end of stderr to err in Strict mode, if not already there.
@@ -368,13 +332,13 @@ func (a *Agent) withStderr(err error, stderr []byte) error {
 // before every call, how it would authenticate: a subscription login, or
 // something that bills an API. It makes no model call and reads only three
 // fields of the answer.
-func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, env []string, token string) error {
+func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, env []string, sec secret) error {
 	res, rerr, aerr, lerr := a.exec(ctx, launch, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}})
 	if lerr != nil {
 		return lerr
 	}
-	res.Stdout, res.Stderr = scrub(res.Stdout, token), scrub(res.Stderr, token)
+	res.Stdout, res.Stderr = sec.bytes(res.Stdout), sec.bytes(res.Stderr)
 	var s struct {
 		LoggedIn   bool   `json:"loggedIn"`
 		AuthMethod string `json:"authMethod"`
@@ -396,7 +360,7 @@ func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, en
 	if jerr := json.Unmarshal(res.Stdout, &s); jerr != nil {
 		return fail(fmt.Errorf("claude code: cannot confirm the login (auth status unreadable); refusing to run: %w", ErrAPIBilling))
 	}
-	s.AuthMethod, s.Provider = redactToken(s.AuthMethod, token), redactToken(s.Provider, token)
+	s.AuthMethod, s.Provider = sec.text(s.AuthMethod), sec.text(s.Provider)
 	if !s.LoggedIn || s.AuthMethod != subscriptionAuth || s.Provider != "firstParty" {
 		return fail(fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, provider %q); refusing to run: %w",
 			s.AuthMethod, s.Provider, ErrAPIBilling))
@@ -443,14 +407,15 @@ func (a *Agent) RunIn(ctx context.Context, dir string, req llm.Request, opts ...
 	if err != nil {
 		return llm.Response{}, err
 	}
-	out, err := a.call(ctx, cfg.launch, dir, req, allowed, mode, env, token)
-	return redactCall(out, err, token)
+	sec := newSecret(token)
+	out, err := a.call(ctx, cfg.launch, dir, req, allowed, mode, env, sec)
+	return sec.response(out, err)
 }
 
 // call is the part of RunIn that runs the CLI. What it returns may still hold
 // the token.
-func (a *Agent) call(ctx context.Context, launch LaunchFunc, dir string, req llm.Request, allowed []string, mode string, env []string, token string) (llm.Response, error) {
-	if err := a.checkAuth(ctx, launch, dir, env, token); err != nil {
+func (a *Agent) call(ctx context.Context, launch LaunchFunc, dir string, req llm.Request, allowed []string, mode string, env []string, sec secret) (llm.Response, error) {
+	if err := a.checkAuth(ctx, launch, dir, env, sec); err != nil {
 		return llm.Response{}, err
 	}
 	tools := strings.Join(allowed, ",")
@@ -462,8 +427,8 @@ func (a *Agent) call(ctx context.Context, launch LaunchFunc, dir string, req llm
 	if lerr != nil {
 		return llm.Response{}, lerr
 	}
-	res.Stdout, res.Stderr = scrub(res.Stdout, token), scrub(res.Stderr, token)
-	out, err := a.judge(ctx, allowed, token, res, runErr)
+	res.Stdout, res.Stderr = sec.bytes(res.Stdout), sec.bytes(res.Stderr)
+	out, err := a.judge(ctx, allowed, sec, res, runErr)
 	err = a.withStderr(err, res.Stderr)
 	if err != nil && abortErr != nil {
 		err = fmt.Errorf("%w; %w", err, abortErr)
@@ -472,12 +437,20 @@ func (a *Agent) call(ctx context.Context, launch LaunchFunc, dir string, req llm
 }
 
 // judge decides what a finished model call amounts to.
-func (a *Agent) judge(ctx context.Context, allowed []string, token string, res proc.Result, runErr error) (llm.Response, error) {
+func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res proc.Result, runErr error) (llm.Response, error) {
 	ev := parse(res.Stdout)
-	ev.redact(token)
-	var badResult error
-	if a.Strict {
-		badResult = checkResult(res.Stdout)
+	ev.redact(sec)
+	unverified := ev.unverified
+	if res.StdoutTruncated {
+		unverified = errors.New("the output was truncated")
+	}
+	var badResult error // Strict only: a result event that is wrong, or one too many.
+	switch {
+	case !a.Strict:
+	case ev.results > 1:
+		badResult = fmt.Errorf("the run had %d result events, want exactly one", ev.results)
+	default:
+		badResult = ev.badResult
 	}
 	out := llm.Response{Billing: llm.BillingPlan, Usage: ev.usage, Served: llm.Served{Model: ev.model}, Quota: ev.quota}
 	// Exhaustion is recognised on its own, whether or not billing was
@@ -487,15 +460,28 @@ func (a *Agent) judge(ctx context.Context, allowed []string, token string, res p
 	// Plan billing needs all three: no API key, only the configured tools, and a
 	// rate-limit event that says no extra usage was used.
 	confirmed := ev.initSeen && ev.apiKeySource == subscriptionKeySource && ev.overage != nil && !*ev.overage
-	// Order matters: an affirmative API-billing or extra-usage indication, or a
-	// tool-policy violation, is terminal, never moved to a fallback even when
+	// Order matters: output that could not be verified as a whole decides first,
+	// since any evidence read from it may be wrong. Then an affirmative
+	// API-billing or extra-usage indication, or a tool-policy violation, is
+	// terminal, never moved to a fallback even when
 	// the same output reports a limit or the call was cut short. Then a timeout
 	// or cancellation, which is never plan-billed or a quota error (a limit
 	// reported first is still remembered) and which explains any missing
-	// evidence. Then a limit (billing unknown when it was not confirmed), and
-	// then the refusals for missing evidence.
+	// evidence. Then a limit (billing unknown when it was not confirmed), unless
+	// Strict finds the result stream malformed, and then the refusals for missing
+	// evidence.
 	cut := runErr != nil && (errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil)
 	switch {
+	case unverified != nil:
+		if limited {
+			a.block(ev)
+		}
+		out.Billing = ""
+		err := fmt.Errorf("claude code: stream could not be fully verified (%w), so nothing confirms how the call was billed: %w", unverified, ErrAPIBilling)
+		if cut {
+			err = fmt.Errorf("%w; %w", err, runErr)
+		}
+		return out, err
 	case ev.initSeen && ev.apiKeySource != subscriptionKeySource:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the session authenticated with apiKeySource %q, not a subscription login: %w",
@@ -506,20 +492,18 @@ func (a *Agent) judge(ctx context.Context, allowed []string, token string, res p
 	case ev.overage != nil && *ev.overage:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the rate-limit event says the call used extra usage: %w", ErrExtraUsage)
-	// An init or rate-limit event that could not be read may have reported a
-	// violation, so it is as terminal as one.
-	case ev.badInit:
-		out.Billing = ""
-		return out, fmt.Errorf("claude code: an init message could not be read, so the subscription login is not confirmed: %w", ErrAPIBilling)
-	case ev.badRateLimit:
-		out.Billing = ""
-		return out, fmt.Errorf("claude code: a rate-limit event could not be read, so nothing confirms the call stayed within the plan: %w", ErrExtraUsage)
 	case cut:
 		if limited {
 			a.block(ev) // Later calls are refused until the reset.
 		}
 		out.Billing = "" // The run did not finish, so nothing confirms its billing.
 		return out, fmt.Errorf("claude code: %w", runErr)
+	case limited && badResult != nil:
+		a.block(ev)
+		if !confirmed {
+			out.Billing = ""
+		}
+		return out, fmt.Errorf("claude code: %w", badResult)
 	case limited:
 		a.block(ev)
 		if !confirmed {
@@ -532,7 +516,12 @@ func (a *Agent) judge(ctx context.Context, allowed []string, token string, res p
 	case ev.overage == nil:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: no rate-limit event with isUsingOverage, so nothing confirms the call stayed within the plan: %w", ErrExtraUsage)
-	case badResult != nil: // Strict only; before what a bad result says.
+	case a.Strict && ev.results == 0 && badResult == nil:
+		if runErr != nil {
+			return out, fmt.Errorf("claude code: the run ended without a result event: %w", runErr)
+		}
+		return out, errors.New("claude code: the run ended without a result event")
+	case badResult != nil: // Before what a bad result says.
 		if runErr != nil {
 			return out, fmt.Errorf("claude code: %w: %w", badResult, runErr)
 		}
@@ -625,8 +614,10 @@ type events struct {
 	// overage is isUsingOverage from the rate-limit events: nil when no event
 	// carried it, true when any did.
 	overage *bool
-	// badInit and badRateLimit say such an event was seen but not decoded.
-	badInit, badRateLimit bool
+	// unverified says why the output could not be verified as a whole, if not.
+	unverified error
+	results    int   // Result events.
+	badResult  error // What checkResult found wrong with any of them.
 }
 
 // rateLimitInfo is a rate_limit_event's rate_limit_info, as observed on a real
@@ -684,11 +675,42 @@ func (i rateLimitInfo) quota() (*llm.Quota, int64) {
 
 // parse reads the `stream-json` events: the init message (auth source, model,
 // tools), rate limit events and the final result.
-func parse(out []byte) events {
+func parse(out []byte) events { return parseStream(bytes.NewReader(out)) }
+
+// parseStream reads every line it can, so that a limit is seen even in output
+// that does not verify, and records in unverified why it does not.
+func parseStream(r io.Reader) events {
 	var ev events
-	sc := bufio.NewScanner(bytes.NewReader(out))
+	fail := func(err error) {
+		if ev.unverified == nil {
+			ev.unverified = err
+		}
+	}
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64<<10), outputLimit)
 	for sc.Scan() {
+		line := sc.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		if err := checkObject(line); err != nil {
+			fail(err)
+			if !json.Valid(line) {
+				continue
+			}
+		}
+		// Only the events read below need to have the expected shape.
+		var head struct {
+			Type    string `json:"type"`
+			Subtype string `json:"subtype"`
+		}
+		if json.Unmarshal(line, &head) != nil {
+			fail(errors.New("an event could not be decoded"))
+			continue
+		}
+		if head.Type != "result" && head.Type != "rate_limit_event" && (head.Type != "system" || head.Subtype != "init") {
+			continue
+		}
 		var e struct {
 			Type         string   `json:"type"`
 			Subtype      string   `json:"subtype"`
@@ -709,8 +731,8 @@ func parse(out []byte) events {
 				CacheWrite *int `json:"cache_creation_input_tokens"`
 			} `json:"usage"`
 		}
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			ev.undecoded(sc.Bytes())
+		if json.Unmarshal(line, &e) != nil {
+			fail(errors.New("an init, rate-limit or result event could not be decoded"))
 			continue
 		}
 		switch {
@@ -742,6 +764,10 @@ func parse(out []byte) events {
 				ev.quota = q
 			}
 		case e.Type == "result":
+			ev.results++
+			if err := checkResult(line); err != nil {
+				ev.badResult = err
+			}
 			ev.resultSeen, ev.isError = true, e.IsError || e.Subtype != "success"
 			ev.text = e.Result
 			if ev.isError {
@@ -767,25 +793,10 @@ func parse(out []byte) events {
 			ev.usage.NotionalCost = cost(e.TotalCost)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		fail(fmt.Errorf("the output could not be read to its end: %w", err))
+	}
 	return ev
-}
-
-// undecoded notes an event line that did not decode but whose type shows it is
-// one the billing checks depend on. Any other such line is ignored.
-func (ev *events) undecoded(line []byte) {
-	var e struct {
-		Type    string `json:"type"`
-		Subtype string `json:"subtype"`
-	}
-	if json.Unmarshal(line, &e) != nil {
-		return
-	}
-	switch {
-	case e.Type == "system" && e.Subtype == "init":
-		ev.badInit = true
-	case e.Type == "rate_limit_event":
-		ev.badRateLimit = true
-	}
 }
 
 // cost is total_cost_usd: nil (unknown, not zero) if absent, null, negative or
@@ -796,84 +807,6 @@ func cost(raw json.RawMessage) *float64 {
 		return nil
 	}
 	return c
-}
-
-// checkResult is the Strict check: exactly one result event, well formed, with
-// subtype, is_error and no key twice. A line that is not a JSON object is
-// skipped unless it holds both "type" and "result", as a damaged result event
-// would.
-func checkResult(out []byte) (err error) {
-	count := 0
-	for line := range bytes.SplitSeq(out, []byte("\n")) {
-		// A map, because struct decoding would match keys ignoring case.
-		var m map[string]json.RawMessage
-		if json.Unmarshal(line, &m) != nil {
-			if bytes.Contains(line, []byte(`"type"`)) && bytes.Contains(line, []byte(`"result"`)) {
-				err = errors.New("malformed result event")
-			}
-			continue
-		}
-		var typ string
-		if json.Unmarshal(m["type"], &typ) != nil || typ != "result" {
-			continue
-		}
-		count++
-		if key := duplicateKey(line); key != "" {
-			err = fmt.Errorf("malformed result event: duplicate key %q", key)
-		}
-		var subtype, result string
-		var isError *bool
-		var errs []string
-		field := func(name string, to any) {
-			if raw, ok := m[name]; ok && json.Unmarshal(raw, to) != nil {
-				err = fmt.Errorf("malformed result event: bad %s", name)
-			}
-		}
-		field("subtype", &subtype)
-		field("is_error", &isError)
-		field("result", &result)
-		field("errors", &errs)
-		switch {
-		case err != nil:
-		case subtype == "":
-			err = errors.New("the result event has no subtype")
-		case isError == nil:
-			err = errors.New("the result event has no is_error")
-		}
-	}
-	switch {
-	case count > 1:
-		return fmt.Errorf("the run had %d result events, want exactly one", count)
-	case count == 0 && err == nil:
-		return errors.New("the run ended without a result event")
-	}
-	return err
-}
-
-// duplicateKey returns a top-level key that the valid JSON object in line has
-// twice, or "". Case is ignored, as decoding into a struct ignores it.
-func duplicateKey(line []byte) string {
-	dec := json.NewDecoder(bytes.NewReader(line))
-	if _, err := dec.Token(); err != nil { // The opening brace.
-		return ""
-	}
-	seen := map[string]bool{}
-	for dec.More() {
-		t, err := dec.Token()
-		key, ok := t.(string)
-		if err != nil || !ok {
-			return ""
-		}
-		if seen[strings.ToLower(key)] {
-			return key
-		}
-		seen[strings.ToLower(key)] = true
-		var value json.RawMessage
-		if dec.Decode(&value) != nil {
-			return ""
-		}
-	}
-	return ""
 }
 
 func deref(p *int) int {

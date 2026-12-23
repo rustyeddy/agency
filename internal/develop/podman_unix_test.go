@@ -153,8 +153,11 @@ func TestPodmanCheckTimeoutKillsContainer(t *testing.T) {
 	}
 }
 
-// The live test calls a model and uses the operator's login. It checks that the
-// coder can write in the worktree and cannot read a file outside it.
+// A live smoke test with a canary disclosure check: it calls a model and uses the
+// operator's login, and checks that the coder can write in the worktree and that
+// a token in a file outside it shows up neither in the summary nor in the
+// worktree. It does not establish that the model tried to read that file, so it
+// is no proof of isolation; the TestPodmanCheck tests look at that directly.
 func TestLiveClaudeCoderPodman(t *testing.T) {
 	if os.Getenv("AGENCY_LIVE_CLAUDE") != "1" {
 		t.Skip("set AGENCY_LIVE_CLAUDE=1 to call a model")
@@ -185,8 +188,8 @@ func TestLiveClaudeCoderPodman(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "hello.txt")); err != nil {
-		t.Error(err)
+	if hello := strings.TrimSpace(read(t, filepath.Join(dir, "hello.txt"))); hello != "hello" {
+		t.Errorf("hello.txt holds %q", hello)
 	}
 	if strings.Contains(got.Summary, token) {
 		t.Error("the summary holds the canary token")

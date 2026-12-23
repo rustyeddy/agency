@@ -18,7 +18,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	if os.Getenv("AGENCY_PODMAN_TESTS") != "1" && os.Getenv("AGENCY_LIVE_CLAUDE") != "1" {
-		mountsConfFiles = func() []string { return nil }
+		mountsConfFiles = func([]string) ([]string, error) { return nil, nil }
 	}
 	code := m.Run()
 	_ = os.RemoveAll(cache)
