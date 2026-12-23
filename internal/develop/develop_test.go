@@ -509,6 +509,9 @@ func TestStartChecksOrigin(t *testing.T) {
 		{"scp-like query", set("git@github.com:example/document-review.git?x"), "different repository"},
 		{"scp-like fragment", set("git@github.com:example/document-review.git#x"), "different repository"},
 		{"other case", set("https://GitHub.com/Example/Document-Review.git"), ""},
+		{"trailing space", set("https://github.com/example/document-review.git "), "different repository"},
+		{"trailing tab", set("https://github.com/example/document-review\t"), "different repository"},
+		{"scp-like trailing space", set("git@github.com:example/document-review.git "), "different repository"},
 		{"different repo", set("https://github.com/example/other.git"), "different repository"},
 		{"different owner", set("git@github.com:other/document-review.git"), "different repository"},
 		{"different host", set("https://example.com/example/document-review.git"), "different repository"},
@@ -611,14 +614,7 @@ func assertLeft(t *testing.T, checkout, dir, base, before string, wt Worktree, e
 	if want := (Worktree{Path: dir, Branch: "topic/new", Base: base}); wt != want {
 		t.Errorf("worktree = %+v, want %+v", wt, want)
 	}
-	for _, want := range []string{
-		"check out worktree " + dir + " on branch topic/new", "left in place",
-		"worktree remove " + dir + " && git -C ", "branch -D topic/new", "--force",
-	} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error = %q, want %q", err, want)
-		}
-	}
+	assertReportsLeft(t, dir, "topic/new", base, err)
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		t.Errorf("the worktree is gone: %v", err)
 	}
@@ -627,6 +623,26 @@ func assertLeft(t *testing.T, checkout, dir, base, before string, wt Worktree, e
 	}
 	if got := state(t, checkout); got != before {
 		t.Errorf("checkout changed:\n%s\nwas:\n%s", got, before)
+	}
+}
+
+// assertReportsLeft fails unless err names what was left and carries no
+// command that would delete it.
+func assertReportsLeft(t *testing.T, dir, branch, base string, err error) {
+	t.Helper()
+	msg := err.Error()
+	for _, want := range []string{
+		"check out worktree " + dir + " on branch " + branch + " at base " + base, "left in place",
+		"CreateWorktree did not remove them; they belong to no one until you confirm they are yours and decide what to do with them",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error = %q, want %q", msg, want)
+		}
+	}
+	for _, banned := range []string{"branch -D", "worktree remove"} {
+		if strings.Contains(msg, banned) {
+			t.Errorf("error = %q, must not contain %q", msg, banned)
+		}
 	}
 }
 
@@ -734,9 +750,7 @@ func TestStartReportsFailedCheckout(t *testing.T) {
 	if err == nil || run != want {
 		t.Fatalf("run = %+v, err = %v, want %+v and an error", run, err, want)
 	}
-	if !strings.Contains(err.Error(), "left in place") {
-		t.Errorf("error = %q", err)
-	}
+	assertReportsLeft(t, dir, branch, base, err)
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("the worktree is gone: %v", err)
 	}
@@ -756,16 +770,6 @@ func TestOneLine(t *testing.T) {
 	}
 }
 
-func TestShellQuote(t *testing.T) {
-	for in, want := range map[string]string{
-		"/tmp/wt": "/tmp/wt", "/tmp/a b": "'/tmp/a b'", "x;$y": "'x;$y'", "it's": `'it'\''s'`,
-	} {
-		if got := shellQuote(in); got != want {
-			t.Errorf("shellQuote(%q) = %s, want %s", in, got, want)
-		}
-	}
-}
-
 // A failed "git worktree add" removes nothing: the branch and directory may be
 // another caller's.
 func TestCreateWorktreeFailedAddRemovesNothing(t *testing.T) {
@@ -781,7 +785,7 @@ func TestCreateWorktreeFailedAddRemovesNothing(t *testing.T) {
 	if err == nil || wt != (Worktree{}) {
 		t.Fatalf("worktree = %+v, err = %v", wt, err)
 	}
-	for _, want := range []string{"add worktree " + dir + " on branch topic/new", "state is unknown", "may or may not", "nothing was removed"} {
+	for _, want := range []string{"add worktree " + dir + " on branch topic/new", "state is unknown", "may or may not", "this package ran no cleanup"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want %q", err, want)
 		}
@@ -790,6 +794,50 @@ func TestCreateWorktreeFailedAddRemovesNothing(t *testing.T) {
 	gitT(t, checkout, "rev-parse", "--verify", "refs/heads/topic/new")
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("the other caller's worktree is gone: %v", err)
+	}
+}
+
+// A context cancelled before the add begins creates nothing.
+func TestCreateWorktreeCancelledBeforeAdd(t *testing.T) {
+	for name, during := range map[string]bool{"before the call": false, "while listing hooks": true} {
+		t.Run(name, func(t *testing.T) {
+			checkout, base := newCheckout(t)
+			refs, trees := branches(t, checkout), worktrees(t, checkout)
+			dir := filepath.Join(t.TempDir(), "wt")
+			flag := filepath.Join(t.TempDir(), "listing")
+			path := os.Getenv("PATH")
+			log := wrapGit(t, `case "$*" in *includeif*) : >'`+flag+`'; [ '`+fmt.Sprint(during)+`' = true ] && sleep 1;; esac`)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if during {
+				go func() {
+					for ctx.Err() == nil {
+						if _, err := os.Stat(flag); err == nil {
+							cancel()
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			} else {
+				cancel()
+			}
+
+			wt, err := CreateWorktree(ctx, checkout, base, "topic/new", dir)
+			t.Setenv("PATH", path)
+			if !errors.Is(err, context.Canceled) || wt != (Worktree{}) {
+				t.Fatalf("worktree = %+v, err = %v, want an empty one and context.Canceled", wt, err)
+			}
+			// A call cancelled from the start may not get as far as running git.
+			if got, err := os.ReadFile(log); err == nil && strings.Contains(string(got), "cmd worktree add") {
+				t.Errorf("the add ran:\n%s", got)
+			}
+			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("worktree directory exists: %v", err)
+			}
+			if branches(t, checkout) != refs || worktrees(t, checkout) != trees {
+				t.Error("the repository changed")
+			}
+		})
 	}
 }
 

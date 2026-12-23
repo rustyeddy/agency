@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -60,7 +59,7 @@ type Worktree struct {
 //
 // Nothing is ever deleted: after a failure there is no way to prove that the
 // directory or branch is still this call's own, so a failure reports what may
-// have been left and the operator removes it.
+// have been left, for the operator to check and decide about.
 //
 //   - A failure before "git worktree add" creates nothing and returns an empty
 //     Worktree.
@@ -93,7 +92,7 @@ func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Wo
 	// Check out in a second step: only inside the new worktree do conditional
 	// includes resolve as they will during checkout.
 	if _, err := runGit(addCtx, root, hooks, "worktree", "add", "--no-checkout", "-b", branch, dir, sha); err != nil {
-		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: the state is unknown: the branch and directory may or may not have been created, and nothing was removed; check both: %w", dir, branch, err)
+		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: the state is unknown: the branch and directory may or may not have been created, and this package ran no cleanup; check both: %w", dir, branch, err)
 	}
 	wt := Worktree{Path: dir, Branch: branch, Base: sha}
 	err = ctx.Err()
@@ -101,8 +100,8 @@ func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Wo
 		err = checkoutUnfiltered(ctx, dir, hooks)
 	}
 	if err != nil {
-		return wt, fmt.Errorf("check out worktree %s on branch %s: %w; the worktree and branch were left in place, and you must remove them yourself: git -C %s worktree remove %s && git -C %s branch -D %s (git refuses to remove an incomplete checkout without --force: look in the directory first)",
-			dir, branch, err, shellQuote(root), shellQuote(dir), shellQuote(root), shellQuote(branch))
+		return wt, fmt.Errorf("check out worktree %s on branch %s at base %s: %w; the worktree and branch were left in place. CreateWorktree did not remove them; they belong to no one until you confirm they are yours and decide what to do with them",
+			dir, branch, sha, err)
 	}
 	return wt, nil
 }
@@ -110,17 +109,6 @@ func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Wo
 // addTimeout bounds "git worktree add", which ignores the caller's
 // cancellation.
 const addTimeout = time.Minute
-
-var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
-
-// shellQuote makes s one word of a POSIX shell command, for commands that are
-// shown to the operator and never run here.
-func shellQuote(s string) string {
-	if shellSafe.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
 
 // checkoutUnfiltered fills the empty worktree at dir from its HEAD with every
 // configured content filter and hook turned off.
