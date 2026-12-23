@@ -27,18 +27,66 @@ type Worktree struct {
 // working tree (uncommitted edits included) and other branches are left alone;
 // only the new branch and git's worktree metadata are added to it.
 //
-// Git runs without a shell, with a fixed environment and hooks turned off.
-// Content filters set in the repository's own configuration still apply. If
-// git itself fails part way, what it left behind is not removed.
+// Git runs without a shell and with a fixed environment that ignores user and
+// system configuration. Disabled for the git processes started here: hooks in
+// the hooks directory (core.hooksPath), core.fsmonitor, replacement objects,
+// and the smudge, clean and process commands of every content filter the
+// configuration seen from the new worktree names, conditional includes too
+// (their "required" flag is cleared, so checkout does not fail). Files that
+// such a filter would have converted, Git LFS pointers for one, are therefore
+// checked out as committed.
+//
+// Not disabled: git's built-in conversions (line endings, ident, encoding),
+// configuration-defined hooks (hook.<name>.command, in newer git), and lazy
+// fetching in a partial clone by a git that ignores GIT_NO_LAZY_FETCH, which
+// can run commands the repository configures. The filter settings are not
+// changed: later git commands in the worktree, the caller's or a Coder's, run
+// the filters again.
+//
+// Paths and configuration are checked and then used. A concurrent change to
+// the checkout path, its configuration, or an ancestor of dir after validation
+// is not detected, so the caller must not use a checkout or destination in a
+// directory an attacker can modify.
+//
+// If git itself fails part way, what it left behind is not removed.
 func CreateWorktree(ctx context.Context, checkout, base, branch, dir string) (Worktree, error) {
 	root, sha, err := prepare(ctx, checkout, base, branch, dir)
 	if err != nil {
 		return Worktree{}, err
 	}
-	if _, err := git(ctx, root, "worktree", "add", "-b", branch, dir, sha); err != nil {
+	// Check out in a second step: only inside the new worktree do conditional
+	// includes resolve as they will during checkout.
+	if _, err := git(ctx, root, "worktree", "add", "--no-checkout", "-b", branch, dir, sha); err != nil {
 		return Worktree{}, fmt.Errorf("add worktree %s on branch %s: %w", dir, branch, err)
 	}
+	if err := checkoutUnfiltered(ctx, dir); err != nil {
+		return Worktree{}, fmt.Errorf("check out worktree %s on branch %s: %w", dir, branch, err)
+	}
 	return Worktree{Path: dir, Branch: branch, Base: sha}, nil
+}
+
+// checkoutUnfiltered fills the empty worktree at dir from its HEAD with every
+// configured content filter turned off.
+func checkoutUnfiltered(ctx context.Context, dir string) error {
+	res, err := runGit(ctx, dir, nil, "config", "--null", "--name-only", "--get-regexp", `^filter\.`)
+	if err != nil && (res.ExitCode != 1 || ctx.Err() != nil) { // 1: no filters.
+		return fmt.Errorf("list content filters: %w", err)
+	}
+	var off [][2]string
+	seen := map[string]bool{}
+	for _, key := range strings.Split(string(res.Stdout), "\x00") {
+		end := strings.LastIndexByte(key, '.')
+		if end <= len("filter.") || seen[key[:end]] {
+			continue
+		}
+		name := key[:end] // filter.NAME
+		seen[name] = true
+		off = append(off,
+			[2]string{name + ".smudge", ""}, [2]string{name + ".clean", ""},
+			[2]string{name + ".process", ""}, [2]string{name + ".required", "false"})
+	}
+	_, err = runGit(ctx, dir, off, "read-tree", "--reset", "-u", "--no-recurse-submodules", "HEAD")
+	return err
 }
 
 // prepare checks every input of CreateWorktree without writing anything, and
@@ -90,6 +138,19 @@ func prepare(ctx context.Context, checkout, base, branch, dir string) (root, sha
 	if _, err := git(ctx, root, "check-ref-format", ref); err != nil {
 		return "", "", fmt.Errorf("invalid branch name %q: %w", branch, err)
 	}
+	// A branch cannot sit below another one in the ref tree.
+	for i := len("refs/heads/"); i < len(ref); i++ {
+		if ref[i] != '/' {
+			continue
+		}
+		res, err := runGit(ctx, root, nil, "show-ref", "--verify", "--quiet", ref[:i])
+		if err == nil {
+			return "", "", fmt.Errorf("branch %q cannot be created: branch %q already exists", branch, strings.TrimPrefix(ref[:i], "refs/heads/"))
+		}
+		if res.ExitCode != 1 || ctx.Err() != nil { // 1: no such ref.
+			return "", "", fmt.Errorf("look for branch %q: %w", branch, err)
+		}
+	}
 	refs, err := git(ctx, root, "for-each-ref", "--format=%(refname)", ref)
 	if err != nil {
 		return "", "", fmt.Errorf("look for branch %q: %w", branch, err)
@@ -126,29 +187,44 @@ func within(root, dir string) (bool, error) {
 
 // gitEnv is the whole environment of every git process started here: no user
 // or system configuration, no prompts, no hooks or fsmonitor, no replacement
-// objects (an approved SHA means that commit) and no lazy fetch.
-func gitEnv() []string {
-	return []string{
+// objects (an approved SHA means that commit) and no lazy fetch. config adds
+// settings that override the repository's; passing them here, not with -c,
+// keeps a "=" in a name from being read as the start of the value.
+func gitEnv(config [][2]string) []string {
+	env := []string{
 		"LC_ALL=C", "PATH=" + os.Getenv("PATH"),
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
-		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=core.fsmonitor", "GIT_CONFIG_VALUE_0=false",
-		"GIT_CONFIG_KEY_1=core.hooksPath", "GIT_CONFIG_VALUE_1=/dev/null",
 		"GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
 	}
+	config = append([][2]string{{"core.fsmonitor", "false"}, {"core.hooksPath", "/dev/null"}}, config...)
+	for i, kv := range config {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
+	}
+	return append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(config)))
 }
 
 // git runs one git command in dir and returns its trimmed output.
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	exe, err := proc.LookPath("git", os.Getenv("PATH"))
+	res, err := runGit(ctx, dir, nil, args...)
 	if err != nil {
 		return "", err
 	}
-	res, err := proc.Run(ctx, proc.Spec{Path: exe, Args: args, Dir: dir, Env: gitEnv(), Limit: 64 << 10})
+	return strings.TrimSpace(string(res.Stdout)), nil
+}
+
+// runGit is git with extra configuration and the whole result, for callers that
+// need the exit status.
+func runGit(ctx context.Context, dir string, config [][2]string, args ...string) (proc.Result, error) {
+	exe, err := proc.LookPath("git", os.Getenv("PATH"))
+	if err != nil {
+		return proc.Result{ExitCode: -1}, err
+	}
+	res, err := proc.Run(ctx, proc.Spec{Path: exe, Args: args, Dir: dir, Env: gitEnv(config), Limit: 64 << 10})
 	if err != nil {
 		if msg := strings.TrimSpace(string(res.Stderr)); msg != "" {
-			return "", fmt.Errorf("git %s: %w: %s", args[0], err, msg)
+			return res, fmt.Errorf("git %s: %w: %s", args[0], err, msg)
 		}
-		return "", fmt.Errorf("git %s: %w", args[0], err)
+		return res, fmt.Errorf("git %s: %w", args[0], err)
 	}
-	return strings.TrimSpace(string(res.Stdout)), nil
+	return res, nil
 }

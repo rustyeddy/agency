@@ -29,6 +29,11 @@ func branchFor(p Plan) string {
 //
 // Nothing is written unless the approval verifies, the plan and worktree inputs
 // are valid, and the checkout's one origin URL names Plan.Repo on github.com.
+// The checkout and Options.Dir are validated and then used: a concurrent change
+// to a checkout path or destination ancestor after validation is not detected.
+// The caller must not use a directory an attacker can modify. CreateWorktree
+// documents which repository configuration is disabled during checkout.
+//
 // If the coder fails, the worktree and branch are kept, and
 // the returned Run still describes them alongside the error. A Run with an
 // empty Worktree means no worktree was reported created.

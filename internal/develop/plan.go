@@ -18,6 +18,7 @@ import (
 	"io"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,8 @@ func (p Plan) validate() error {
 		return fmt.Errorf("plan issue %d is not a positive number", p.Issue)
 	case !fullSHA.MatchString(p.Base):
 		return fmt.Errorf("plan base %q is not a full 40-hex commit SHA", p.Base)
+	case strings.TrimSpace(p.Body) == "":
+		return errors.New("plan body is empty")
 	}
 	return nil
 }
@@ -67,7 +70,7 @@ type Approval struct {
 
 // Verify fails unless a names an approver and approves exactly plan.
 func Verify(plan Plan, a Approval) error {
-	if a.Approver == "" {
+	if strings.TrimSpace(a.Approver) == "" {
 		return errors.New("approval has no approver")
 	}
 	if d := plan.Digest(); a.PlanDigest != d {

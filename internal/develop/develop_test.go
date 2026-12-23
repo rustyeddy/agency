@@ -119,6 +119,16 @@ func TestDigest(t *testing.T) {
 	if (Plan{Repo: "a/bc", Base: "d"}).Digest() == (Plan{Repo: "a/b", Base: "cd"}).Digest() {
 		t.Error("field boundaries are ambiguous")
 	}
+	// Each pair reads the same when its fields are simply concatenated.
+	for name, pair := range map[string][2]Plan{
+		"repo and issue": {{Repo: "a/b1", Issue: 2}, {Repo: "a/b", Issue: 12}},
+		"issue and base": {{Issue: 1, Base: "2c"}, {Issue: 12, Base: "c"}},
+		"base and body":  {{Base: "c", Body: "d"}, {Base: "", Body: "cd"}},
+	} {
+		if pair[0].Digest() == pair[1].Digest() {
+			t.Errorf("the %s boundary is ambiguous", name)
+		}
+	}
 }
 
 func TestVerify(t *testing.T) {
@@ -136,6 +146,7 @@ func TestVerify(t *testing.T) {
 		{"wrong digest", p, Approval{PlanDigest: "0000", Approver: "reviewer"}, "needs a new approval"},
 		{"empty digest", p, Approval{Approver: "reviewer"}, "needs a new approval"},
 		{"empty approver", p, Approval{PlanDigest: p.Digest()}, "no approver"},
+		{"blank approver", p, Approval{PlanDigest: p.Digest(), Approver: " \t\n"}, "no approver"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -148,6 +159,117 @@ func TestVerify(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPlanValidateBody(t *testing.T) {
+	for _, body := range []string{"", " \t\r\n"} {
+		p := planFor(strings.Repeat("a", 40))
+		p.Body = body
+		if err := p.validate(); err == nil || !strings.Contains(err.Error(), "body is empty") {
+			t.Errorf("body %q: error = %v", body, err)
+		}
+	}
+}
+
+// Content filters from the repository's configuration must not run during the
+// checkout. Each case first proves that a plain git worktree add does run them.
+func TestCreateWorktreeDisablesFilters(t *testing.T) {
+	tests := []struct {
+		name, filter, command string
+		conditional           bool // Defined only for worktrees of new branches.
+	}{
+		{"smudge", "evil", "smudge", false},
+		{"process", "evil", "process", false},
+		{"dotted name with equals sign", "a.b=c", "smudge", false},
+		{"conditional include", "evil", "smudge", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkout, _ := newCheckout(t)
+			write(t, filepath.Join(checkout, ".gitattributes"), "* filter="+tt.filter+"\n", 0o644)
+			gitT(t, checkout, "add", ".gitattributes")
+			gitT(t, checkout, "commit", "-q", "-m", "attributes")
+			base := gitT(t, checkout, "rev-parse", "HEAD")
+			// Taken before the filters exist: a required one breaks git status.
+			before := state(t, checkout)
+			marker := filepath.Join(t.TempDir(), "filter-ran")
+			config := filepath.Join(checkout, ".git", "config")
+			if tt.conditional {
+				config = filepath.Join(checkout, ".git", "extra")
+				gitT(t, checkout, "config", "includeIf.onbranch:topic/**.path", config)
+			}
+			gitT(t, checkout, "config", "--file", config, "filter."+tt.filter+"."+tt.command, "touch '"+marker+"'; cat")
+			gitT(t, checkout, "config", "--file", config, "filter."+tt.filter+".required", "true")
+
+			control := exec.Command("git", "worktree", "add", "-q", "-b", "topic/control", filepath.Join(t.TempDir(), "control"), base)
+			control.Dir = checkout
+			control.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+			out, _ := control.CombinedOutput() // A broken process filter fails.
+			if err := os.Remove(marker); err != nil {
+				t.Fatalf("the filter does not run for plain git: %v: %s", err, out)
+			}
+
+			refs := branches(t, checkout)
+			dir := filepath.Join(t.TempDir(), "wt")
+			if _, err := CreateWorktree(context.Background(), checkout, base, "topic/new", dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the filter ran: %v", err)
+			}
+			if got := read(t, filepath.Join(dir, "doc.txt")); got != "first\n" {
+				t.Errorf("worktree file = %q, want the committed content", got)
+			}
+			gitT(t, checkout, "config", "--file", config, "--remove-section", "filter."+tt.filter)
+			if got := state(t, checkout); got != before {
+				t.Errorf("checkout changed:\n%s\nwas:\n%s", got, before)
+			}
+			if got, want := branches(t, checkout), refs+"\nrefs/heads/topic/new "+base; got != want {
+				t.Errorf("branches:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+func TestStartRefusesBranchBelowExisting(t *testing.T) {
+	checkout, base := newCheckout(t)
+	gitT(t, checkout, "branch", "agency")
+	plan := planFor(base)
+	dir := filepath.Join(t.TempDir(), "wt")
+	refs, trees := branches(t, checkout), worktrees(t, checkout)
+
+	run, err := Start(context.Background(), checkout, plan, approve(plan), FakeCoder{}, Options{Dir: dir})
+	if err == nil || run != (Run{}) || !strings.Contains(err.Error(), `branch "agency" already exists`) {
+		t.Fatalf("run = %+v, err = %v", run, err)
+	}
+	if branches(t, checkout) != refs || worktrees(t, checkout) != trees {
+		t.Error("the repository changed")
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("worktree directory exists: %v", err)
+	}
+}
+
+// listing describes what is at path, so that a test can tell it was not touched.
+func listing(t *testing.T, path string) string {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) || (err != nil && strings.Contains(err.Error(), "not a directory")) {
+		return "absent"
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	s := fi.Mode().String()
+	if fi.IsDir() {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			s += " " + e.Name()
+		}
+	}
+	return s
 }
 
 func TestCreateWorktree(t *testing.T) {
@@ -211,35 +333,47 @@ func TestCreateWorktreeRejects(t *testing.T) {
 	tests := []struct {
 		name                        string
 		checkout, base, branch, dir string
+		want                        string // Error substring.
 	}{
-		{"non-existent base", checkout, strings.Repeat("0", 40), "new", dir},
-		{"option as base", checkout, "--all", "new", dir},
-		{"existing branch", checkout, base, "taken", dir},
-		{"branch prefix", checkout, base, "group", dir},
-		{"invalid branch", checkout, base, "a..b", dir},
-		{"option as branch", checkout, base, "-f", dir},
-		{"relative dir", checkout, base, "new", "wt"},
-		{"unclean dir", checkout, base, "new", outside + "/x/../wt"},
-		{"dir inside checkout", checkout, base, "new", filepath.Join(checkout, "wt")},
-		{"dir inside via symlink", checkout, base, "new", filepath.Join(link, "wt")},
-		{"dir through dangling symlink", checkout, base, "new", filepath.Join(dangling, "wt")},
-		{"existing dir", checkout, base, "new", outside},
-		{"not a checkout", t.TempDir(), base, "new", dir},
-		{"missing checkout", filepath.Join(outside, "none"), base, "new", dir},
-		{"checkout subdirectory", sub, base, "new", dir},
+		{"non-existent base", checkout, strings.Repeat("0", 40), "new", dir, "is not a commit"},
+		{"option as base", checkout, "--all", "new", dir, "invalid base"},
+		{"existing branch", checkout, base, "taken", dir, `branch "taken" already exists`},
+		{"branch prefix", checkout, base, "group", dir, "prefix of existing branches"},
+		{"below a branch", checkout, base, "taken/below", dir, `branch "taken" already exists`},
+		{"far below a branch", checkout, base, "group/one/two/three", dir, `branch "group/one" already exists`},
+		{"invalid branch", checkout, base, "a..b", dir, "invalid branch name"},
+		{"option as branch", checkout, base, "-f", dir, "invalid branch name"},
+		{"relative dir", checkout, base, "new", "wt", "must be an absolute"},
+		{"unclean dir", checkout, base, "new", outside + "/x/../wt", "must be an absolute"},
+		{"dir inside checkout", checkout, base, "new", filepath.Join(checkout, "wt"), "inside the checkout"},
+		{"dir inside via symlink", checkout, base, "new", filepath.Join(link, "wt"), "inside the checkout"},
+		{"dir through dangling symlink", checkout, base, "new", filepath.Join(dangling, "wt"), "dangling symlink"},
+		{"existing dir", checkout, base, "new", outside, "directory " + outside + " already exists"},
+		{"not a checkout", t.TempDir(), base, "new", dir, "not a git checkout"},
+		{"missing checkout", filepath.Join(outside, "none"), base, "new", dir, "no such file"},
+		{"checkout subdirectory", sub, base, "new", dir, "not the root"},
 	}
 	refs, trees := branches(t, checkout), worktrees(t, checkout)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// A relative dir would be resolved by git in the checkout.
+			target := tt.dir
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(checkout, target)
+			}
+			before := listing(t, target)
 			wt, err := CreateWorktree(context.Background(), tt.checkout, tt.base, tt.branch, tt.dir)
 			if err == nil {
 				t.Fatalf("created %+v", wt)
 			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want %q", err, tt.want)
+			}
 			if branches(t, checkout) != refs || worktrees(t, checkout) != trees {
 				t.Fatal("a rejected call changed the repository")
 			}
-			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("directory was created: %v", err)
+			if got := listing(t, target); got != before {
+				t.Fatalf("%s is now %q, was %q", target, got, before)
 			}
 		})
 	}
@@ -256,18 +390,23 @@ func TestStartWritesNothingWhenRefused(t *testing.T) {
 	tag := planFor(tagSHA)
 	noRepo := good
 	noRepo.Repo = "nope"
+	blank := good
+	blank.Body = " \n\t"
 
 	tests := []struct {
 		name     string
 		plan     Plan
 		approval Approval
+		want     string // Error substring.
 	}{
-		{"no approval", good, Approval{}},
-		{"changed plan", changed, approve(good)},
-		{"no approver", good, Approval{PlanDigest: good.Digest()}},
-		{"abbreviated base", short, approve(short)},
-		{"tag object as base", tag, approve(tag)},
-		{"bad repository name", noRepo, approve(noRepo)},
+		{"no approval", good, Approval{}, "no approver"},
+		{"changed plan", changed, approve(good), "needs a new approval"},
+		{"no approver", good, Approval{PlanDigest: good.Digest()}, "no approver"},
+		{"blank approver", good, Approval{PlanDigest: good.Digest(), Approver: "  "}, "no approver"},
+		{"blank body", blank, approve(blank), "body is empty"},
+		{"abbreviated base", short, approve(short), "not a full 40-hex"},
+		{"tag object as base", tag, approve(tag), "is not a commit SHA"},
+		{"bad repository name", noRepo, approve(noRepo), "is not OWNER/NAME"},
 	}
 	refs, trees, before := branches(t, checkout), worktrees(t, checkout), state(t, checkout)
 	for _, tt := range tests {
@@ -280,6 +419,9 @@ func TestStartWritesNothingWhenRefused(t *testing.T) {
 			run, err := Start(context.Background(), checkout, tt.plan, tt.approval, coder, Options{Dir: dir})
 			if err == nil || run != (Run{}) {
 				t.Fatalf("run = %+v, err = %v", run, err)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want %q", err, tt.want)
 			}
 			if branches(t, checkout) != refs || worktrees(t, checkout) != trees || state(t, checkout) != before {
 				t.Error("the repository changed")
@@ -347,7 +489,24 @@ func TestStartChecksOrigin(t *testing.T) {
 		{"https without suffix", set("https://github.com/example/document-review/"), ""},
 		{"https with credential", set("https://user:" + secret + "@github.com/example/document-review.git"), ""},
 		{"scp-like ssh", set("git@github.com:example/document-review.git"), ""},
-		{"ssh URL", set("ssh://git@github.com:22/example/document-review.git"), ""},
+		{"ssh URL", set("ssh://git@github.com/example/document-review.git"), ""},
+		{"ssh URL without user", set("ssh://github.com/example/document-review.git"), ""},
+		{"scp-like without user", set("github.com:example/document-review.git"), ""},
+		{"file scheme", set("file://github.com/example/document-review.git"), "different repository"},
+		{"ftp scheme", set("ftp://github.com/example/document-review.git"), "different repository"},
+		{"git scheme", set("git://github.com/example/document-review.git"), "different repository"},
+		{"http scheme", set("http://github.com/example/document-review.git"), "different repository"},
+		{"unknown scheme", set("foo://github.com/example/document-review.git"), "different repository"},
+		{"https port", set("https://github.com:8443/example/document-review.git"), "different repository"},
+		{"https default port", set("https://github.com:443/example/document-review.git"), "different repository"},
+		{"ssh port", set("ssh://git@github.com:2222/example/document-review.git"), "different repository"},
+		{"ssh default port", set("ssh://git@github.com:22/example/document-review.git"), "different repository"},
+		{"query", set("https://github.com/example/document-review.git?ref=x"), "different repository"},
+		{"empty query", set("https://github.com/example/document-review?"), "different repository"},
+		{"fragment", set("https://github.com/example/document-review.git#x"), "different repository"},
+		{"empty fragment", set("https://github.com/example/document-review#"), "different repository"},
+		{"scp-like query", set("git@github.com:example/document-review.git?x"), "different repository"},
+		{"scp-like fragment", set("git@github.com:example/document-review.git#x"), "different repository"},
 		{"other case", set("https://GitHub.com/Example/Document-Review.git"), ""},
 		{"different repo", set("https://github.com/example/other.git"), "different repository"},
 		{"different owner", set("git@github.com:other/document-review.git"), "different repository"},

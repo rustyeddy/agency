@@ -32,15 +32,23 @@ func checkOrigin(ctx context.Context, root, repo string) error {
 	return nil
 }
 
-// isGitHubRepo reports whether the remote URL raw, in URL or scp-like SSH form,
-// names repo (OWNER/NAME) on github.com, ignoring case. It reads URLs as
-// internal/repo's NormalizeRemote does; that package is not imported because it
-// brings an external module with it.
+// isGitHubRepo reports whether the remote URL raw names repo (OWNER/NAME) on
+// github.com, ignoring case. Only three forms are accepted: an https URL, an
+// ssh URL, and the scp-like [user@]github.com:OWNER/NAME. Every other scheme,
+// an explicit port (the default one included), a query and a fragment are
+// refused.
 func isGitHubRepo(raw, repo string) bool {
+	if strings.ContainsAny(raw, "?#") {
+		return false
+	}
 	var host, path string
-	if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
-		host, path = u.Hostname(), u.Path
-	} else if m := scpLike.FindStringSubmatch(raw); m != nil && !strings.Contains(raw, "://") {
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "ssh") {
+			return false
+		}
+		host, path = u.Host, u.Path // Host keeps any port, so one never matches.
+	} else if m := scpLike.FindStringSubmatch(raw); m != nil {
 		host, path = m[1], m[2]
 	}
 	path = strings.TrimSuffix(strings.Trim(path, "/"), ".git")
