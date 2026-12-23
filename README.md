@@ -215,7 +215,7 @@ anything but a claude.ai subscription login, and it requires affirmative evidenc
   call's windows (below), and turning extra usage off for the account; `overageStatus`
   is journaled with each snapshot.
 
-A line on the CLI's standard output that is not a JSON object (a plain-text warning, say) refuses
+A non-empty line on the CLI's standard output that is not a JSON object (a plain-text warning, say) refuses
 the call by design, including read-only `--runtime model` calls.
 
 A refused call is not journaled as a plan call. `total_cost_usd` is a client-side

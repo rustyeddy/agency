@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,7 @@ func agencyCache(t *testing.T) string {
 // runFlags is what every "podman run" starts with.
 func runFlags(t *testing.T, seconds string) []string {
 	t.Helper()
-	return []string{"run", "--rm", "--pull=never", "--name", "NAME", "--read-only", "--userns=keep-id",
+	return []string{"run", "--rm", "--init", "--pull=never", "--name", "NAME", "--read-only", "--userns=keep-id",
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--http-proxy=false",
 		"--pids-limit=512", "--memory=4g", "--cpus=2", "--timeout=" + seconds,
 		"--no-hosts", "-v", filepath.Join(agencyCache(t), "podman", "hosts") + ":/etc/hosts:ro"}
@@ -565,6 +566,7 @@ func TestPodmanLooksBeforeEveryStart(t *testing.T) {
 			// Every start plants the file and is counted.
 			count := filepath.Join(t.TempDir(), "count")
 			body := `[ "$1" = info ] && { echo '{"host":{"security":{"rootless":true}}}'; exit 0; }
+[ "$1" = image ] && exit 0
 echo x >> '` + count + `'; echo /etc:/leak > '` + planted + `'
 case "$*" in *"auth status --json") echo '` + planAuth + `';; esac`
 			started := func() {
@@ -690,10 +692,107 @@ func TestRunChecksReportsAFailedKill(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			podman := script(t, `[ "$1" = info ] && { echo '{"host":{"security":{"rootless":true}}}'; exit 0; }
 [ "$1" = kill ] && { echo no-such-thing >&2; exit 1; }
+[ "$1" = image ] && exit 0
+[ "$1" = container ] && exit 0
 `+body)
 			got, err := RunChecks(context.Background(), dir, []Check{check("x")}, CheckOptions{Image: "i", PodmanPath: podman})
 			if err == nil || len(got) != 1 || !strings.Contains(got[0].Err, "podman kill") || !strings.Contains(got[0].Err, "no-such-thing") {
 				t.Fatalf("results = %+v, err = %v", got, err)
+			}
+		})
+	}
+}
+
+// stubPodman is a rootless podman with the image present, which does body for
+// everything else.
+func stubPodman(t *testing.T, body string) string {
+	t.Helper()
+	return script(t, `[ "$1" = info ] && { echo '{"host":{"security":{"rootless":true}}}'; exit 0; }
+`+body)
+}
+
+func TestKillContainerThatIsGone(t *testing.T) {
+	for name, tt := range map[string]struct {
+		exists string
+		gone   bool
+	}{"gone": {"1", true}, "still there": {"0", false}, "unknown": {"125", false}} {
+		t.Run(name, func(t *testing.T) {
+			asked := filepath.Join(t.TempDir(), "asked")
+			podman := script(t, `[ "$1" = kill ] && { echo kill-failed >&2; exit 125; }
+echo "$@" > '`+asked+`'; exit `+tt.exists)
+			err := killContainer(context.Background(), podmanSetup{path: podman}, "box")
+			if tt.gone != (err == nil) || err != nil && !strings.Contains(err.Error(), "kill-failed") {
+				t.Errorf("err = %v", err)
+			}
+			if got := read(t, asked); got != "container exists box\n" {
+				t.Errorf("asked %q", got)
+			}
+		})
+	}
+}
+
+// A CLI reported as killed in a container that is already gone is aborted, and
+// the failed kill is not reported.
+func TestClaudeCoderContainerKilledAndGone(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	_, claude, _ := fakeLogin(t)
+	killed := filepath.Join(t.TempDir(), "killed")
+	podman := stubPodman(t, `case "$1" in
+kill) echo x > '`+killed+`'; echo no-such-container >&2; exit 125;;
+container) exit 1;;
+esac
+case "$*" in *"auth status --json") echo '`+planAuth+`'; exit 0;; esac
+`+planEvents+`exit 137`)
+	_, err := (&ClaudeCoder{Path: claude, PodmanPath: podman, TokenEnv: "T",
+		Getenv: func(string) string { return "v" }}).Code(context.Background(), dir, Plan{})
+	if err == nil || !strings.Contains(err.Error(), "137") || strings.Contains(err.Error(), "stopping the interrupted CLI") ||
+		strings.Contains(err.Error(), "podman kill") {
+		t.Fatalf("err = %v", err)
+	}
+	if read(t, killed) != "x\n" {
+		t.Error("the container was not aborted")
+	}
+}
+
+func TestRunChecksImageMustBeThere(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	for name, tt := range map[string]struct{ exit, want string }{
+		"absent": {"1", "is not in podman's local storage"},
+		"error":  {"125", "podman image exists"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ran := filepath.Join(t.TempDir(), "ran")
+			podman := stubPodman(t, `[ "$1" = image ] && exit `+tt.exit+`
+echo x > '`+ran+`'; exit 125`)
+			got, err := RunChecks(context.Background(), dir, []Check{check("true")}, CheckOptions{Image: "i", PodmanPath: podman})
+			if got != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("results = %+v, err = %v", got, err)
+			}
+			if _, err := os.Lstat(ran); err == nil {
+				t.Error("a container was run")
+			}
+		})
+	}
+}
+
+func TestRunChecksPodmanExitStatus(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	for _, tt := range []struct {
+		exit            int
+		notRun, started bool
+	}{{1, false, true}, {125, true, true}, {126, false, false}, {127, false, false}, {137, false, true}} {
+		t.Run(strconv.Itoa(tt.exit), func(t *testing.T) {
+			podman := stubPodman(t, `[ "$1" = image ] && exit 0
+exit `+strconv.Itoa(tt.exit))
+			got, err := RunChecks(context.Background(), dir, []Check{check("x")}, CheckOptions{Image: "i", PodmanPath: podman})
+			if err == nil || len(got) != 1 || got[0].ExitCode != tt.exit || got[0].Err == "" {
+				t.Fatalf("results = %+v, err = %v", got, err)
+			}
+			if errors.Is(err, ErrCheckNotRun) != tt.notRun {
+				t.Errorf("ErrCheckNotRun: err = %v", err)
+			}
+			if strings.Contains(got[0].Err, "may not have started") == tt.started {
+				t.Errorf("Err = %q", got[0].Err)
 			}
 		})
 	}

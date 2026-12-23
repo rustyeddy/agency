@@ -31,6 +31,11 @@ type Check struct {
 	Timeout time.Duration // Zero means CheckOptions.Timeout.
 }
 
+// ErrCheckNotRun is wrapped by RunChecks' error when podman exits 125, which
+// says podman itself failed: it is not the check's verdict. The check still
+// counts as failed. A check that itself exits 125 cannot be told apart.
+var ErrCheckNotRun = errors.New("podman failed, so the check may not have run")
+
 // CheckOptions says where RunChecks runs checks.
 type CheckOptions struct {
 	// Image is a local container image to run each check in; it is never
@@ -63,7 +68,12 @@ type CheckOptions struct {
 // CheckResult is what one check did, as observed by this package.
 type CheckResult struct {
 	Argv []string
-	// ExitCode is -1 if the command did not start or was killed by a signal.
+	// ExitCode is, in Host mode, -1 if the command did not start or was killed
+	// by a signal. In a container it is what podman reports: 128 plus the signal
+	// number if the command was killed by one, 125 if podman itself failed (see
+	// ErrCheckNotRun), 126 or 127 if the command could not be run (or itself
+	// exited so), 255 at podman's own --timeout; -1 only if the podman client
+	// did not start or was itself killed.
 	ExitCode int
 	// Commit is HEAD of the worktree just before this check ran. It does not
 	// say the tree was clean: uncommitted changes are checked too.
@@ -86,7 +96,9 @@ type CheckResult struct {
 //
 // Unless opts.Host is set, each check runs in its own rootless Podman container
 // (see "Podman" at ClaudeCoder for what is required of the host) made from
-// opts.Image and removed afterwards. It has no network, a read-only
+// opts.Image and removed afterwards. The image is looked for before the first
+// check: if it is not in podman's local storage, there are no results. A
+// container has no network, a read-only
 // root, a private /tmp (also its HOME), limits on processes, memory and CPU,
 // and none of the host's environment. Of the host's files it sees only these,
 // at their host paths:
@@ -186,6 +198,9 @@ func newCheckBox(ctx context.Context, dir string, opts CheckOptions) (*checkBox,
 	}
 	podman, err := preparePodman(ctx, exe)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireImage(ctx, podman, opts.Image); err != nil {
 		return nil, err
 	}
 	tree, err := filepath.EvalSymlinks(dir)
@@ -365,6 +380,10 @@ func runCheck(ctx context.Context, dir string, box *checkBox, c Check, res *Chec
 		return errors.Join(errors.New(held), killErr)
 	case exited && cmd.ProcessState.Success() && errors.Is(err, context.DeadlineExceeded):
 		return nil // It finished just as the deadline passed.
+	case err != nil && box != nil && res.ExitCode == 125:
+		return errors.Join(fmt.Errorf("%w: %w", ErrCheckNotRun, err), killErr)
+	case err != nil && box != nil && (res.ExitCode == 126 || res.ExitCode == 127):
+		return errors.Join(fmt.Errorf("%w: the command may not have started (a shell returns this status too)", err), killErr)
 	case err != nil:
 		return errors.Join(err, killErr)
 	}

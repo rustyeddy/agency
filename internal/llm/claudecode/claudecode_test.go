@@ -1383,3 +1383,42 @@ func TestMissingTokenErrorDoesNotRepeatTheName(t *testing.T) {
 		t.Error("the CLI ran")
 	}
 }
+
+// A status of 125 or more is how a container reports a kill or its own failure,
+// so it confirms no billing; an ordinary failure is judged as before.
+func TestExitStatusesOfAKilledContainer(t *testing.T) {
+	run := func(t *testing.T, events, code string) (llm.Response, error) {
+		t.Helper()
+		bin, data := fakeClaude(t, planAuth)
+		write(t, filepath.Join(data, "run.out"), events)
+		write(t, filepath.Join(data, "run.code"), code)
+		return New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"})).Run(context.Background(), llm.Request{})
+	}
+	for _, code := range []string{"125", "137", "143", "255"} {
+		t.Run(code, func(t *testing.T) {
+			res, err := run(t, initPlan+resultOK, code)
+			if err == nil || res.Billing != "" || res.Text != "" || errors.Is(err, llm.ErrRefused) || !strings.Contains(err.Error(), code) {
+				t.Errorf("res = %+v err = %v", res, err)
+			}
+		})
+	}
+	if res, err := run(t, initPlan+resultOK, "1"); err == nil || res.Billing != llm.BillingPlan {
+		t.Errorf("exit 1: res = %+v err = %v", res, err)
+	}
+	res, err := run(t, strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1), "137")
+	if !errors.Is(err, ErrAPIBilling) || res.Billing != "" {
+		t.Errorf("api key, exit 137: res = %+v err = %v", res, err)
+	}
+}
+
+func TestATokenWithinAnExpectedAuthValueDoesNotRefuseTheLogin(t *testing.T) {
+	for _, token := range []string{"claude", "Party"} {
+		bin, data := fakeClaude(t, planAuth)
+		write(t, filepath.Join(data, "run.out"), initPlan+resultOK)
+		a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": token}))
+		a.TokenEnv = "MY_TOKEN"
+		if res, err := a.Run(context.Background(), llm.Request{}); err != nil || res.Billing != llm.BillingPlan {
+			t.Errorf("%s: res = %+v err = %v", token, res, err)
+		}
+	}
+}

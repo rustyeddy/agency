@@ -95,6 +95,10 @@ const claudePermissionMode = "acceptEdits"
 // empty, is looked at immediately before every start. A residual race remains: a
 // file made between the look and podman reading it is not seen.
 //
+// Every container is run with --init, so that the command is not PID 1. That
+// needs podman's init helper (catatonit) on the host: without it a container
+// fails to start.
+//
 // What remains assumed: the podman, its OCI runtime and helpers, the image, the
 // system's seccomp profile and the operator's storage.conf are trusted and add
 // nothing to a container.

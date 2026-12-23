@@ -153,6 +153,35 @@ func TestPodmanCheckTimeoutKillsContainer(t *testing.T) {
 	}
 }
 
+// A command that signals itself dies of it: it is not PID 1.
+func TestPodmanCheckSignalsFailIt(t *testing.T) {
+	dir, run := inPodman(t)
+	write(t, filepath.Join(dir, "check.sh"), `#!/bin/sh
+TOP=$$
+die() { echo "FAILED: $1" >&2; kill -TERM $TOP; }
+x=$(die 'lint found problems')
+echo 'all good'
+`, 0o755)
+	for _, tt := range []struct {
+		argv []string
+		exit int
+	}{{[]string{"./check.sh"}, 143}, {[]string{"sh", "-c", "kill -9 $$"}, 137}} {
+		got, err := run(tt.argv...)
+		if err == nil || got.ExitCode != tt.exit || strings.Contains(got.StdoutTail, "all good") {
+			t.Errorf("%q: result = %+v, err = %v", tt.argv, got, err)
+		}
+	}
+}
+
+func TestPodmanCheckMissingImage(t *testing.T) {
+	dir, _ := inPodman(t)
+	got, err := RunChecks(context.Background(), dir, []Check{check("true")},
+		CheckOptions{Image: "localhost/agency-no-such-image:none"})
+	if got != nil || err == nil || !strings.Contains(err.Error(), "is not in podman's local storage") {
+		t.Fatalf("results = %+v, err = %v", got, err)
+	}
+}
+
 // A live smoke test with a canary disclosure check: it calls a model and uses the
 // operator's login, and checks that the coder can write in the worktree and that
 // a token in a file outside it shows up neither in the summary nor in the

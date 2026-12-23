@@ -113,8 +113,8 @@ var ErrToolPolicy = fmt.Errorf("claude code offered tools outside the configured
 //     with billing, and accepted a key given twice. A timed-out or cancelled
 //     call that leaves part of a line is refused this way too, and its error
 //     still matches the timeout or cancellation;
-//   - an interrupted call (timed out, cancelled, killed, or leaving a process
-//     running) returns that error, wrapped as "claude code: ...", not a billing
+//   - an interrupted call (timed out, cancelled, killed, exiting with 125 or
+//     more, or leaving a process running) returns that error, wrapped as "claude code: ...", not a billing
 //     refusal, and is never plan-billed, even after it reported the plan's limit
 //     (which is still remembered);
 //   - the cost is reported even without a usage object; a negative or
@@ -157,7 +157,8 @@ type Agent struct {
 	// reports the plan's limit. Without it an init event that lists no tools is
 	// accepted. Even in Strict mode a missing result event is accepted when a
 	// usage limit is reported (the call fails with llm.ErrQuota), and a success
-	// result's "errors" field is not examined, even if it contradicts it.
+	// result's "errors" field is checked for type only, not for contradicting
+	// success.
 	Strict bool
 
 	getenv      func(string) string
@@ -198,8 +199,9 @@ type Command struct {
 	Args []string
 	Env  []string
 	// Abort, if set, is called when the process did not end by itself (killed,
-	// timed out, cancelled or never started) or left a process holding its output
-	// open, to stop what it left running.
+	// timed out, cancelled, never started, or exiting with 125 or more) or left a
+	// process holding its output open, to stop what it left running. There may be
+	// nothing left to stop, which Abort should not report as an error.
 	Abort func(context.Context) error
 }
 
@@ -313,11 +315,18 @@ func (a *Agent) exec(ctx context.Context, launch LaunchFunc, spec proc.Spec, sec
 }
 
 // interrupted reports whether a run that failed did not end by itself: it timed
-// out, was cancelled, was killed by a signal or never started (exit code -1), or
-// left a process running. Both the abort and the billing decision use it.
+// out, was cancelled, was killed by a signal or never started (exit code -1),
+// exited with 125 or more, or left a process running. Both the abort and the
+// billing decision use it.
+//
+// 125 and up counts because a process killed inside a container is not killed as
+// seen from here: podman exits 128 plus the signal number (137 for SIGKILL, the
+// out-of-memory killer's too, 143 for SIGTERM), 255 at its own --timeout, and
+// 125 to 127 for its own or the runtime's failures. Shells and other wrappers
+// use the same numbers, so this holds with or without a launcher.
 func interrupted(ctx context.Context, res proc.Result, runErr error) bool {
 	return runErr != nil && (res.TimedOut || errors.Is(runErr, proc.ErrTimeout) || ctx.Err() != nil ||
-		res.ExitCode == -1 || leftRunning(runErr))
+		res.ExitCode == -1 || res.ExitCode >= 125 || leftRunning(runErr))
 }
 
 // leftRunning reports whether proc.Run ended because a process was left holding
@@ -388,10 +397,11 @@ func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, en
 	if checkObject(res.Stdout) != nil || json.Unmarshal(res.Stdout, &s) != nil {
 		return fail(fmt.Errorf("claude code: cannot confirm the login (auth status unreadable); refusing to run: %w", ErrAPIBilling))
 	}
-	s.AuthMethod, s.Provider = sec.text(s.AuthMethod), sec.text(s.Provider)
+	// Compared as printed, redacted only to be quoted: a token may be part of an
+	// expected value.
 	if !s.LoggedIn || s.AuthMethod != subscriptionAuth || s.Provider != "firstParty" {
 		return fail(fmt.Errorf("claude code: not signed in with a Claude subscription (auth method %q, provider %q); refusing to run: %w",
-			s.AuthMethod, s.Provider, ErrAPIBilling))
+			sec.text(s.AuthMethod), sec.text(s.Provider), ErrAPIBilling))
 	}
 	return nil
 }

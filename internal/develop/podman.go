@@ -227,9 +227,13 @@ func writeFile(path, content string) error {
 // from a local image, with a read-only root, the operator's user ID, no
 // capabilities, no proxy variables or hosts entries from the host, and resource
 // limits.
+//
+// --init matters for the verdict. Without it the command is PID 1, and the
+// kernel discards a signal PID 1 gets and has no handler for, even from itself:
+// a script that ends itself with "kill $$" on failure would run on and exit 0.
 func (s podmanSetup) run(name string, timeout time.Duration) []string {
 	seconds := int64((timeout + timeoutGrace + time.Second - 1) / time.Second)
-	return []string{"run", "--rm", "--pull=never", "--name", name, "--read-only", "--userns=keep-id",
+	return []string{"run", "--rm", "--init", "--pull=never", "--name", name, "--read-only", "--userns=keep-id",
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--http-proxy=false",
 		"--pids-limit=512", "--memory=4g", "--cpus=2", "--timeout=" + strconv.FormatInt(seconds, 10),
 		"--no-hosts", "-v", s.hosts}
@@ -271,14 +275,35 @@ func worktreeMounts(worktree string) ([]string, error) {
 }
 
 // killContainer stops a container whose podman client was killed or gave up:
-// the container does not die with its client.
+// the container does not die with its client. A container that is already gone
+// is no error.
 func killContainer(ctx context.Context, podman podmanSetup, name string) error {
 	res, err := proc.Run(context.WithoutCancel(ctx), proc.Spec{Path: podman.path, Args: []string{"kill", name},
 		Env: podman.env, Limit: 4 << 10, Timeout: killTimeout})
-	if err != nil {
-		return fmt.Errorf("podman kill %s: %w: %s", name, err, excerpt(string(res.Stderr)))
+	if err == nil {
+		return nil
 	}
-	return nil
+	// "kill" also fails for a container that has ended and been removed. Only
+	// exit status 1 of "container exists" says there is none.
+	exists, _ := proc.Run(context.WithoutCancel(ctx), proc.Spec{Path: podman.path,
+		Args: []string{"container", "exists", name}, Env: podman.env, Limit: 4 << 10, Timeout: killTimeout})
+	if exists.ExitCode == 1 && !exists.TimedOut {
+		return nil
+	}
+	return fmt.Errorf("podman kill %s: %w: %s", name, err, excerpt(string(res.Stderr)))
+}
+
+// requireImage fails unless image is in podman's local storage.
+func requireImage(ctx context.Context, podman podmanSetup, image string) error {
+	res, err := proc.Run(ctx, proc.Spec{Path: podman.path, Args: []string{"image", "exists", image},
+		Env: podman.env, Limit: 4 << 10, Timeout: killTimeout})
+	switch {
+	case err == nil:
+		return nil
+	case res.ExitCode == 1 && !res.TimedOut && ctx.Err() == nil:
+		return fmt.Errorf("image %q is not in podman's local storage (it is never pulled)", image)
+	}
+	return fmt.Errorf("podman image exists %q: %w: %s", image, err, excerpt(string(res.Stderr)))
 }
 
 // excerpt is the first 400 bytes of s, trimmed.
