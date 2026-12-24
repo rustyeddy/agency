@@ -30,19 +30,12 @@ func (r *Repo) BranchTip(ctx context.Context, branch string) (string, error) {
 // Checks run without a shell, so one that needs a shell to mean what it says is
 // refused rather than split.
 func (r *Repo) ChecksAt(ctx context.Context, commit, branch string) (checks [][]string, source string, err error) {
-	s, fromFile, err := r.settingsAt(ctx, commit, branch)
+	s, err := r.baseSettings(ctx, commit, branch)
 	if err != nil {
 		return nil, "", err
 	}
-	if fromFile && s.DefaultBranch != branch {
-		return nil, "", fmt.Errorf("%s says the default branch is %q, but the base is %q", SettingsFile, s.DefaultBranch, branch)
-	}
-	for _, c := range s.Checks {
-		argv, err := splitCheck(c)
-		if err != nil {
-			return nil, "", fmt.Errorf("%s: %w", SettingsFile, err)
-		}
-		checks = append(checks, argv)
+	if checks, err = splitCommands(s.Checks, "check", "checks"); err != nil {
+		return nil, "", err
 	}
 	if len(checks) > 0 {
 		return checks, SettingsFile, nil
@@ -65,13 +58,45 @@ func (r *Repo) ChecksAt(ctx context.Context, commit, branch string) (checks [][]
 		` (for example {"version": 1, "default_branch": "` + branch + `", "checks": ["make test"]}) or a "check" target to the Makefile`)
 }
 
-func splitCheck(c string) ([]string, error) {
-	argv := strings.Fields(c)
-	switch {
-	case len(argv) == 0:
-		return nil, errors.New("a check is empty")
-	case strings.ContainsAny(c, shellSyntax) || strings.Contains(argv[0], "="):
-		return nil, fmt.Errorf("check %q needs a shell, and checks run without one: put it in a script or a make target and name that", c)
+// FormatAt returns the formatting commands of the settings file at commit, each
+// split into its arguments as a check is. They are nil, with no error, if there
+// is no settings file or it names none; nothing stands in for them. branch is as
+// in ChecksAt, and a command that needs a shell is refused as a check is.
+func (r *Repo) FormatAt(ctx context.Context, commit, branch string) ([][]string, error) {
+	s, err := r.baseSettings(ctx, commit, branch)
+	if err != nil {
+		return nil, err
 	}
-	return argv, nil
+	return splitCommands(s.Format, "format command", "format commands")
+}
+
+// baseSettings is settingsAt, refusing a settings file that names a default
+// branch other than branch.
+func (r *Repo) baseSettings(ctx context.Context, commit, branch string) (Settings, error) {
+	s, fromFile, err := r.settingsAt(ctx, commit, branch)
+	if err != nil {
+		return Settings{}, err
+	}
+	if fromFile && s.DefaultBranch != branch {
+		return Settings{}, fmt.Errorf("%s says the default branch is %q, but the base is %q", SettingsFile, s.DefaultBranch, branch)
+	}
+	return s, nil
+}
+
+// splitCommands splits each command of the settings file into its arguments.
+// one and many are what an error calls them.
+func splitCommands(commands []string, one, many string) ([][]string, error) {
+	var out [][]string
+	for _, c := range commands {
+		argv := strings.Fields(c)
+		switch {
+		case len(argv) == 0:
+			return nil, fmt.Errorf("%s: a %s is empty", SettingsFile, one)
+		case strings.ContainsAny(c, shellSyntax) || strings.Contains(argv[0], "="):
+			return nil, fmt.Errorf("%s: %s %q needs a shell, and %s run without one: put it in a script or a make target and name that",
+				SettingsFile, one, c, many)
+		}
+		out = append(out, argv)
+	}
+	return out, nil
 }

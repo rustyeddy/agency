@@ -54,7 +54,10 @@ type DeliverOptions struct {
 	Dir          string  // Where to create the worktree; see CreateWorktree.
 	Checks       []Check // Required; see RunChecks.
 	CheckOptions CheckOptions
-	Author       Identity // Of the commits.
+	// Format is optional: commands that format what the coder left, before it is
+	// committed. They run as checks do, with CheckOptions; see Deliver.
+	Format []Check
+	Author Identity // Of the commits.
 	// Journal is required; the run is recorded in it, for Resume, Abandon and
 	// Load.
 	Journal journal.Journal
@@ -99,6 +102,7 @@ type Call struct {
 // are empty.
 type Round struct {
 	Summary string        `json:"summary"` // The coder's.
+	Format  []CheckResult `json:"format,omitempty"`
 	Commit  string        `json:"commit"`
 	Checks  []CheckResult `json:"checks"`
 	Verdict *Verdict      `json:"verdict"`
@@ -174,10 +178,20 @@ var (
 // A partial clone is refused before anything is written.
 //
 // It does what Start does, then, for at most 1 + 2 rounds: the coder changes
-// the worktree; agency commits every change on top of the previous head; the
-// checks run on that commit; and, only if all passed, the reviewer reviews it.
-// A failed check or a blocking finding goes back to the coder in the next
-// round. A round that changes nothing ends the run.
+// the worktree; the format commands, if any, run on what it changed; agency
+// commits every change on top of the previous head; the checks run on that
+// commit; and, only if all passed, the reviewer reviews it. A failed check or a
+// blocking finding goes back to the coder in the next round. A round that
+// changes nothing ends the run.
+//
+// The format commands of opts.Format run where checks do, in order, stopping at
+// the first that fails, and only if the coder changed something. They may only
+// change the content or executable bit of files that differ between the base and
+// what the coder left; anything else they change, add or delete fails the run,
+// as does moving HEAD or the branch, changing .git, or making a nested
+// repository or a new ignored file. A command that fails, times out or cannot be
+// run does not end the run: what it changed within that rule is committed. Their
+// results are in the round; they use no model call and no fix round.
 //
 // No hook, content filter, fsmonitor, signing or editor that the repository
 // configures runs when committing, and a nested repository is never committed.
@@ -357,11 +371,11 @@ func (d *delivery) validate() error {
 func recordable(p Plan, a Approval, o DeliverOptions) error {
 	c := o.CheckOptions
 	texts := []string{p.Body, a.Approver, o.Dir, o.Author.Name, o.Author.Email, c.Image, c.PodmanPath, c.GoCache}
-	for _, check := range o.Checks {
+	for _, check := range slices.Concat(o.Checks, o.Format) {
 		texts = append(texts, check.Argv...)
 	}
 	if slices.ContainsFunc(texts, func(s string) bool { return !utf8.ValidString(s) }) {
-		return errors.New("the plan, approver, directory, author or checks hold text that is not UTF-8, which cannot be recorded")
+		return errors.New("the plan, approver, directory, author, checks or format commands hold text that is not UTF-8, which cannot be recorded")
 	}
 	return nil
 }
@@ -595,7 +609,7 @@ func paidStop(planErr, err error) error {
 	return fmt.Errorf("the paid route cannot be used: %w (after %v)", err, planErr)
 }
 
-// code has the coder work on top of head and commits what it did.
+// code has the coder work on top of head, formats what it did and commits it.
 func (d *delivery) code(ctx context.Context, round int, head string, feedback *Feedback, r *Round) error {
 	planErr := d.planOut["coder"]
 	if planErr == nil {
@@ -625,7 +639,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 			}
 			planErr, task.Partial = err, true
 			// Before another coder goes on with what this one left.
-			if err := d.inspect(ctx, head, nested, ignored); err != nil {
+			if err := d.inspect(ctx, "the coder", head, nested, ignored); err != nil {
 				return err
 			}
 		}
@@ -635,7 +649,10 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 			return err
 		}
 	}
-	if err := d.inspect(ctx, head, nested, ignored); err != nil {
+	if err := d.inspect(ctx, "the coder", head, nested, ignored); err != nil {
+		return err
+	}
+	if err := d.format(ctx, head, nested, ignored, r); err != nil {
 		return err
 	}
 	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
@@ -668,13 +685,77 @@ func (d *delivery) paidCode(ctx context.Context, task Task, planErr error, r *Ro
 	return d.saveResult(d.account("coder", llm.BillingMetered, res.CostUSD, cerr))
 }
 
-// inspect looks at what a coder call left: it fails if HEAD, the branch or .git
-// changed, a nested repository or a new ignored file was made. It resets the
-// index to head.
-func (d *delivery) inspect(ctx context.Context, head string, nested, ignored map[string]bool) error {
+// format runs the format commands, if there are any and the coder changed
+// something since head, and records what they did in r. It does not fail because
+// a command failed. It fails if they did what inspect refuses, or changed more
+// than the content of files that this run has changed. nested and ignored are as
+// for inspect, which must have passed.
+func (d *delivery) format(ctx context.Context, head string, nested, ignored map[string]bool, r *Round) error {
+	if len(d.opts.Format) == 0 {
+		return nil
+	}
+	t := d.tree
+	coded, err := t.writeTree(ctx)
+	if err != nil {
+		return err
+	}
+	changed, err := t.changes(ctx, head, coded)
+	if err != nil || len(changed) == 0 {
+		return err
+	}
+	results, ferr := RunChecks(ctx, t.wt.Path, d.opts.Format, d.opts.CheckOptions)
+	if len(results) == 0 && ferr != nil {
+		results = []CheckResult{{Argv: slices.Clone(d.opts.Format[0].Argv), ExitCode: -1, Commit: head, Err: ferr.Error()}}
+	}
+	r.Format = results
+	// A command that ran because HEAD had moved is not recorded, as in runChecks.
+	for i, res := range results {
+		if res.Commit != head {
+			r.Format = results[:i]
+			return errors.Join(final(fmt.Errorf("format command %q ran on commit %s, not %s", res.Argv, res.Commit, head)), ferr)
+		}
+	}
+	if ctx.Err() != nil {
+		return errors.Join(ctx.Err(), ferr)
+	}
+	if err := d.inspect(ctx, "a format command", head, nested, ignored); err != nil {
+		return err
+	}
+	formatted, err := t.writeTree(ctx)
+	if err != nil {
+		return err
+	}
+	diff, err := t.changes(ctx, coded, formatted)
+	if err != nil {
+		return err
+	}
+	run, err := t.changes(ctx, t.base, coded)
+	if err != nil {
+		return err
+	}
+	ours := map[string]bool{}
+	for _, c := range run {
+		ours[c.path] = true
+	}
+	var other []string
+	for _, c := range diff {
+		if c.status != "M" || !ours[c.path] {
+			other = append(other, c.path)
+		}
+	}
+	if len(other) > 0 {
+		return final(fmt.Errorf("the format commands may only change files this run has changed, but they changed, added or deleted: %s", names(other)))
+	}
+	return nil
+}
+
+// inspect looks at what a coder call or the format commands left, which who
+// names: it fails if HEAD, the branch or .git changed, a nested repository or a
+// new ignored file was made. It resets the index to head.
+func (d *delivery) inspect(ctx context.Context, who, head string, nested, ignored map[string]bool) error {
 	t := d.tree
 	if err := t.onBranch(ctx, head); err != nil {
-		return fmt.Errorf("after the coder: %w", err)
+		return fmt.Errorf("after %s: %w", who, err)
 	}
 	// Before any git command that could look into one.
 	after, err := t.nested(ctx)
@@ -682,7 +763,7 @@ func (d *delivery) inspect(ctx context.Context, head string, nested, ignored map
 		return err
 	}
 	if n := added(nested, after); len(n) > 0 {
-		return final(fmt.Errorf("the coder made a nested repository: %s", names(n)))
+		return final(fmt.Errorf("%s made a nested repository: %s", who, names(n)))
 	}
 	if err := t.reset(ctx, head); err != nil {
 		return err
@@ -692,7 +773,7 @@ func (d *delivery) inspect(ctx context.Context, head string, nested, ignored map
 		return err
 	}
 	if n := added(ignored, now); len(n) > 0 {
-		return final(fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n)))
+		return final(fmt.Errorf("%s left new ignored files, which checks would see but the commit would not hold: %s", who, names(n)))
 	}
 	return nil
 }
