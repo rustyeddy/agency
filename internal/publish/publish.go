@@ -167,16 +167,17 @@ func body(r develop.Report) string {
 	return b.String()
 }
 
-// models names each different model of calls once, in their order.
+// models names each different model of calls once, in the order of their first
+// calls. A name the provider reported for any call is marked as reported.
 func models(calls []develop.Call) string {
-	var names []string
+	var names []string // The empty name is of calls with no recorded model.
+	reported := map[string]bool{}
 	for _, c := range calls {
-		name := "not recorded"
-		switch {
-		case c.Served != "":
-			name = "`" + c.Served + "` (reported by the provider)"
-		case c.Model != "":
-			name = "`" + c.Model + "` (as requested; the provider did not say)"
+		name := c.Served
+		if name == "" {
+			name = c.Model
+		} else {
+			reported[name] = true
 		}
 		if !slices.Contains(names, name) {
 			names = append(names, name)
@@ -184,6 +185,16 @@ func models(calls []develop.Call) string {
 	}
 	if len(names) == 0 {
 		return "not recorded"
+	}
+	for i, name := range names {
+		switch {
+		case name == "":
+			names[i] = "not recorded"
+		case reported[name]:
+			names[i] = "`" + name + "` (reported by the provider)"
+		default:
+			names[i] = "`" + name + "` (as requested; the provider did not say)"
+		}
 	}
 	return strings.Join(names, ", ")
 }

@@ -162,6 +162,11 @@ func TestBodyModels(t *testing.T) {
 				{Role: "coder", Model: "v/c"}, {Role: "coder", Model: "a"}, {Role: "reviewer", Model: "d"}},
 			"`a` " + asked + ", `v/c` " + asked, "`d` " + asked,
 		},
+		"one name, requested and reported": {
+			[]develop.Call{{Role: "coder", Model: "a"}, {Role: "coder", Model: "b"},
+				{Role: "coder", Model: "x", Served: "a"}, {Role: "coder", Model: "a"}, {Role: "reviewer", Model: "d"}},
+			"`a` " + said + ", `b` " + asked, "`d` " + asked,
+		},
 		"a call that was cut off": {
 			[]develop.Call{{Role: "coder"}, {Role: "coder", Model: "a"}, {Role: "reviewer"}},
 			"not recorded, `a` " + asked, "not recorded",

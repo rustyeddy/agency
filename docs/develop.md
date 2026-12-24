@@ -244,7 +244,9 @@ no other file names.
 once, in the order of the calls, and `Reviewed by:` the model of the last review,
 whose verdict it is. A name is marked `(reported by the provider)` when the
 provider said which model answered, and `(as requested; the provider did not
-say)` when it did not: then it is only the model that was asked for. A call with
+say)` when it did not: then it is only the model that was asked for. A name is
+listed once: if the provider reported it for any of those calls, it is marked as
+reported. A call with
 no recorded model, one that was cut off or one of a run made before models were
 recorded, is named `not recorded`.
 
