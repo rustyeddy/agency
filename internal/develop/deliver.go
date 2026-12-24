@@ -655,7 +655,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 	if err := d.format(ctx, head, nested, ignored, r); err != nil {
 		return err
 	}
-	message :=fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
+	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
 	sha, err := t.commit(ctx, head, message, ignored)
 	r.Commit = sha
 	if err != nil {
