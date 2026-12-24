@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rustyeddy/agency/internal/develop"
+	"github.com/rustyeddy/agency/internal/llm"
 )
 
 // approvedRun takes the rig's plan to an approved run.
@@ -164,6 +167,8 @@ func TestDevelopPublishRefuses(t *testing.T) {
 		"stale origin, GitHub at the base": {func(r *devRig, run devReport) {
 			r.git("update-ref", "refs/remotes/origin/main", run.Plan.Base+"~1")
 		}, "git fetch origin"},
+		"malformed tip from GitHub": {func(r *devRig, _ devReport) { r.remote(strings.Repeat("g", 40)) }, "GitHub did not confirm the tip of main"},
+		"short tip from GitHub":     {func(r *devRig, _ devReport) { r.remote("abc123") }, "GitHub did not confirm the tip of main"},
 		"moved local branch": {func(r *devRig, run devReport) {
 			r.git("update-ref", "refs/heads/"+run.Worktree.Branch, run.Plan.Base)
 		}, "is at"},
@@ -180,6 +185,84 @@ func TestDevelopPublishRefuses(t *testing.T) {
 				t.Fatalf("%v\n%s", err, out)
 			}
 		})
+	}
+}
+
+// refusedByScan publishes a run that the scan must refuse, before GitHub is
+// asked about the branch or a pull request: a reply that cannot be read would
+// otherwise be the error.
+func refusedByScan(r *devRig, run devReport, want ...string) (message string) {
+	r.t.Helper()
+	r.write(filepath.Join(r.gh, "matching"), "{")
+	r.write(filepath.Join(r.gh, "pulls"), "{")
+	out, err := runCLI(r.t, "develop", "publish", run.RunID)
+	if err == nil || out != "" {
+		r.t.Fatalf("%v\n%s", err, out)
+	}
+	for _, w := range want {
+		if !strings.Contains(err.Error(), w) {
+			r.t.Errorf("the error lacks %q: %v", w, err)
+		}
+	}
+	return err.Error()
+}
+
+func TestDevelopPublishRefusesASecretRemovedLater(t *testing.T) {
+	r := newDevRig(t)
+	r.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["test -f good.txt"]}`)
+	// Built here, so that no file of this repository holds it.
+	secret := "ghp_" + strings.Repeat("a", 36)
+	rounds := 0
+	r.coder = func(_ context.Context, dir string) error {
+		rounds++
+		if rounds == 1 {
+			return os.WriteFile(filepath.Join(dir, "token.txt"), []byte(secret+"\n"), 0o644)
+		}
+		if err := os.Remove(filepath.Join(dir, "token.txt")); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "good.txt"), []byte("ok\n"), 0o644)
+	}
+	run := approvedRun(r)
+	first := r.git("rev-parse", "refs/heads/"+run.Worktree.Branch+"~1")
+	message := refusedByScan(r, run, "found 1 problem(s)", first[:12]+` "token.txt" line 1: a GitHub token`)
+	if rounds != 2 || strings.Contains(message, secret) {
+		t.Errorf("%d rounds: %s", rounds, message)
+	}
+}
+
+func TestDevelopPublishRefusesAWorkflow(t *testing.T) {
+	r := newDevRig(t)
+	r.coder = func(_ context.Context, dir string) error {
+		workflows := filepath.Join(dir, ".github", "workflows")
+		if err := os.MkdirAll(workflows, 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(workflows, "ci.yml"), []byte("on: push\n"), 0o644)
+	}
+	refusedByScan(r, approvedRun(r), `".github/workflows/ci.yml" line 0: a GitHub workflow or action`)
+}
+
+func TestDevelopPublishNamesTheModels(t *testing.T) {
+	r := newDevRig(t)
+	newAgents = func(string, string) (develop.Coder, develop.Reviewer) { // newDevRig restores it.
+		return develop.FakeCoder{Func: func(ctx context.Context, dir string, _ develop.Task) (develop.Result, error) {
+				return develop.Result{Billing: llm.BillingPlan, Model: "coder-model"}, r.coder(ctx, dir)
+			}}, develop.FakeReviewer{Func: func(_ context.Context, in develop.ReviewInput) (develop.ReviewResult, error) {
+				return develop.ReviewResult{Billing: llm.BillingPlan, Model: "asked", Served: "review-model-1",
+					Answer: `{"verdict":"APPROVE","commit":"` + in.Commit + `","findings":[]}`}, nil
+			}}
+	}
+	run := approvedRun(r)
+	out, err := runCLI(t, "develop", "publish", run.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"| - Written by: `coder-model` (as requested; the provider did not say)\n",
+		"| - Reviewed by: `review-model-1` (reported by the provider)\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the preview lacks %q:\n%s", want, out)
+		}
 	}
 }
 

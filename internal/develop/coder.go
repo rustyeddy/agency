@@ -35,6 +35,9 @@ type Result struct {
 	// Billing is llm.BillingPlan for a call served by a subscription plan. Any
 	// other value, empty included, is treated as metered.
 	Billing string
+	// Model is the model asked for. Served is the one the provider says
+	// answered, empty if it did not say; it is never filled from the request.
+	Model, Served string
 }
 
 // Coder implements a task by changing files in the worktree at dir.

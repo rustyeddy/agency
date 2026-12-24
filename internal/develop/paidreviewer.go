@@ -119,6 +119,7 @@ func (r OpenRouterReviewer) ReviewPaid(ctx context.Context, in ReviewInput, room
 	agent := claude.NewOpenRouter(key, PaidReviewerModel)
 	agent.MaxTokens, agent.Client, agent.Endpoint = reviewMaxTokens, r.Client, r.Endpoint
 	res, err := agent.Run(ctx, req)
+	out.Model, out.Served = PaidReviewerModel, res.Served.Model
 	if usd, ok := res.Usage.TrustedCost(); ok {
 		out.CostUSD = &usd
 	} else if err != nil && notServed(err) {

@@ -101,11 +101,58 @@ func (f *developFlags) publish(ctx context.Context, runID string, stdout io.Writ
 	for i, c := range changed {
 		files[i] = publish.File(c)
 	}
+	if err := scanCommits(rctx, local, run.Plan.Base, line); err != nil {
+		return fmt.Errorf("run %s cannot be published: %w", runID, err)
+	}
 	remote, err := readRemote(rctx, local, t.GitHub, branch, run.Commit)
 	if err != nil {
 		return err
 	}
 	return printProposal(stdout, t, publish.New(run, baseBranch, commits, files), remote)
+}
+
+// maxShownProblems is how many problems of a scan the error lists.
+const maxShownProblems = 10
+
+// scanCommits searches what a push would send: each commit of line, oldest
+// first, against the one before it, the first against base. It fails if there is
+// a problem, or if a commit cannot be read.
+func scanCommits(ctx context.Context, local *repo.Repo, base string, line []repo.Commit) error {
+	scanned := make([]publish.Scanned, len(line))
+	parent := base
+	for i, c := range line {
+		changes, err := local.Changes(ctx, parent, c.SHA)
+		if err != nil {
+			return fmt.Errorf("scan the commits: %w", err)
+		}
+		message, err := local.Message(ctx, c.SHA)
+		if err != nil {
+			return fmt.Errorf("scan the commits: %w", err)
+		}
+		scanned[i] = publish.Scanned{SHA: c.SHA, Message: message}
+		for _, ch := range changes {
+			out := publish.Change{Status: ch.Status, Mode: ch.Mode, Path: ch.Path, Size: ch.Size, Binary: ch.Binary}
+			for _, l := range ch.Lines {
+				out.Lines = append(out.Lines, publish.Line(l))
+			}
+			scanned[i].Changes = append(scanned[i].Changes, out)
+		}
+		parent = c.SHA
+	}
+	problems := publish.Scan(scanned)
+	if len(problems) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "the scan of its commits found %d problem(s)", len(problems))
+	if len(problems) > maxShownProblems {
+		fmt.Fprintf(&b, ", the first %d of them", maxShownProblems)
+	}
+	b.WriteString(":")
+	for _, p := range problems[:min(len(problems), maxShownProblems)] {
+		fmt.Fprintf(&b, "\n  %.12s %q line %d: %s", p.Commit, p.Path, p.Line, p.What)
+	}
+	return errors.New(b.String())
 }
 
 // pullRequest is one that GitHub already has for the branch.

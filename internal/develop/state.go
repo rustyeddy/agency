@@ -133,6 +133,8 @@ type storedCall struct {
 	Role    string   `json:"role"`
 	Billing string   `json:"billing"`
 	CostUSD *float64 `json:"cost_usd"`
+	Model   string   `json:"model,omitempty"`
+	Served  string   `json:"served,omitempty"`
 }
 
 // runLog appends the revisions of one run. After an append failed it writes
@@ -283,6 +285,9 @@ func (s *runState) validate() error {
 	for i, c := range s.Calls {
 		if (c.Role != "coder" && c.Role != "reviewer") || c.CostUSD != nil && (*c.CostUSD < 0 || math.IsNaN(*c.CostUSD)) {
 			return fmt.Errorf("call %d is unusable", i+1)
+		}
+		if c.Model != recordedName(c.Model) || c.Served != recordedName(c.Served) {
+			return fmt.Errorf("call %d has an unusable model name", i+1)
 		}
 		calls[c.Role]++
 	}

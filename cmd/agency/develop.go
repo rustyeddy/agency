@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -31,6 +32,8 @@ import (
 
 // maxPlanBytes bounds a plan file.
 const maxPlanBytes = 64 << 10
+
+var fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // newAgents builds the coder and the reviewer of a run. A variable for tests.
 var newAgents = func(image, tokenEnv string) (develop.Coder, develop.Reviewer) {
@@ -548,7 +551,7 @@ func defaultTip(ctx context.Context, local *repo.Repo, name string) (branch, com
 		} `json:"object"`
 	}
 	err = read("repos/"+name+"/git/ref/heads/"+branch, &ref)
-	if err == nil && (ref.Ref != "refs/heads/"+branch || ref.Object.SHA == "") {
+	if err == nil && (ref.Ref != "refs/heads/"+branch || !fullCommit.MatchString(ref.Object.SHA)) {
 		err = fmt.Errorf("GitHub did not confirm the tip of %s", branch)
 	}
 	switch {

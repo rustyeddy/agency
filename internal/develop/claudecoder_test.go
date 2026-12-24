@@ -85,6 +85,10 @@ echo edited > made.txt
 	if got.Summary != "did it" || got.CostUSD == nil || *got.CostUSD != 0.25 {
 		t.Errorf("result = %+v", got)
 	}
+	// The CLI's output names no model that answered.
+	if got.Model != "claude-sonnet-5-6" || got.Served != "" {
+		t.Errorf("models %q %q", got.Model, got.Served)
+	}
 	if s := read(t, filepath.Join(dir, "made.txt")); s != "edited\n" {
 		t.Errorf("worktree file = %q", s)
 	}

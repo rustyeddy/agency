@@ -170,6 +170,7 @@ type ClaudeCoder struct {
 // claudeAdapter is what a ClaudeCoder keeps between calls.
 type claudeAdapter struct {
 	agent *claudecode.Agent
+	model string // The model asked for.
 	// podman and exe are unused, and podman empty, on the host.
 	podman, exe string
 	getenv      func(string) string
@@ -212,7 +213,8 @@ func (c *ClaudeCoder) Code(ctx context.Context, dir string, task Task) (Result, 
 		return Result{}, fmt.Errorf("claude coder: %w", err)
 	}
 	res, err := a.agent.RunIn(ctx, dir, req, opts...)
-	out := Result{Summary: res.Text, CostUSD: res.Usage.NotionalCost, Billing: res.Billing}
+	out := Result{Summary: res.Text, CostUSD: res.Usage.NotionalCost, Billing: res.Billing,
+		Model: a.model, Served: res.Served.Model}
 	if err != nil {
 		return out, fmt.Errorf("claude coder: %w", err)
 	}
@@ -269,7 +271,7 @@ func (c *ClaudeCoder) adapter() (*claudeAdapter, error) {
 	agent := claudecode.New(exe, model, "", getenv)
 	agent.Tools, agent.PermissionMode = claudeTools, claudePermissionMode
 	agent.Timeout, agent.TokenEnv, agent.Strict = timeout, c.TokenEnv, true
-	built := &claudeAdapter{agent: agent, exe: exe, getenv: getenv, timeout: timeout}
+	built := &claudeAdapter{agent: agent, model: model, exe: exe, getenv: getenv, timeout: timeout}
 	if !c.Host {
 		podman, err := lookPodman(c.PodmanPath, os.Getenv("PATH"))
 		if err != nil {

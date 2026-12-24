@@ -67,6 +67,9 @@ func TestOpenRouterReviewer(t *testing.T) {
 	if err != nil || got.Answer != "the answer" || got.Billing != llm.BillingMetered || got.CostUSD == nil || *got.CostUSD != 0.02 {
 		t.Fatalf("%+v %v", got, err)
 	}
+	if got.Model != PaidReviewerModel || got.Served != "openai/gpt-6.2-sol-20261101" {
+		t.Errorf("models %q %q", got.Model, got.Served)
+	}
 	// Every byte sent is counted as a token in the hard maximum.
 	if q.Least < float64(size)*1e-6+16000*1e-5 || q.Expected >= q.Least {
 		t.Errorf("quote = %+v for %d bytes", q, size)

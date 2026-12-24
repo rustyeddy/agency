@@ -157,7 +157,7 @@ func (c *OpenRouterCoder) CodePaid(ctx context.Context, dir string, task Task, r
 	if err != nil && !launched {
 		return fail(err)
 	}
-	out := Result{Summary: res.Text, Billing: llm.BillingMetered}
+	out := Result{Summary: res.Text, Billing: llm.BillingMetered, Model: PaidCoderModel, Served: res.Served.Model}
 	if usd, ok := res.Usage.TrustedCost(); ok {
 		out.CostUSD = &usd
 	}
