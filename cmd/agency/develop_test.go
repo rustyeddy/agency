@@ -41,13 +41,36 @@ func newDevRig(t *testing.T) *devRig {
 	r.write(filepath.Join(r.gh, "matching"), `[]`)
 	r.write(filepath.Join(r.gh, "pulls"), `[]`)
 	r.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["true"]}`)
+	// The files of r.gh are the replies. "bare" names a repository that answers
+	// for the branches; "ref.next" replaces "ref" after one read; a POST records
+	// its arguments in "post.N" and makes the pull request "made".
 	script := `#!/bin/sh
+cd '` + r.gh + `' || exit 1
 case "$4" in
-*/git/matching-refs/*) exec cat '` + r.gh + `/matching' ;;
-*/pulls\?*) exec cat '` + r.gh + `/pulls' ;;
-*/issues/*) exec cat '` + r.gh + `/issue' ;;
-*/git/ref/*) exec cat '` + r.gh + `/ref' ;;
-*) exec cat '` + r.gh + `/repo' ;;
+*/git/matching-refs/*)
+	[ -f bare ] || exec cat matching
+	ref="refs/heads/${4#*/matching-refs/heads/}"
+	if sha=$(git --git-dir="$(cat bare)" rev-parse --verify -q "$ref"); then
+		printf '[{"ref":"%s","object":{"sha":"%s"}}]' "$ref" "$sha"
+	else
+		printf '[]'
+	fi ;;
+*/pulls\?*) exec cat pulls ;;
+*/pulls/*) exec cat pull ;;
+*/pulls)
+	n=1
+	while [ -f "post.$n" ]; do n=$((n+1)); done
+	printf '%s\0' "$@" > "post.$n"
+	[ -f fail-before ] && { echo "boom before" >&2; exit 1; }
+	cp made pull
+	printf '[%s]' "$(cat made)" > pulls
+	[ -f fail-after ] && { cat fail-after >&2; exit 1; }
+	exec cat made ;;
+*/issues/*) exec cat issue ;;
+*/git/ref/*)
+	cat ref
+	if [ -f ref.next ]; then mv ref.next ref; fi ;;
+*) exec cat repo ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o700); err != nil {

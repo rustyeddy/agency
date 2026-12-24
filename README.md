@@ -24,7 +24,7 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
 | `internal/develop/` | Takes an approved plan to a reviewed commit on a new branch: coder, commit, checks and review in a git worktree. Its progress is journaled, so an unfinished run can be resumed or abandoned. It never pushes or merges. [`agency develop`](docs/develop.md) runs it. |
-| `internal/publish/` | What publishing an approved run would put on GitHub. It only builds the preview of `agency develop publish`; nothing is sent. |
+| `internal/publish/` | What publishing an approved run puts on GitHub: the evidence it needs, the scan, title, body and digest. It sends nothing itself; `agency develop publish --approve` does, through `internal/repo`. |
 | `internal/strictjson/` | The duplicate-key check for JSON that must not be read two ways. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
@@ -62,10 +62,10 @@ checkout's only `origin` must be an HTTPS or SSH URL of that repository, and its
 path in the map must not contain `..`.
 
 `develop` takes a plan you approved for an issue to a reviewed commit on a new
-local branch: `start`, `resume`, `abandon`, `show`, `list` and `publish`, which
-only previews what an approved run would publish. It calls models
-and writes to your checkout's repository (a branch and a worktree), and never
-pushes or merges. It uses the `claude` and `codex` subscription plans; a
+local branch: `start`, `resume`, `abandon`, `show`, `list` and `publish`. It
+calls models and writes to your checkout's repository (a branch and a worktree),
+and never merges. Only `publish --approve` writes to GitHub: it pushes the run's
+new branch and opens a draft pull request. It uses the `claude` and `codex` subscription plans; a
 [paid fallback](docs/develop.md#paid-fallback) to OpenRouter, under a dollar cap,
 is off unless a command turns it on. See [docs/develop.md](docs/develop.md).
 

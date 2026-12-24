@@ -1,7 +1,8 @@
 // Package repo points a run at a local checkout: it identifies the repository,
 // reads its settings and instruction files from the base commit (never from the
 // working tree), resolves the pull request being reviewed, and checks the
-// result when the run ends. Nothing here writes to the checkout or to GitHub.
+// result when the run ends. Nothing here writes to the checkout. Only Push and
+// CreateDraft write to GitHub: they publish for the operator, and are not tools.
 //
 // All reads go through git objects at pinned commits, so they cannot leave the
 // repository (a symlink is a blob holding its target, never followed) and do
@@ -90,8 +91,9 @@ func (r *Repo) OnlyOrigin(ctx context.Context, want string) error {
 	return nil
 }
 
-// GitHub runs gh for a read, with the operator's login and the fixed environment
-// every other process gets, and returns its output.
+// GitHub runs gh, with the operator's login and the fixed environment every
+// other process gets, and returns its output. It is for reads: the one write made
+// through it is CreateDraft's.
 func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
 	gh, err := exec.LookPath("gh")
 	if err != nil {
