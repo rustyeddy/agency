@@ -222,7 +222,8 @@ a pull request for it, the title, the body and a digest of the proposal. The
 title and body hold no text from the issue, the plan or a model, and no file
 names; commit subjects and paths are shown to you only. The body says which
 checks passed and where they ran, that a model reviewed the commit, and that no
-person has.
+person has. In the body's checks, `<path>` stands for an argument that may name
+a file or a path (Go's `./...` is shown).
 
 It refuses:
 

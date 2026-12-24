@@ -110,6 +110,34 @@ func TestDigest(t *testing.T) {
 	}
 }
 
+func TestCommand(t *testing.T) {
+	for _, c := range []struct {
+		argv    []string
+		want    string
+		omitted bool
+	}{
+		{[]string{"make", "check"}, "`make check`", false},
+		{[]string{"go", "test", "./..."}, "`go test ./...`", false},
+		{[]string{"go", "test", "./internal/foo"}, "`go test <path>`", true},
+		{[]string{"python3", "/home/operator/check.py"}, "`python3 <path>`", true},
+		{[]string{"./check", "check.py", "~", ".env", "--config=a.yml", "Makefile"}, "`<path> <path> <path> <path> <path> <path>`", true},
+		{[]string{"echo", "a b"}, "`echo \"a b\"`", false},
+		{[]string{"echo", "a", "b"}, "`echo a b`", false},
+		{[]string{"echo", "", "<path>", "a\nb"}, "`echo \"\" \"<path>\" \"a\\nb\"`", false},
+		{[]string{"echo", "a`b"}, "``echo a`b``", false},
+		{[]string{"echo", "``**x**`"}, "``` echo ``**x**` ```", false},
+	} {
+		if got, omitted := command(c.argv); got != c.want || omitted != c.omitted {
+			t.Errorf("%q: %s %v, want %s %v", c.argv, got, omitted, c.want, c.omitted)
+		}
+	}
+	r := approved()
+	r.Rounds[0].Checks[0].Argv = []string{"python3", "/home/operator/check.py"}
+	if body := New(r, "main", nil, nil).Body; strings.Contains(body, "operator/") || !strings.Contains(body, "stands for an argument") {
+		t.Errorf("body:\n%s", body)
+	}
+}
+
 func TestBodyHoldsNoPrivateText(t *testing.T) {
 	const mark = "MARKER"
 	cost := 98765.25

@@ -129,8 +129,14 @@ func body(r develop.Report) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Refs #%d\n\n- Base: %s\n- Commit: %s\n\n## Checks\n\n", r.Plan.Issue, r.Plan.Base, r.Commit)
+	omitted := false
 	for _, c := range last.Checks {
-		fmt.Fprintf(&b, "- `%s`: passed (exit 0)\n", visible(strings.Join(c.Argv, " ")))
+		line, hid := command(c.Argv)
+		omitted = omitted || hid
+		fmt.Fprintf(&b, "- %s: passed (exit 0)\n", line)
+	}
+	if omitted {
+		fmt.Fprintf(&b, "\n`%s` stands for an argument that may name a file or a path and is left out here.\n", omittedArg)
 	}
 	if r.HostChecks {
 		b.WriteString("\nThe checks ran directly on the operator's machine, with no isolation.\n")
@@ -151,10 +157,41 @@ func body(r develop.Report) string {
 	return b.String()
 }
 
-// visible is s, quoted if it holds anything a terminal might act on or hide.
-func visible(s string) string {
-	if strings.ContainsFunc(s, func(c rune) bool { return !unicode.IsPrint(c) }) {
-		return strconv.Quote(s)
+// omittedArg stands in a command for an argument the body must not hold.
+const omittedArg = "<path>"
+
+// pathLike matches an argument that may name a file or a path: one with a
+// separator or a dot before a letter, one in a home directory, and the usual
+// file names with neither.
+var pathLike = regexp.MustCompile(`[/\\]|\.[A-Za-z]|^~|(^|=)(GNUmakefile|[Mm]akefile|Dockerfile|Containerfile)$`)
+
+// command is argv as a Markdown code span, and whether an argument was left out
+// of it as path-like (Go's "./..." pattern is not). Arguments are separated by
+// spaces; one that would not read as a single literal word, or could be taken
+// for omittedArg, is quoted as in Go, so no two commands read the same unless
+// they differ only in what was left out.
+func command(argv []string) (span string, omitted bool) {
+	words := make([]string, len(argv))
+	for i, a := range argv {
+		switch {
+		case a != "./..." && pathLike.MatchString(a):
+			words[i], omitted = omittedArg, true
+		case a == "" || strings.HasPrefix(a, "<") || strings.ContainsFunc(a, func(c rune) bool {
+			return c == ' ' || c == '"' || !unicode.IsPrint(c)
+		}):
+			words[i] = strconv.Quote(a)
+		default:
+			words[i] = a
+		}
 	}
-	return s
+	// A code span ends only at a run of as many backticks as opened it, and
+	// drops one space of padding at each end.
+	s, fence := strings.Join(words, " "), "`"
+	for strings.Contains(s, fence) {
+		fence += "`"
+	}
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		s = " " + s + " "
+	}
+	return fence + s + fence, omitted
 }

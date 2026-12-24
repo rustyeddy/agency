@@ -62,8 +62,18 @@ func TestCommitsAndBranchIs(t *testing.T) {
 	}
 	git(t, r.Root, "checkout", "-q", "main")
 	git(t, r.Root, "merge", "-q", "--no-ff", "-m", "merge", "side")
-	if _, err := r.Commits(ctx, base, git(t, r.Root, "rev-parse", "HEAD")); err == nil || !strings.Contains(err.Error(), "not one line") {
+	merge := git(t, r.Root, "rev-parse", "HEAD")
+	if _, err := r.Commits(ctx, base, merge); err == nil || !strings.Contains(err.Error(), "not one line") {
 		t.Errorf("merge: %v", err)
+	}
+	// A graft that hides the merge's second parent from git log.
+	grafts := filepath.Join(r.Root, ".git", "info", "grafts")
+	write(t, grafts, merge+" "+head+"\n")
+	if _, err := r.Commits(ctx, base, merge); err == nil || !strings.Contains(err.Error(), "not one line") {
+		t.Errorf("grafted merge: %v", err)
+	}
+	if err := os.Remove(grafts); err != nil {
+		t.Fatal(err)
 	}
 
 	start := commit("start")

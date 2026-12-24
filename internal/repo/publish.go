@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -63,35 +64,51 @@ func (r *Repo) Commits(ctx context.Context, base, head string) ([]Commit, error)
 	if err := checkSHAs(base, head); err != nil {
 		return nil, err
 	}
-	out, err := r.gitRaw(ctx, "--no-replace-objects", "log", "-z", "--reverse", "--topo-order", "--no-show-signature",
-		fmt.Sprintf("--max-count=%d", maxCommits+1), "--format=%H%x00%P%x00%s", base+".."+head, "--")
-	if err != nil {
-		return nil, fmt.Errorf("list the commits: %w", err)
+	// The parents are read from each commit object: what log reports is what it
+	// traverses, which .git/info/grafts can change.
+	var commits []Commit
+	for sha := head; sha != base; {
+		if len(commits) == maxCommits {
+			return nil, fmt.Errorf("there are more than %d commits from %s to %s", maxCommits, base, head)
+		}
+		parents, err := r.parents(ctx, sha)
+		if err != nil {
+			return nil, fmt.Errorf("list the commits: %w", err)
+		}
+		if len(parents) != 1 {
+			return nil, fmt.Errorf("the commits from %s to %s are not one line: %s has %d parents", base, head, sha, len(parents))
+		}
+		subject, err := r.gitRaw(ctx, "--no-replace-objects", "log", "--no-walk", "-z", "--no-show-signature", "--format=%s", sha, "--")
+		if err != nil {
+			return nil, fmt.Errorf("list the commits: %w", err)
+		}
+		commits = append(commits, Commit{SHA: sha, Subject: strings.TrimSuffix(subject, "\x00")})
+		sha = parents[0]
 	}
-	if out == "" {
+	if len(commits) == 0 {
 		return nil, fmt.Errorf("there are no commits from %s to %s", base, head)
 	}
-	// Each commit is SHA NUL parents NUL subject NUL.
-	f := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
-	if len(f)%3 != 0 {
-		return nil, errors.New("list the commits: unexpected output from git")
-	}
-	if len(f)/3 > maxCommits {
-		return nil, fmt.Errorf("there are more than %d commits from %s to %s", maxCommits, base, head)
-	}
-	var commits []Commit
-	prev := base
-	for i := 0; i < len(f); i += 3 {
-		if f[i+1] != prev { // Two parents are two names with a space between.
-			return nil, fmt.Errorf("the commits from %s to %s are not one line: %s does not have %s as its only parent", base, head, f[i], prev)
-		}
-		prev = f[i]
-		commits = append(commits, Commit{SHA: f[i], Subject: f[i+2]})
-	}
-	if prev != head {
-		return nil, fmt.Errorf("the commits from %s do not end at %s", base, head)
-	}
+	slices.Reverse(commits)
 	return commits, nil
+}
+
+// parents returns the parents named in the header of the commit object sha.
+func (r *Repo) parents(ctx context.Context, sha string) ([]string, error) {
+	out, err := r.gitRaw(ctx, "--no-replace-objects", "cat-file", "commit", sha)
+	if err != nil {
+		return nil, err
+	}
+	header, _, _ := strings.Cut(out, "\n\n")
+	var parents []string
+	for _, line := range strings.Split(header, "\n") {
+		if p, ok := strings.CutPrefix(line, "parent "); ok {
+			if err := checkSHAs(p); err != nil {
+				return nil, err
+			}
+			parents = append(parents, p)
+		}
+	}
+	return parents, nil
 }
 
 // ChangedFiles returns the files that differ between base and head; a renamed
