@@ -62,11 +62,16 @@ func (f *developFlags) publish(ctx context.Context, runID string, stdout io.Writ
 		return err
 	}
 	baseBranch, tip, err := defaultTip(rctx, local, t.GitHub)
+	// A moved default branch is said as such, whether or not it was fetched.
+	var stale *originError
+	if errors.As(err, &stale) && stale.githubTip != run.Plan.Base {
+		baseBranch, tip, err = stale.branch, stale.githubTip, nil
+	}
 	if err != nil {
 		return err
 	}
 	if tip != run.Plan.Base {
-		return fmt.Errorf("the default branch %q has moved from %s to %s: the change was checked and reviewed on an older base and must be developed again on the new one",
+		return fmt.Errorf("the default branch %q has moved from %s to %q: the change was checked and reviewed on an older base and must be developed again on the new one",
 			baseBranch, run.Plan.Base, tip)
 	}
 	required, _, err := local.ChecksAt(rctx, run.Plan.Base, baseBranch)
@@ -149,6 +154,9 @@ func readRemote(ctx context.Context, local *repo.Repo, name, branch, sha string)
 	for _, ref := range refs {
 		if ref == nil || ref.Ref == "" || ref.Object.SHA == "" {
 			return found, unusable
+		}
+		if !strings.HasPrefix(ref.Ref, "refs/heads/"+branch) {
+			return found, unusable // Not what was asked for.
 		}
 		if ref.Ref != "refs/heads/"+branch {
 			continue // It only starts with the name.

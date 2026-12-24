@@ -512,7 +512,8 @@ func (f *developFlags) list(stdout io.Writer) error {
 }
 
 // defaultTip is the default branch of the repository and its commit, as GitHub
-// has them now. The checkout's origin/<branch> must be that commit.
+// has them now. The checkout's origin/<branch> must be that commit; if it is not
+// and GitHub's tip is known, the error is an *originError.
 func defaultTip(ctx context.Context, local *repo.Repo, name string) (branch, commit string, err error) {
 	read := func(path string, v any) error {
 		out, err := local.GitHub(ctx, "api", "--hostname", "github.com", path)
@@ -531,10 +532,14 @@ func defaultTip(ctx context.Context, local *repo.Repo, name string) (branch, com
 		return "", "", err
 	}
 	branch = meta.DefaultBranch
-	// First, as it also validates the name that goes into the next request.
-	tip, err := local.BranchTip(ctx, branch)
-	if err != nil {
-		return "", "", fmt.Errorf("the checkout has no usable origin/ branch for GitHub's default branch %q; run `git fetch origin` (this program never fetches)", branch)
+	tip, tipErr := local.BranchTip(ctx, branch)
+	var noOrigin error
+	if tipErr != nil {
+		noOrigin = fmt.Errorf("the checkout has no usable origin/ branch for GitHub's default branch %q; run `git fetch origin` (this program never fetches)", branch)
+		// The name goes into the next request.
+		if !repo.ValidBranch(branch) {
+			return "", "", noOrigin
+		}
 	}
 	var ref struct {
 		Ref    string `json:"ref"`
@@ -542,16 +547,29 @@ func defaultTip(ctx context.Context, local *repo.Repo, name string) (branch, com
 			SHA string `json:"sha"`
 		} `json:"object"`
 	}
-	if err := read("repos/"+name+"/git/ref/heads/"+branch, &ref); err != nil {
+	err = read("repos/"+name+"/git/ref/heads/"+branch, &ref)
+	if err == nil && (ref.Ref != "refs/heads/"+branch || ref.Object.SHA == "") {
+		err = fmt.Errorf("GitHub did not confirm the tip of %s", branch)
+	}
+	switch {
+	case err != nil && noOrigin != nil:
+		return "", "", noOrigin
+	case err != nil:
 		return "", "", err
-	}
-	if ref.Ref != "refs/heads/"+branch || ref.Object.SHA == "" {
-		return "", "", fmt.Errorf("GitHub did not confirm the tip of %s", branch)
-	}
-	if ref.Object.SHA != tip {
-		return "", "", fmt.Errorf("origin/%s in the checkout is %.12s, but GitHub has %.12q: run `git fetch origin` (this program never fetches)", branch, tip, ref.Object.SHA)
+	case noOrigin != nil:
+		return "", "", &originError{branch, ref.Object.SHA, noOrigin}
+	case ref.Object.SHA != tip:
+		return "", "", &originError{branch, ref.Object.SHA,
+			fmt.Errorf("origin/%s in the checkout is %.12s, but GitHub has %.12q: run `git fetch origin` (this program never fetches)", branch, tip, ref.Object.SHA)}
 	}
 	return branch, tip, nil
+}
+
+// originError says that the checkout's origin/<branch> is not GitHub's default
+// branch as it is now.
+type originError struct {
+	branch, githubTip string
+	error
 }
 
 // checkOptions says where the checks of r run. Trust alone never selects the

@@ -129,3 +129,19 @@ func TestChangedFiles(t *testing.T) {
 		t.Errorf("no change: %v", err)
 	}
 }
+
+func TestChecksAtIgnoresReplacements(t *testing.T) {
+	r, commit := lineRepo(t)
+	settings := filepath.Join(r.Root, SettingsFile)
+	write(t, settings, `{"version":1,"default_branch":"main","checks":["make committed"]}`)
+	base := commit("base")
+	blob := git(t, r.Root, "rev-parse", base+":"+SettingsFile)
+	other := filepath.Join(t.TempDir(), "other.json")
+	write(t, other, `{"version":1,"default_branch":"main","checks":["make replaced"]}`)
+	git(t, r.Root, "replace", blob, git(t, r.Root, "hash-object", "-w", other))
+
+	got, _, err := r.ChecksAt(context.Background(), base, "main")
+	if err != nil || len(got) != 1 || !slices.Equal(got[0], []string{"make", "committed"}) {
+		t.Fatalf("%v %q", err, got)
+	}
+}

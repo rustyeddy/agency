@@ -1,7 +1,6 @@
 package repo
 
-// Reads of a local branch and of what it adds to a base commit. Replacement
-// objects are off, so that a SHA means that commit.
+// Reads of a local branch and of what it adds to a base commit.
 
 import (
 	"context"
@@ -40,7 +39,7 @@ func checkSHAs(shas ...string) error {
 
 // BranchIs fails unless the local branch refs/heads/<branch> is exactly sha.
 func (r *Repo) BranchIs(ctx context.Context, branch, sha string) error {
-	if !branchName.MatchString(branch) || strings.Contains(branch, "..") {
+	if !ValidBranch(branch) {
 		return fmt.Errorf("invalid branch name %q", branch)
 	}
 	if err := checkSHAs(sha); err != nil {
@@ -78,7 +77,7 @@ func (r *Repo) Commits(ctx context.Context, base, head string) ([]Commit, error)
 		if len(parents) != 1 {
 			return nil, fmt.Errorf("the commits from %s to %s are not one line: %s has %d parents", base, head, sha, len(parents))
 		}
-		subject, err := r.gitRaw(ctx, "--no-replace-objects", "log", "--no-walk", "-z", "--no-show-signature", "--format=%s", sha, "--")
+		subject, err := r.gitRaw(ctx, "log", "--no-walk", "-z", "--no-show-signature", "--format=%s", sha, "--")
 		if err != nil {
 			return nil, fmt.Errorf("list the commits: %w", err)
 		}
@@ -94,7 +93,7 @@ func (r *Repo) Commits(ctx context.Context, base, head string) ([]Commit, error)
 
 // parents returns the parents named in the header of the commit object sha.
 func (r *Repo) parents(ctx context.Context, sha string) ([]string, error) {
-	out, err := r.gitRaw(ctx, "--no-replace-objects", "cat-file", "commit", sha)
+	out, err := r.gitRaw(ctx, "cat-file", "commit", sha)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +117,7 @@ func (r *Repo) ChangedFiles(ctx context.Context, base, head string) ([]ChangedFi
 		return nil, err
 	}
 	// --ignore-submodules=none: the repository's configuration cannot hide one.
-	out, err := r.gitRaw(ctx, "--no-replace-objects", "diff", "--name-status", "--no-renames", "-z", "--no-ext-diff",
+	out, err := r.gitRaw(ctx, "diff", "--name-status", "--no-renames", "-z", "--no-ext-diff",
 		"--no-textconv", "--ignore-submodules=none", base, head, "--")
 	if err != nil {
 		return nil, fmt.Errorf("list the changed files: %w", err)

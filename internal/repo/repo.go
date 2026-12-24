@@ -172,7 +172,8 @@ func NormalizeRemote(raw string) (string, error) {
 // gitEnv is the whole environment of every git and gh process this program
 // starts for a repository, apart from the variables a tool declaration lists.
 // It reads no user or system git configuration, never prompts, takes no
-// optional locks, and turns off the repository's own fsmonitor and pager.
+// optional locks, turns off the repository's own fsmonitor and pager, and
+// ignores replacement objects, so that a SHA means that object.
 func gitEnv() []string {
 	return []string{
 		"LC_ALL=C", "PATH=" + os.Getenv("PATH"),
@@ -180,6 +181,7 @@ func gitEnv() []string {
 		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=core.fsmonitor", "GIT_CONFIG_VALUE_0=false",
 		"GIT_CONFIG_KEY_1=core.pager", "GIT_CONFIG_VALUE_1=cat",
 		"GIT_NO_LAZY_FETCH=1", // Never fetch a missing object (git 2.44+; Open also refuses partial clones).
+		"GIT_NO_REPLACE_OBJECTS=1",
 	}
 }
 
@@ -212,9 +214,15 @@ func firstLine(s string) string {
 
 var branchName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 
+// ValidBranch reports whether name is a branch name this package accepts, which
+// is also one that can go into a GitHub request path.
+func ValidBranch(name string) bool {
+	return branchName.MatchString(name) && !strings.Contains(name, "..")
+}
+
 // commit resolves the remote-tracking branch origin/<branch> to a commit.
 func (r *Repo) branchCommit(ctx context.Context, branch string) (string, error) {
-	if !branchName.MatchString(branch) || strings.Contains(branch, "..") {
+	if !ValidBranch(branch) {
 		return "", fmt.Errorf("invalid branch name %q", branch)
 	}
 	sha, err := r.git(ctx, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch+"^{commit}")

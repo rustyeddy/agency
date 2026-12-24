@@ -125,6 +125,7 @@ func TestDevelopPublishOnGitHub(t *testing.T) {
 		"bad refs":       {refs: "{", pulls: "[]", refused: "matching-refs"},
 		"null refs":      {refs: "null", pulls: "[]", refused: "unexpected reply"},
 		"empty ref":      {refs: "[{}]", pulls: "[]", refused: "unexpected reply"},
+		"unrelated ref":  {refs: "[" + ref("main", other) + "]", pulls: "[]", refused: "unexpected reply"},
 		"bad pulls":      {refs: "[]", pulls: `{"message":"no"}`, refused: "pulls?state=all"},
 		"null pulls":     {refs: "[]", pulls: "null", refused: "unexpected reply"},
 		"null pull":      {refs: "[]", pulls: "[null]", refused: "unexpected reply"},
@@ -154,7 +155,15 @@ func TestDevelopPublishRefuses(t *testing.T) {
 		change func(r *devRig, run devReport)
 		want   string
 	}{
-		"moved default branch": {func(r *devRig, _ devReport) { r.commit("other.txt", "x") }, "developed again"},
+		"moved default branch":              {func(r *devRig, _ devReport) { r.commit("other.txt", "x") }, "developed again"},
+		"moved default branch, not fetched": {func(r *devRig, _ devReport) { r.remote(strings.Repeat("a", 40)) }, "developed again"},
+		"renamed default branch, not fetched": {func(r *devRig, _ devReport) {
+			r.write(filepath.Join(r.gh, "repo"), `{"default_branch":"trunk"}`)
+			r.write(filepath.Join(r.gh, "ref"), `{"ref":"refs/heads/trunk","object":{"sha":"`+strings.Repeat("a", 40)+`"}}`)
+		}, "developed again"},
+		"stale origin, GitHub at the base": {func(r *devRig, run devReport) {
+			r.git("update-ref", "refs/remotes/origin/main", run.Plan.Base+"~1")
+		}, "git fetch origin"},
 		"moved local branch": {func(r *devRig, run devReport) {
 			r.git("update-ref", "refs/heads/"+run.Worktree.Branch, run.Plan.Base)
 		}, "is at"},
