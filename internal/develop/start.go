@@ -58,37 +58,56 @@ func Start(ctx context.Context, checkout string, plan Plan, approval Approval, c
 
 // setup does everything Start does before the coder runs.
 func setup(ctx context.Context, checkout string, plan Plan, approval Approval, opts Options) (Run, error) {
-	if err := Verify(plan, approval); err != nil {
-		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
-	}
-	if err := plan.validate(); err != nil {
-		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
-	}
 	branch := branchFor(plan)
-	root, sha, err := prepare(ctx, checkout, plan.Base, branch, opts.Dir)
-	if err != nil {
+	if _, err := precheck(ctx, checkout, plan, approval, plan.Base, branch, opts.Dir); err != nil {
 		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
 	}
-	// An annotated tag's own SHA also resolves to a commit, but is not one.
-	if sha != plan.Base {
-		return Run{}, fmt.Errorf("start issue %d: plan base %s is not a commit SHA (it resolves to %s)", plan.Issue, plan.Base, sha)
+	wt, err := addWorktree(ctx, checkout, plan.Repo, plan.Base, branch, opts.Dir)
+	run := Run{Worktree: wt}
+	if wt != (Worktree{}) {
+		run.PlanDigest = approval.PlanDigest
 	}
-	if err := checkOrigin(ctx, root, plan.Repo); err != nil {
-		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
-	}
-	wt, err := CreateWorktree(ctx, checkout, plan.Base, branch, opts.Dir)
 	if err != nil {
-		err = fmt.Errorf("start issue %d: %w", plan.Issue, err)
-		if wt == (Worktree{}) {
-			return Run{}, err
-		}
-		return Run{Worktree: wt, PlanDigest: approval.PlanDigest}, err
-	}
-	run := Run{Worktree: wt, PlanDigest: approval.PlanDigest}
-	// Conditional includes, such as onbranch, can give the new worktree a
-	// configuration the original checkout did not show.
-	if err := checkOrigin(ctx, wt.Path, plan.Repo); err != nil {
-		return run, fmt.Errorf("start issue %d: this call created worktree %s on branch %s and left them in place; the coder was not run: %w", plan.Issue, wt.Path, wt.Branch, err)
+		return run, fmt.Errorf("start issue %d: %w", plan.Issue, err)
 	}
 	return run, nil
+}
+
+// precheck checks, writing nothing, that the approval is of plan and that a
+// worktree of checkout at dir, on a new branch at the commit start, can be made
+// for it. It returns the checkout's real root.
+func precheck(ctx context.Context, checkout string, plan Plan, approval Approval, start, branch, dir string) (string, error) {
+	if err := Verify(plan, approval); err != nil {
+		return "", err
+	}
+	if err := plan.validate(); err != nil {
+		return "", err
+	}
+	root, sha, err := prepare(ctx, checkout, start, branch, dir)
+	if err != nil {
+		return "", err
+	}
+	// An annotated tag's own SHA also resolves to a commit, but is not one.
+	if sha != start {
+		return "", fmt.Errorf("plan base %s is not a commit SHA (it resolves to %s)", start, sha)
+	}
+	if err := checkOrigin(ctx, root, plan.Repo); err != nil {
+		return "", err
+	}
+	return root, nil
+}
+
+// addWorktree adds the worktree and checks the origin again inside it. A
+// non-empty Worktree exists, whatever the error.
+func addWorktree(ctx context.Context, checkout, repoName, start, branch, dir string) (Worktree, error) {
+	wt, err := CreateWorktree(ctx, checkout, start, branch, dir)
+	if err != nil {
+		return wt, err
+	}
+	// Conditional includes, such as onbranch, can give the new worktree a
+	// configuration the original checkout did not show.
+	if err := checkOrigin(ctx, wt.Path, repoName); err != nil {
+		return wt, fmt.Errorf("this call created worktree %s on branch %s and left them in place; the coder was not run: %w", wt.Path, wt.Branch, err)
+	}
+	return wt, nil
 }

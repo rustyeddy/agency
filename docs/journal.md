@@ -18,9 +18,9 @@ A record is one immutable revision of a logical object:
 | Field | Meaning |
 | --- | --- |
 | `id` | Stable logical ID. |
-| `kind` | `run`, `step`, `model_call`, `tool_call` or `repo_check`: lowercase letters, digits and underscores. |
+| `kind` | `run`, `step`, `model_call`, `tool_call`, `repo_check` or `delivery`: lowercase letters, digits and underscores. |
 | `revision` | Counts up from 1. |
-| `revision_id` | Globally unique name of this exact revision, `<id>@<revision>`. |
+| `revision_id` | Globally unique name of this exact revision, `<id>@<revision>` (`delivery` adds `.<writer>`). |
 | `schema_version` | Record schema version, currently 1. |
 | `created_at` | When the represented event began. UTC, nanosecond precision. |
 | `recorded_at` | When the journal stored it. |
@@ -200,8 +200,85 @@ revision, and old revisions are never rewritten.
   and `role` of the plan call it served, so `agency metrics` attributes it to that
   call and not to metered API use.
 
+- `delivery`, ID `develop-issue-<n>-<12 hex of the plan digest>-<16 random
+  hex>`: the progress of one run of `develop.Deliver`, one record per run. Each
+  change of state is a new revision holding the **whole** state, so the latest
+  revision is all that `Resume`, `Abandon` and `Load` read. See below. No
+  `agency` command writes or reads it yet.
+
 Records of other kinds are unchanged, and journals written before `tool_call`
 existed remain readable.
+
+## Delivery runs
+
+**Keep such a journal private.** It holds the plan text, the coder's summaries,
+the reviewer's findings and the tails of the checks' output, which is whatever
+the checks printed. Credentials and environment variables are not stored by
+`agency`, and neither are the coder and the reviewer, which `Resume` is given
+again. What a check prints or a model writes is stored as it is.
+
+The payload is decoded strictly: an unknown `version`, an unknown or repeated
+field, or a state this code could not have written is refused.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Payload version, currently 1. |
+| `writer` | Random token of the process that wrote this revision. |
+| `plan`, `approval` | `repo`, `issue`, `base`, `body`; `plan_digest`, `approver`, `approved_at`. |
+| `checks`, `check_options` | `argv` and `timeout_ns` of each; `image`, `timeout_ns`, `host`, `podman_path`, `go_cache`. |
+| `author` | `name` and `email` of the commits. |
+| `limits` | `max_calls`, `max_usd` (0 is no cap), `timeout_ns`. |
+| `sessions` | One per worktree: `path`, `branch`, `start` commit, random `token`. |
+| `rounds` | `stage`, `summary`, `commit`, `checks` (`argv`, `exit_code`, `commit`, `stdout_tail`, `stderr_tail`, `error`) and `verdict`. |
+| `calls` | `role`, `billing`, `cost_usd`. |
+| `step` | What was about to start: `worktree`, `coder`, `checks`, `review` or empty. |
+| `active_ns` | Running time of all sessions up to this record. |
+| `outcome`, `reason` | Empty until the run ends. |
+
+A round's `stage` is empty (not committed), `committed` (no result yet),
+`check_failed` or `blocked`.
+
+**Write-ahead.** A revision is appended before a worktree is made, before each
+model call and before the checks, and after each of them. If an append fails,
+the step does not start, the run ends and that process writes nothing more. An
+approval is returned only after it was recorded. If the journal stored the
+final record and still reported an error, the run is recorded as approved
+though the caller was given no approval; `Load` shows it.
+
+A call is recorded as made when it is started. One that was cut off stays with
+an empty `billing` and a null `cost_usd`: unknown, never zero.
+
+**Fencing.** `writer` differs between processes, so two of them can never write
+the same revision as one idempotent delivery: the second gets a journal
+conflict, stops without an approval and writes nothing more. So resuming a run
+whose first process is still alive is safe for the result, but may cost an extra
+model call. `Abandon` stops a live process the same way, at its next record.
+
+**Outcomes.** `approved`, `blocked`, `failed` and `abandoned` are final. A run
+with no outcome (its process died, or the journal failed), `interrupted` or
+`limit` can be resumed or abandoned.
+
+**Resume** verifies the approval, the origin and that the recorded commits are
+there and form one chain from the plan's base. It never uses, cleans or deletes
+an old worktree or branch: it makes a new worktree on `<branch>-r2`, `-r3` and
+so on, at the last committed round. There, every file that differs from the
+plan's base is given its committed bytes, whatever checkout converted it to, so
+that checks see what was committed; files unchanged from the base stay as
+checked out. A symlink that differs from the base is not made by `agency`: if
+checkout did not make it as committed (with `core.symlinks=false`, say), the run
+fails before any check or review. A committed round without a result is
+checked and reviewed again; a round that was not committed is done again.
+Calls, cost and running time carry over. `MaxCalls`, `MaxUSD` and `Timeout` may
+be raised, never lowered; the two fix rounds are fixed. Time while a run was
+stopped does not count, and neither does the time between the last record and a
+crash. The time it takes to check a run before going on counts; if it uses up
+what is left, nothing is written. If the `agency` process is killed, a model
+call it had started can go on by itself until it finishes or times out. It
+still uses the plan, and a coder's edits go to the old worktree only.
+
+**Abandon** appends the outcome `abandoned` and deletes nothing. Its report, and
+`Load`'s, list each session's worktree and branch and whether the path still
+exists. Those worktrees may hold uncommitted edits.
 
 ## Files
 
@@ -214,7 +291,9 @@ existed remain readable.
 
 A revision is written to a synced temporary file and hard-linked into place,
 which fails rather than overwriting. The `revisions/` link makes revision IDs
-globally unique. Files are indented JSON, safe to read and diff but not to edit.
+globally unique. It is made first, so a process that died in between leaves a
+file under `revisions/` without its record: a leftover, which means nothing.
+Files are indented JSON, safe to read and diff but not to edit.
 `Open` refuses a `journal.json` whose version it does not understand.
 
 ## Limitations

@@ -42,29 +42,37 @@ type tree struct {
 	wt     Worktree
 	dotGit string // The content of the worktree's .git file, before any coder.
 	author Identity
-	// base is what the base has, and what checkout put in the worktree for it.
+	// base is the plan's: the diff, what counts as a change and which gitlinks
+	// are new are relative to it. wt.Base is the commit that was checked out,
+	// which is another in a resumed run.
+	base string
+	// start is what wt.Base has, and what checkout put in the worktree for it.
 	// It is held here only: nothing on disk could be trusted to say it.
-	base map[string]baseFile
-	// touched are the paths a commit of this delivery changed from the base.
+	start map[string]startFile
+	// touched are the paths a commit of this session changed from wt.Base.
 	touched map[string]bool
 }
 
 // entry is a type, with the executable bit, and a content, as git names them.
 type entry struct{ mode, sha string }
 
-// baseFile is a file of the base: as committed, and as checked out.
-type baseFile struct{ committed, checkedOut entry }
+// startFile is a file of the commit checked out: as committed, and as checked
+// out.
+type startFile struct{ committed, checkedOut entry }
 
 // openTree must be called on a new worktree, before anything can write in it:
-// it records what checkout put there.
-func openTree(ctx context.Context, wt Worktree, author Identity) (*tree, error) {
+// it records what checkout put there. If wt.Base is not base, as in a resumed
+// run, it first puts the committed bytes in place of those checkout made of the
+// files that differ from base (see restoreBytes), and fails unless every file
+// and symlink that differs is then as committed.
+func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*tree, error) {
 	if author.Name == "" {
 		author.Name = "agency"
 	}
 	if author.Email == "" {
 		author.Email = "agency@localhost"
 	}
-	t := &tree{wt: wt, author: author, base: map[string]baseFile{}, touched: map[string]bool{}}
+	t := &tree{wt: wt, author: author, base: base, start: map[string]startFile{}, touched: map[string]bool{}}
 	var err error
 	if t.dotGit, err = readDotGit(wt.Path); err != nil {
 		return nil, err
@@ -73,16 +81,107 @@ func openTree(ctx context.Context, wt Worktree, author Identity) (*tree, error) 
 	if err != nil {
 		return nil, err
 	}
+	var differs map[string]bool
+	if wt.Base != base {
+		if differs, err = t.restoreBytes(ctx, files); err != nil {
+			return nil, err
+		}
+	}
 	for _, f := range files {
-		b := baseFile{committed: f.entry}
+		b := startFile{committed: f.entry}
 		if f.mode != gitlinkMode {
 			if b.checkedOut, err = t.onDisk(ctx, f.path, len(f.sha)); err != nil {
 				return nil, fmt.Errorf("record the checkout of %q: %w", f.path, err)
 			}
+			// What differs from base is recorded as committed or not at all.
+			if differs[f.path] && b.checkedOut != asCommitted(f.entry) {
+				if f.mode == symlinkMode {
+					return nil, fmt.Errorf("checkout did not make the symlink %q as committed (core.symlinks?)", f.path)
+				}
+				return nil, fmt.Errorf("%q does not hold the committed bytes or mode", f.path)
+			}
 		}
-		t.base[f.path] = b
+		t.start[f.path] = b
 	}
 	return t, nil
+}
+
+// maxRestore is the largest file that restoreBytes writes. A variable for
+// tests.
+var maxRestore = 64 << 20
+
+// restoreBytes makes every regular file of files that differs from the plan's
+// base hold the raw bytes of its blob, as it did for the checks of the session
+// that committed it, whatever checkout converted it to. It returns the paths
+// that differ, gitlinks apart: symlinks among them too, which it does not make
+// or change, so the caller must see that checkout made them. Gitlinks, and
+// files and symlinks unchanged from the base, are left as checked out. No
+// symlink is followed.
+func (t *tree) restoreBytes(ctx context.Context, files []file) (map[string]bool, error) {
+	list, err := t.files(ctx, t.base)
+	if err != nil {
+		return nil, err
+	}
+	base := map[string]entry{}
+	for _, f := range list {
+		base[f.path] = f.entry
+	}
+	differs := map[string]bool{}
+	for _, f := range files {
+		if f.mode == gitlinkMode || base[f.path] == f.entry {
+			continue
+		}
+		differs[f.path] = true
+		if f.mode == symlinkMode {
+			continue
+		}
+		if err := t.restoreFile(ctx, f); err != nil {
+			return nil, fmt.Errorf("put the committed bytes of %q in place: %w", f.path, err)
+		}
+	}
+	return differs, nil
+}
+
+func (t *tree) restoreFile(ctx context.Context, f file) error {
+	now, err := t.onDisk(ctx, f.path, len(f.sha))
+	if err != nil || now == asCommitted(f.entry) {
+		return err
+	}
+	path := filepath.Join(t.wt.Path, filepath.FromSlash(f.path))
+	for dir := filepath.Dir(path); dir != filepath.Clean(t.wt.Path); dir = filepath.Dir(dir) {
+		if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory: %v", dir, err)
+		}
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("checkout did not make a regular file")
+	}
+	// cat-file converts nothing, and output cut at the limit is an error.
+	blob, err := t.git(ctx, nil, maxRestore, "cat-file", "blob", f.sha)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agency-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // It is gone once renamed.
+	_, werr := tmp.WriteString(blob)
+	merr := tmp.Chmod(fi.Mode().Perm())
+	if err := errors.Join(werr, merr, tmp.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	if now, err = t.onDisk(ctx, f.path, len(f.sha)); err == nil && now != asCommitted(f.entry) {
+		err = errors.New("the file does not hold the committed bytes or mode")
+	}
+	return err
 }
 
 // file is one entry of a commit's tree.
@@ -168,7 +267,7 @@ func (t *tree) onBranch(ctx context.Context, head string) error {
 
 // intact is onBranch with no tracked or unignored file differing from head,
 // nothing in the directory of any gitlink, which git does not look into, and
-// every file holding the expected bytes: those head changed from the base as
+// every file holding the expected bytes: those head changed from the checkout as
 // committed, and the others as checkout left them (see sameBytes). It rebuilds
 // the index from head, so that a flag such as assume-unchanged or skip-worktree
 // cannot hide a change.
@@ -198,11 +297,13 @@ func (t *tree) intact(ctx context.Context, head string) error {
 // status does not show this, as it converts a file (line endings, for one)
 // before comparing.
 //
-// A file whose mode and blob are those of the base must be as checkout left it,
-// which may legitimately be a conversion of the blob; if an earlier commit
-// changed it, it may also be exactly as committed. Every other file must be
-// exactly as committed, and there must be none where the base had one that
-// commit does not. Gitlinks are left to emptyGitlinks.
+// A file whose mode and blob are those of the commit checked out must be as
+// checkout left it; if an earlier commit changed it, it may also be exactly as
+// committed. What checkout left may legitimately be a conversion of the blob
+// only for a file unchanged from the plan's base: openTree saw that the others
+// were as committed. Every other file must be exactly as committed,
+// and there must be none where the checkout had one that commit does not.
+// Gitlinks are left to emptyGitlinks.
 func (t *tree) sameBytes(ctx context.Context, commit string) error {
 	files, err := t.files(ctx, commit)
 	if err != nil {
@@ -219,8 +320,8 @@ func (t *tree) sameBytes(ctx context.Context, commit string) error {
 		if err != nil {
 			return fmt.Errorf("compare %q with commit %s: %w", f.path, commit, err)
 		}
-		b, inBase := t.base[f.path]
-		unchanged := inBase && b.committed == f.entry
+		b, inStart := t.start[f.path]
+		unchanged := inStart && b.committed == f.entry
 		if unchanged && now == b.checkedOut {
 			continue
 		}
@@ -228,7 +329,7 @@ func (t *tree) sameBytes(ctx context.Context, commit string) error {
 			differ = append(differ, f.path)
 		}
 	}
-	for path := range t.base {
+	for path := range t.start {
 		if kept[path] {
 			continue
 		}
@@ -245,7 +346,7 @@ func (t *tree) sameBytes(ctx context.Context, commit string) error {
 	}
 	if len(differ) > 0 {
 		slices.Sort(differ)
-		return fmt.Errorf("the worktree does not hold the bytes or mode of commit %s, or of the checkout for a file unchanged from the base (a line-ending or other conversion?): %s", commit, names(differ))
+		return fmt.Errorf("the worktree does not hold the bytes or mode of commit %s, or of the checkout for a file unchanged since it (a line-ending or other conversion?): %s", commit, names(differ))
 	}
 	return nil
 }
@@ -490,7 +591,14 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 			return "", fmt.Errorf("a file that was ignored before the coder ran would be committed: %q", c.path)
 		}
 	}
-	fromBase, err := t.changes(ctx, t.wt.Base, next)
+	fromStart, err := t.changes(ctx, t.wt.Base, next)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range fromStart {
+		t.touched[c.path] = true
+	}
+	fromBase, err := t.changes(ctx, t.base, next)
 	if err != nil {
 		return "", err
 	}
@@ -498,7 +606,6 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 		return "", fmt.Errorf("%w: nothing differs from the base", errNoChange)
 	}
 	for _, c := range fromBase {
-		t.touched[c.path] = true
 		if c.mode == gitlinkMode {
 			return "", fmt.Errorf("refusing to commit a nested repository (gitlink) the base did not have: %q", c.path)
 		}
@@ -529,7 +636,12 @@ func (t *tree) verifyParent(ctx context.Context, sha, prev string) error {
 	if err != nil {
 		return err
 	}
-	header, _, _ := strings.Cut(out, "\n\n")
+	return parentIs(out, sha, prev)
+}
+
+// parentIs fails unless the commit object of sha names prev as its only parent.
+func parentIs(object, sha, prev string) error {
+	header, _, _ := strings.Cut(object, "\n\n")
 	var parents []string
 	for _, line := range strings.Split(header, "\n") {
 		if p, ok := strings.CutPrefix(line, "parent "); ok {
@@ -546,7 +658,7 @@ func (t *tree) verifyParent(ctx context.Context, sha, prev string) error {
 // a reviewer could not be shown all of it.
 func (t *tree) diff(ctx context.Context, commit string) (string, error) {
 	args := []string{"diff-tree", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--no-commit-id"}
-	stat, err := t.git(ctx, nil, listLimit, append(slices.Clone(args), "-z", "--numstat", t.wt.Base, commit)...)
+	stat, err := t.git(ctx, nil, listLimit, append(slices.Clone(args), "-z", "--numstat", t.base, commit)...)
 	if err != nil {
 		return "", err
 	}
@@ -559,7 +671,7 @@ func (t *tree) diff(ctx context.Context, commit string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	res, err := runGitLimit(ctx, t.wt.Path, off, maxDiff, append(args, "-p", "--full-index", t.wt.Base, commit)...)
+	res, err := runGitLimit(ctx, t.wt.Path, off, maxDiff, append(args, "-p", "--full-index", t.base, commit)...)
 	if res.StdoutTruncated {
 		return "", fmt.Errorf("the diff is larger than %d bytes, so it cannot be reviewed whole", maxDiff)
 	}

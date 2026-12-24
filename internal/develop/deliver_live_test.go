@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rustyeddy/agency/internal/journal"
 )
 
 // A live run of the whole loop: it calls Claude Code once and Codex twice, on
@@ -47,9 +49,13 @@ func TestLiveDeliver(t *testing.T) {
 		}
 		return real.Code(ctx, dir, task)
 	}}
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	report, err := Deliver(context.Background(), checkout, plan,
 		Approval{PlanDigest: plan.Digest(), Approver: "tester"}, coder, CodexReviewer{},
-		DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Timeout: 20 * time.Minute,
+		DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, Timeout: 20 * time.Minute,
 			CheckOptions: CheckOptions{Image: "docker.io/library/golang:1.25.1-bookworm"},
 			Checks:       []Check{check("go", "vet", "./..."), check("go", "test", "./...")}})
 	for i, r := range report.Rounds {

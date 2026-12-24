@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/llm/codex"
 )
@@ -60,12 +61,16 @@ func newRig(t *testing.T) *rig {
 	t.Helper()
 	checkout, base := newCheckout(t)
 	dir := filepath.Join(t.TempDir(), "wt")
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &rig{checkout: checkout, base: base, dir: dir,
 		steps:        []step{writes("summary.txt", "one\n"), writes("summary.txt", "two\n"), writes("summary.txt", "three\n")},
 		reviews:      []func(ReviewInput) string{func(in ReviewInput) string { return approval(in.Commit) }},
 		coderResult:  Result{Summary: "done", Billing: llm.BillingPlan},
 		reviewResult: ReviewResult{Billing: llm.BillingPlan},
-		opts: DeliverOptions{Dir: dir, CheckOptions: CheckOptions{Host: true},
+		opts: DeliverOptions{Dir: dir, Journal: j, CheckOptions: CheckOptions{Host: true},
 			Checks: []Check{check("true")}},
 	}
 }
@@ -93,6 +98,7 @@ func (r *rig) deliver(t *testing.T, ctx context.Context) (Report, error) {
 		reviewer = r.reviewer
 	}
 	report, err := Deliver(ctx, r.checkout, plan, approve(plan), coder, reviewer, r.opts)
+	validRevisions(t, r.opts.Journal)
 	if (err == nil) != (report.Outcome == OutcomeApproved) {
 		t.Errorf("outcome %q with error %v", report.Outcome, err)
 	}
@@ -602,7 +608,7 @@ func TestCommitRefusesNewGitlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, err := openTree(context.Background(), wt, Identity{})
+	tr, err := openTree(context.Background(), wt, r.base, Identity{})
 	if err != nil {
 		t.Fatal(err)
 	}
