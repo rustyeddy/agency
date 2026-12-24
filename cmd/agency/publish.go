@@ -96,11 +96,20 @@ func (f *developFlags) publish(ctx context.Context, runID string, stdout io.Writ
 	for i, c := range changed {
 		files[i] = publish.File(c)
 	}
+	// The body names no file of the repository, as it was or as it would be.
+	var tracked []string
+	for _, sha := range []string{run.Plan.Base, run.Commit} {
+		names, err := local.TrackedFiles(rctx, sha)
+		if err != nil {
+			return err
+		}
+		tracked = append(tracked, names...)
+	}
 	remote, err := readRemote(rctx, local, t.GitHub, branch, run.Commit)
 	if err != nil {
 		return err
 	}
-	return printProposal(stdout, t, publish.New(run, baseBranch, commits, files), remote)
+	return printProposal(stdout, t, publish.New(run, baseBranch, commits, files, tracked), remote)
 }
 
 // pullRequest is one that GitHub already has for the branch.
@@ -188,7 +197,7 @@ func readRemote(ctx context.Context, local *repo.Repo, name, branch, sha string)
 // can pass for the text around it.
 func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRemote) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Repository: %s\nIssue:      #%d %q\n            %q\n", p.Repo, p.Issue, t.Title, t.URL)
+	fmt.Fprintf(&b, "Repository: %q\nIssue:     #%d %q\n            %q\n", p.Repo, p.Issue, t.Title, t.URL)
 	fmt.Fprintf(&b, "Base:       %q at %s\nBranch:     %s at %s\nCommits:\n", p.BaseBranch, p.Base, p.Branch, p.Commit)
 	for _, c := range p.Commits {
 		fmt.Fprintf(&b, "  %s %q\n", c.SHA, c.Subject)

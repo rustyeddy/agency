@@ -111,6 +111,21 @@ func (r *Repo) parents(ctx context.Context, sha string) ([]string, error) {
 	return parents, nil
 }
 
+// TrackedFiles returns the path of every file in the commit sha.
+func (r *Repo) TrackedFiles(ctx context.Context, sha string) ([]string, error) {
+	if err := checkSHAs(sha); err != nil {
+		return nil, err
+	}
+	out, err := r.gitRaw(ctx, "--no-replace-objects", "ls-tree", "-r", "-z", "--name-only", "--full-tree", sha)
+	if err != nil {
+		return nil, fmt.Errorf("list the files of %s: %w", sha, err)
+	}
+	if out == "" {
+		return nil, nil
+	}
+	return strings.Split(strings.TrimSuffix(out, "\x00"), "\x00"), nil
+}
+
 // ChangedFiles returns the files that differ between base and head; a renamed
 // one is a deletion and an addition. No difference is an error.
 func (r *Repo) ChangedFiles(ctx context.Context, base, head string) ([]ChangedFile, error) {

@@ -223,7 +223,9 @@ title and body hold no text from the issue, the plan or a model, and no file
 names; commit subjects and paths are shown to you only. The body says which
 checks passed and where they ran, that a model reviewed the commit, and that no
 person has. In the body's checks, `<path>` stands for an argument that may name
-a file or a path (Go's `./...` is shown).
+a file or a path: one that names a file of the repository at the base or the
+commit, or looks like a path or a file name. Go's `./...` and the test patterns
+of `go test` (`-run`, `-bench`, `-skip`, `-fuzz`) are shown.
 
 It refuses:
 

@@ -64,7 +64,7 @@ func TestDevelopPublishPreview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Repository: acme/tiny", `#7 "Sum\u202eup"`, `"https://github.com/acme/tiny/issues/7"`,
+	for _, want := range []string{`Repository: "acme/tiny"`,`#7 "Sum\u202eup"`, `"https://github.com/acme/tiny/issues/7"`,
 		`Base:       "main" at ` + run.Plan.Base, "Branch:     " + branch + " at " + head,
 		"  " + head + ` "agency: issue #7, round 1"`, `  A "summary.txt"`, "branch:       none", "pull request: none",
 		"Title:      Reviewed change for issue #7", "| Refs #7\n", "| - `true`: passed (exit 0)\n", "operator's machine",

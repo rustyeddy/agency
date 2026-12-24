@@ -128,4 +128,12 @@ func TestChangedFiles(t *testing.T) {
 	if _, err := r.ChangedFiles(ctx, head, head); err == nil || !strings.Contains(err.Error(), "no file differs") {
 		t.Errorf("no change: %v", err)
 	}
+
+	tracked, err := r.TrackedFiles(ctx, head)
+	if want := []string{"added\nfile", "changed", "renamed"}; err != nil || !slices.Equal(tracked, want) {
+		t.Errorf("tracked: %v %q", err, tracked)
+	}
+	if _, err := r.TrackedFiles(ctx, "HEAD"); err == nil || !strings.Contains(err.Error(), "full 40-hex") {
+		t.Errorf("tracked, bad SHA: %v", err)
+	}
 }
