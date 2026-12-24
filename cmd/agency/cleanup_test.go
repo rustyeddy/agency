@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -171,8 +172,23 @@ func TestDevelopCleanupWhatIsLeft(t *testing.T) {
 	})
 	t.Run("only the worktree", func(t *testing.T) {
 		p := newCleanupRig(t)
+		_, digest := p.cleanupDigest()
 		p.git("update-ref", "-d", "refs/heads/"+p.branch)
-		p.removeAll()
+		dir := p.run.Worktree.Path
+		state := func() []string {
+			return []string{p.git("for-each-ref"), p.git("worktree", "list", "--porcelain"),
+				p.git("-C", dir, "symbolic-ref", "HEAD"), p.git("count-objects", "-v")}
+		}
+		before, files := state(), fileBytes(t, dir)
+		for _, args := range [][]string{nil, {"--approve", digest}} {
+			out, err := p.cleanup(args...)
+			if err == nil || !strings.Contains(err.Error(), "is gone") || !strings.Contains(err.Error(), "by hand") || out != "" {
+				t.Fatalf("%v: %v\n%s", args, err, out)
+			}
+		}
+		if !slices.Equal(before, state()) || !maps.Equal(files, fileBytes(t, dir)) {
+			t.Error("something changed")
+		}
 	})
 	t.Run("nothing", func(t *testing.T) {
 		p := newCleanupRig(t)

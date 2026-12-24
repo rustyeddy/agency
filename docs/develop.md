@@ -363,8 +363,8 @@ default branch, with its head and base in this repository. A run that ended
 squash and rebase are all the same here. The issue may be closed.
 
 **It shows** the repository, the run, the pull request and its head commit, each
-worktree and branch to be removed with its commit (for a worktree whose branch
-is gone, the commit it holds), what is gone already, and a digest.
+worktree and branch to be removed with its commit, what is gone already, and a
+digest.
 
 **Ignored files are deleted** with their worktree, as `git worktree remove`
 does. The preview lists them (the first 50 of each worktree, then how many
@@ -372,11 +372,8 @@ more); the digest covers them all, including every file in a directory that git
 names as a whole.
 
 **It removes**, for each session, the worktree (`git worktree remove`, never
-with `--force`) and then the branch, only if it is still at the same commit. A
-worktree whose branch is already gone is removed only if its index holds what
-the pull request's head, or an ancestor of it, holds. For this the worktree's own
-`HEAD` is first detached at that commit; no branch is made, and if the removal
-fails, `HEAD` is put back. Parent directories and the journal's record stay.
+with `--force`) and then the branch, only if it is still at the same commit.
+Parent directories and the journal's record stay.
 
 **It refuses, removing nothing,** if any session has:
 
@@ -389,6 +386,8 @@ fails, `HEAD` is put back. Parent directories and the journal's record stay.
   worktree;
 - something at its path that git does not list, or a listed worktree that is
   not there;
+- a worktree whose branch is gone, as git would not remove it without force
+  (look at it and remove it by hand);
 - its branch checked out in another worktree.
 
 If it stops halfway, it says what was removed. Preview and run it again.
