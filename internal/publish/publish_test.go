@@ -167,7 +167,7 @@ func TestBodyHoldsNoPrivateText(t *testing.T) {
 			t.Errorf("private text:\n%s", text)
 		}
 	}
-	if p.Title != "Reviewed change for issue #7" || !strings.HasPrefix(p.Body, "Refs #7\n") {
+	if p.Title != "Reviewed change for issue #7" || !strings.HasPrefix(p.Body, "Closes #7\n") {
 		t.Errorf("%q\n%s", p.Title, p.Body)
 	}
 	for _, want := range []string{base, head, "`make check`: passed (exit 0)", "`true`: passed (exit 0)",

@@ -70,8 +70,8 @@ func TestDevelopPublishPreview(t *testing.T) {
 	for _, want := range []string{`Repository: "acme/tiny"`, `#7 "Sum\u202eup"`, `"https://github.com/acme/tiny/issues/7"`,
 		`Base:       "main" at ` + run.Plan.Base, "Branch:     " + branch + " at " + head,
 		"  " + head + ` "agency: issue #7, round 1"`, `  A "summary.txt"`, "branch:       none", "pull request: none",
-		"Title:      Reviewed change for issue #7", "| Refs #7\n", "| - `true`: passed (exit 0)\n", "operator's machine",
-		"Digest: ", "Nothing was sent. This version cannot publish.\n"} {
+		"Title:      Reviewed change for issue #7", "| Closes #7\n", "| - `true`: passed (exit 0)\n", "operator's machine",
+		"Digest: ", "Nothing was sent. To publish exactly this, run the same command with:\n  --approve "} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the preview lacks %q:\n%s", want, out)
 		}

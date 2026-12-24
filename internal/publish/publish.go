@@ -133,7 +133,7 @@ func body(r develop.Report) string {
 		last = r.Rounds[n-1]
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Refs #%d\n\n- Base: %s\n- Commit: %s\n\n## Checks\n\n", r.Plan.Issue, r.Plan.Base, r.Commit)
+	fmt.Fprintf(&b, "Closes #%d\n\n- Base: %s\n- Commit: %s\n\n## Checks\n\n", r.Plan.Issue, r.Plan.Base, r.Commit)
 	for _, c := range last.Checks {
 		fmt.Fprintf(&b, "- %s: passed (exit 0)\n", command(c.Argv))
 	}

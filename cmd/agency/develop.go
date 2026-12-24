@@ -71,8 +71,9 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "develop",
 		Short: "Take an approved plan for an issue to a reviewed commit on a new branch",
 		Long: "Have a model implement an approved plan in a new git worktree, run the repository's\n" +
-			"checks and have another model review the commit. Nothing is pushed or merged. See docs/develop.md.\n" +
-			"`publish` previews what an approved run would publish, and sends nothing.",
+			"checks and have another model review the commit. `start` and `resume` push and merge nothing.\n" +
+			"`publish` previews an approved run and, with --approve, pushes its new branch and opens a\n" +
+			"draft pull request. See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}

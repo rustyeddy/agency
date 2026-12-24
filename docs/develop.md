@@ -3,8 +3,10 @@
 Takes a plan you approved for an open issue to a reviewed commit on a new
 branch: a model writes the code in a new git worktree, the repository's checks
 run, and another model reviews the commit, with at most two fix rounds.
-**Nothing is pushed, merged or deleted.** An approval is a model's advice about
-one commit, not permission to merge it.
+`start` and `resume` push nothing. Only [`publish --approve`](#publish), which
+you run yourself, writes to GitHub: it pushes the run's new branch and opens a
+draft pull request. **Nothing is merged or deleted.** An approval is a model's
+advice about one commit, not permission to merge it.
 
 ## What it needs
 
@@ -219,15 +221,55 @@ given up, for good. [Journal](journal.md#delivery-runs) has the rules.
 The same plan on the same base has the same branch name, so it cannot be started
 twice in one checkout.
 
-## Publish (preview)
+## Publish
 
 ```sh
 agency develop publish RUN_ID
 ```
 
-Shows what a later version would publish as a draft pull request for an
-approved run. **It sends nothing**, writes nothing, and this version cannot
-publish. Give `--journal` if the run is in another one.
+Shows what would be published as a draft pull request for an approved run.
+**Without `--approve` it sends nothing** and writes nothing. Give `--journal` if
+the run is in another one.
+
+To publish exactly that, give the digest the preview printed:
+
+```sh
+agency develop publish RUN_ID --approve DIGEST
+```
+
+Everything the preview checks is checked again, and if the proposal no longer has
+that digest, nothing is written: look at the preview again. Then it:
+
+1. pushes the run's commit to the run's own branch, `agency/...`, which must not
+   exist yet (or already be at that commit). No ref is updated, forced or
+   deleted, and the default branch is never touched;
+2. opens one **draft** pull request against the default branch, with the title and
+   body of the preview;
+3. reads the pull request back and prints what it did.
+
+Nothing is approved, merged, marked ready, commented on or edited, and nothing is
+written to the issue. The body starts with `Closes #N`, so **merging the pull
+request closes the issue**; GitHub links the two by itself. Work in several parts
+should have a sub-issue for each part, and each run is of its own sub-issue.
+
+**Login.** The push goes over HTTPS to `https://github.com/OWNER/NAME.git` with
+`gh`'s login, not your SSH key, so that login must be allowed to push. It is made
+from a temporary repository that borrows your checkout's objects, so your
+checkout's hooks, remotes, URL rewrites and credential helpers do not apply.
+
+**Running it again is safe.** A branch already at the commit is not pushed again,
+and an open pull request of it with the same base, head and commit, both in this
+repository, whose body starts with `Closes #N`, is reused, whether or not it is
+still a draft. Any other pull request for the branch, a closed one too, is
+refused with its URL.
+
+**If it stops halfway**, GitHub may have the branch, and perhaps a pull request.
+Nothing is removed. Run the same command again: it goes on from what is there.
+If the default branch has moved meanwhile it is refused, and what is left on
+GitHub is yours to remove. The default branch is not looked at again between the
+push and the pull request. Nothing is recorded in the journal.
+
+### The preview
 
 It prints the repository, the issue, the base branch and commit, the run's
 branch, its commits and changed files, whether GitHub already has the branch or
@@ -290,6 +332,10 @@ It refuses:
 - commits in which the scan above finds a problem;
 - on GitHub, the branch at another commit, more than one pull request for it, or
   any answer that cannot be read.
+
+With `--approve` it also refuses, before writing anything, another digest, a
+pull request that cannot be reused (see above) or one whose branch is gone, and
+a default branch that moved while it was reading.
 
 The worktree need not exist. As for `start`, your `origin/<branch>` must be at
 GitHub's tip of the default branch.

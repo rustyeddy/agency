@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -16,22 +17,34 @@ import (
 	"github.com/rustyeddy/agency/internal/target"
 )
 
+// publishTimeout bounds the writes of publish and the reads between them.
+const publishTimeout = 3 * time.Minute
+
+// pushURL is where the branch of the repository name is pushed. A variable for
+// tests.
+var pushURL = func(name string) string { return "https://github.com/" + name + ".git" }
+
 func (f *developFlags) publishCommand(stdout io.Writer) *cobra.Command {
-	return &cobra.Command{
+	c := &cobra.Command{
 		Use:   "publish RUN_ID",
-		Short: "Preview the publication of an approved run (read-only; sends nothing)",
-		Long: "Print what a later version would publish as a draft pull request for an approved run:\n" +
-			"the branch, commits, files, title, body and a digest, and what GitHub already has.\n" +
-			"It only reads. Nothing is sent, and this version cannot publish. See docs/develop.md.",
+		Short: "Preview an approved run or, with --approve, publish it as a draft pull request",
+		Long: "Without --approve, print what would be published for an approved run: the branch,\n" +
+			"commits, files, title, body and a digest, and what GitHub already has. It only reads.\n" +
+			"With --approve DIGEST, publish exactly that: push the run's commit to its own new branch\n" +
+			"and open one draft pull request. No ref is updated, forced or deleted, and nothing is\n" +
+			"approved or merged. See docs/develop.md.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return f.publish(cmd.Context(), args[0], stdout)
+			return f.publish(cmd.Context(), args[0], cmd.Flags().Changed("approve"), stdout)
 		},
 	}
+	c.Flags().StringVar(&f.approve, "approve", "", "publish what the preview with this digest showed")
+	return c
 }
 
-// publish previews the publication of a run. All of it is read-only.
-func (f *developFlags) publish(ctx context.Context, runID string, stdout io.Writer) error {
+// publish previews the publication of a run or, if approved, publishes it.
+// Everything up to the comparison of the digests is read-only.
+func (f *developFlags) publish(ctx context.Context, runID string, approved bool, stdout io.Writer) error {
 	_, j, err := f.existingJournal()
 	if err != nil {
 		return err
@@ -61,18 +74,9 @@ func (f *developFlags) publish(ctx context.Context, runID string, stdout io.Writ
 	if err != nil {
 		return err
 	}
-	baseBranch, tip, err := defaultTip(rctx, local, t.GitHub)
-	// A moved default branch is said as such, whether or not it was fetched.
-	var stale *originError
-	if errors.As(err, &stale) && stale.githubTip != run.Plan.Base {
-		baseBranch, tip, err = stale.branch, stale.githubTip, nil
-	}
+	baseBranch, err := baseStill(rctx, local, t.GitHub, run.Plan.Base)
 	if err != nil {
 		return err
-	}
-	if tip != run.Plan.Base {
-		return fmt.Errorf("the default branch %q has moved from %s to %q: the change was checked and reviewed on an older base and must be developed again on the new one",
-			baseBranch, run.Plan.Base, tip)
 	}
 	required, _, err := local.ChecksAt(rctx, run.Plan.Base, baseBranch)
 	if err != nil {
@@ -108,7 +112,147 @@ func (f *developFlags) publish(ctx context.Context, runID string, stdout io.Writ
 	if err != nil {
 		return err
 	}
-	return printProposal(stdout, t, publish.New(run, baseBranch, commits, files), remote)
+	proposal := publish.New(run, baseBranch, commits, files)
+	if !approved {
+		return printProposal(stdout, t, proposal, remote)
+	}
+
+	// The digest as given, never only the proposal's: that is what was reviewed.
+	if f.approve != proposal.Digest() {
+		return errors.New("what would be published is not what was approved: the digest given is not that of the proposal; look at the preview again, without --approve")
+	}
+	if pr := remote.pull; pr != nil {
+		if err := usable(pr, proposal); err != nil {
+			return err
+		}
+		if !remote.branch {
+			return fmt.Errorf("pull request %s cannot be used: GitHub does not have its branch %s", pr.URL, proposal.Branch)
+		}
+	}
+
+	// A context of its own, so that the reads' time cannot cut a write short.
+	wctx, wcancel := context.WithTimeout(ctx, publishTimeout)
+	defer wcancel()
+	now, err := baseStill(wctx, local, t.GitHub, proposal.Base)
+	if err != nil {
+		return err
+	}
+	if now != proposal.BaseBranch {
+		return fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, proposal.BaseBranch)
+	}
+	pr, opened, err := send(wctx, local, t.GitHub, proposal, remote)
+	if err != nil {
+		return fmt.Errorf("%w\nGitHub may now have branch %s, and perhaps a pull request for it. Nothing was removed. The same command can be run again: it goes on from what is there",
+			err, proposal.Branch)
+	}
+	return printPublished(stdout, proposal, pr, !remote.branch, opened)
+}
+
+// baseStill returns the name of the default branch of the repository, and fails
+// unless it is still at base.
+func baseStill(ctx context.Context, local *repo.Repo, name, base string) (string, error) {
+	branch, tip, err := defaultTip(ctx, local, name)
+	// A moved default branch is said as such, whether or not it was fetched.
+	var stale *originError
+	if errors.As(err, &stale) && stale.githubTip != base {
+		branch, tip, err = stale.branch, stale.githubTip, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if tip != base {
+		return "", fmt.Errorf("the default branch %q has moved from %s to %q: the change was checked and reviewed on an older base and must be developed again on the new one",
+			branch, base, tip)
+	}
+	return branch, nil
+}
+
+// send pushes the proposal's branch, unless remote has it, and opens its draft
+// pull request, unless remote has one. It returns the pull request as read back,
+// and whether this call opened it.
+func send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote onRemote) (*pullRequest, bool, error) {
+	if !remote.branch {
+		if err := local.Push(ctx, pushURL(name), p.Commit, p.Branch); err != nil {
+			return nil, false, err
+		}
+	}
+	there, err := readBranch(ctx, local, name, p.Branch, p.Commit)
+	if err != nil {
+		return nil, false, err
+	}
+	if !there {
+		return nil, false, fmt.Errorf("GitHub does not show branch %s at %s", p.Branch, p.Commit)
+	}
+
+	number, opened := 0, remote.pull == nil
+	if !opened {
+		number = remote.pull.Number
+	} else {
+		var made pullRequest
+		out, err := local.CreateDraft(ctx, name, p.BaseBranch, p.Branch, p.Title, p.Body)
+		if err == nil {
+			err = json.Unmarshal([]byte(out), &made)
+		}
+		if err == nil && made.Number <= 0 {
+			err = errors.New("GitHub returned an unexpected reply")
+		}
+		number = made.Number
+		if err != nil {
+			// A failed answer can follow a successful write: look, never retry.
+			found, findErr := readPull(ctx, local, name, p.Branch)
+			switch {
+			case findErr != nil:
+				return nil, false, fmt.Errorf("open the pull request: %w; then look for it: %w", err, findErr)
+			case found == nil:
+				return nil, false, fmt.Errorf("open the pull request: %w", err)
+			}
+			number = found.Number
+		}
+	}
+
+	url := fmt.Sprintf("https://github.com/%s/pull/%d", name, number)
+	var pr *pullRequest
+	if err := readGitHub(ctx, local, fmt.Sprintf("repos/%s/pulls/%d", name, number), &pr); err != nil {
+		return nil, false, fmt.Errorf("check pull request %s: %w", url, err)
+	}
+	if pr == nil || pr.Number != number || pr.URL != url {
+		return nil, false, fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", url)
+	}
+	if err := usable(pr, p); err != nil {
+		return nil, false, err
+	}
+	switch {
+	case opened && !pr.Draft:
+		return nil, false, fmt.Errorf("pull request %s was opened, but is not a draft", url)
+	case opened && pr.Title != p.Title:
+		return nil, false, fmt.Errorf("pull request %s was opened, but its title is %q, not %q", url, pr.Title, p.Title)
+	}
+	return pr, opened, nil
+}
+
+// usable fails, naming the pull request's URL, unless pr can stand for the
+// proposal p.
+func usable(pr *pullRequest, p publish.Proposal) error {
+	first, _, _ := strings.Cut(pr.Body, "\n")
+	issueLine := fmt.Sprintf("Closes #%d", p.Issue)
+	var why string
+	switch {
+	case pr.State != "open":
+		why = fmt.Sprintf("its state is %q, not open", pr.State)
+	case pr.Base.Ref != p.BaseBranch:
+		why = fmt.Sprintf("its base is %q, not %q", pr.Base.Ref, p.BaseBranch)
+	case pr.Head.Ref != p.Branch:
+		why = fmt.Sprintf("its head is %q, not %q", pr.Head.Ref, p.Branch)
+	case pr.Head.SHA != p.Commit:
+		why = fmt.Sprintf("its head is at %q, not at %s", pr.Head.SHA, p.Commit)
+	case !pr.Head.in(p.Repo) || !pr.Base.in(p.Repo):
+		why = "its head or base is not in " + p.Repo
+	case strings.TrimSuffix(first, "\r") != issueLine:
+		why = fmt.Sprintf("the first line of its body is not %q", issueLine)
+	default:
+		return nil
+	}
+	return fmt.Errorf("pull request %s cannot be used: %s", pr.URL, why)
 }
 
 // maxShownProblems is how many problems of a scan the error lists.
@@ -155,11 +299,30 @@ func scanCommits(ctx context.Context, local *repo.Repo, base string, line []repo
 	return errors.New(b.String())
 }
 
-// pullRequest is one that GitHub already has for the branch.
+// pullRequest is one as GitHub has it.
 type pullRequest struct {
-	Number int    `json:"number"`
-	State  string `json:"state"`
-	URL    string `json:"html_url"`
+	Number int      `json:"number"`
+	State  string   `json:"state"`
+	URL    string   `json:"html_url"`
+	Title  string   `json:"title"`
+	Body   string   `json:"body"`
+	Draft  bool     `json:"draft"`
+	Head   pullSide `json:"head"`
+	Base   pullSide `json:"base"`
+}
+
+// pullSide is the head or the base of a pull request.
+type pullSide struct {
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo *struct {
+		FullName string `json:"full_name"`
+	} `json:"repo"` // Null if it was deleted.
+}
+
+// in reports whether the side is in the repository name.
+func (s pullSide) in(name string) bool {
+	return s.Repo != nil && strings.EqualFold(s.Repo.FullName, name)
 }
 
 // onRemote is what GitHub already has of a run's branch.
@@ -173,17 +336,31 @@ type onRemote struct {
 // an error, never "nothing there".
 func readRemote(ctx context.Context, local *repo.Repo, name, branch, sha string) (onRemote, error) {
 	var found onRemote
-	read := func(path string, v any) error {
-		out, err := local.GitHub(ctx, "api", "--hostname", "github.com", path)
-		if err == nil {
-			err = json.Unmarshal([]byte(out), v)
-		}
-		if err != nil {
-			return fmt.Errorf("read %s from GitHub: %w", path, err)
-		}
-		return nil
+	var err error
+	if found.branch, err = readBranch(ctx, local, name, branch, sha); err != nil {
+		return found, err
 	}
+	found.pull, err = readPull(ctx, local, name, branch)
+	return found, err
+}
 
+// readGitHub reads path of GitHub's API into v.
+func readGitHub(ctx context.Context, local *repo.Repo, path string, v any) error {
+	out, err := local.GitHub(ctx, "api", "--hostname", "github.com", path)
+	if err == nil {
+		err = json.Unmarshal([]byte(out), v)
+	}
+	if err != nil {
+		return fmt.Errorf("read %s from GitHub: %w", path, err)
+	}
+	return nil
+}
+
+var errUnexpectedReply = errors.New("GitHub returned an unexpected reply about the branches and pull requests")
+
+// readBranch reports whether GitHub has branch; one at another commit than sha
+// is an error.
+func readBranch(ctx context.Context, local *repo.Repo, name, branch, sha string) (bool, error) {
 	var refs []*struct {
 		Ref    string `json:"ref"`
 		Object struct {
@@ -191,51 +368,72 @@ func readRemote(ctx context.Context, local *repo.Repo, name, branch, sha string)
 		} `json:"object"`
 	}
 	path := "repos/" + name + "/git/matching-refs/heads/" + branch
-	if err := read(path, &refs); err != nil {
-		return found, err
+	if err := readGitHub(ctx, local, path, &refs); err != nil {
+		return false, err
 	}
-	unusable := errors.New("GitHub returned an unexpected reply about the branches and pull requests")
 	if refs == nil { // "null".
-		return found, unusable
+		return false, errUnexpectedReply
 	}
+	there := false
 	for _, ref := range refs {
 		if ref == nil || ref.Ref == "" || ref.Object.SHA == "" {
-			return found, unusable
+			return false, errUnexpectedReply
 		}
 		if !strings.HasPrefix(ref.Ref, "refs/heads/"+branch) {
-			return found, unusable // Not what was asked for.
+			return false, errUnexpectedReply // Not what was asked for.
 		}
 		if ref.Ref != "refs/heads/"+branch {
 			continue // It only starts with the name.
 		}
 		if ref.Object.SHA != sha {
-			return found, fmt.Errorf("GitHub already has branch %s at %q, not at %s", branch, ref.Object.SHA, sha)
+			return false, fmt.Errorf("GitHub already has branch %s at %q, not at %s", branch, ref.Object.SHA, sha)
 		}
-		found.branch = true
+		there = true
 	}
+	return there, nil
+}
 
+// readPull returns the pull request of branch, in any state, or nil if there is
+// none.
+func readPull(ctx context.Context, local *repo.Repo, name, branch string) (*pullRequest, error) {
 	var pulls []*pullRequest
 	owner, _, _ := strings.Cut(name, "/")
-	if err := read("repos/"+name+"/pulls?state=all&head="+owner+":"+branch, &pulls); err != nil {
-		return found, err
+	if err := readGitHub(ctx, local, "repos/"+name+"/pulls?state=all&head="+owner+":"+branch, &pulls); err != nil {
+		return nil, err
 	}
 	switch {
 	case pulls == nil:
-		return found, unusable
+		return nil, errUnexpectedReply
 	case len(pulls) > 1:
-		return found, fmt.Errorf("GitHub has more than one pull request for branch %s", branch)
+		return nil, fmt.Errorf("GitHub has more than one pull request for branch %s", branch)
 	case len(pulls) == 0:
-		return found, nil
+		return nil, nil
 	}
 	p := pulls[0]
 	if p == nil || p.Number <= 0 || p.State == "" {
-		return found, unusable
+		return nil, errUnexpectedReply
 	}
 	if want := fmt.Sprintf("https://github.com/%s/pull/%d", name, p.Number); p.URL != want {
-		return found, fmt.Errorf("GitHub's pull request for branch %s has the URL %q, not %q", branch, p.URL, want)
+		return nil, fmt.Errorf("GitHub's pull request for branch %s has the URL %q, not %q", branch, p.URL, want)
 	}
-	found.pull = p
-	return found, nil
+	return p, nil
+}
+
+// printPublished says what publishing p did and left on GitHub.
+func printPublished(w io.Writer, p publish.Proposal, pr *pullRequest, pushed, opened bool) error {
+	branch, pull, draft := "was already there", "reused", "not a draft"
+	if pushed {
+		branch = "pushed"
+	}
+	if opened {
+		pull = "opened"
+	}
+	if pr.Draft {
+		draft = "a draft"
+	}
+	_, err := fmt.Fprintf(w, "Repository:   %q\nBranch:       %s at %s (%s)\nPull request: #%d %q (%s; %s)\n\nNothing was approved or merged.\n",
+		p.Repo, p.Branch, p.Commit, branch, pr.Number, pr.URL, pull, draft)
+	return err
 }
 
 // printProposal prints what would be published. What comes from a commit, a path
@@ -267,7 +465,8 @@ func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRe
 	for _, line := range strings.Split(strings.TrimSuffix(p.Body, "\n"), "\n") {
 		fmt.Fprintf(&b, "| %s\n", line)
 	}
-	fmt.Fprintf(&b, "----- end of body -----\n\nDigest: %s\n\nNothing was sent. This version cannot publish.\n", p.Digest())
+	fmt.Fprintf(&b, "----- end of body -----\n\nDigest: %s\n\nNothing was sent. To publish exactly this, run the same command with:\n  --approve %s\n",
+		p.Digest(), p.Digest())
 	_, err := io.WriteString(w, b.String())
 	return err
 }
