@@ -68,7 +68,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "develop",
 		Short: "Take an approved plan for an issue to a reviewed commit on a new branch",
 		Long: "Have a model implement an approved plan in a new git worktree, run the repository's\n" +
-			"checks and have another model review the commit. Nothing is pushed or merged. See docs/develop.md.",
+			"checks and have another model review the commit. Nothing is pushed or merged. See docs/develop.md.\n" +
+			"`publish` previews what an approved run would publish, and sends nothing.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -158,7 +159,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		RunE:  func(*cobra.Command, []string) error { return f.list(stdout) },
 	}
 
-	group.AddCommand(start, resume, abandon, show, list)
+	group.AddCommand(start, resume, abandon, show, list, f.publishCommand(stdout))
 	return group
 }
 

@@ -38,9 +38,13 @@ func newDevRig(t *testing.T) *devRig {
 	r.repoMap(`,"trust_host_checks":true`)
 	r.issue("")
 	r.write(filepath.Join(r.gh, "repo"), `{"default_branch":"main"}`)
+	r.write(filepath.Join(r.gh, "matching"), `[]`)
+	r.write(filepath.Join(r.gh, "pulls"), `[]`)
 	r.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["true"]}`)
 	script := `#!/bin/sh
 case "$4" in
+*/git/matching-refs/*) exec cat '` + r.gh + `/matching' ;;
+*/pulls\?*) exec cat '` + r.gh + `/pulls' ;;
 */issues/*) exec cat '` + r.gh + `/issue' ;;
 */git/ref/*) exec cat '` + r.gh + `/ref' ;;
 *) exec cat '` + r.gh + `/repo' ;;
