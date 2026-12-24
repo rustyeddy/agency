@@ -174,7 +174,8 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 		case herr != nil:
 			err = errors.Join(fmt.Errorf("HEAD could not be read after the check (was %s): %w", head, herr), err)
 		case after != head:
-			moved := fmt.Errorf("HEAD moved from %s to %s", head, after)
+			// Marked here: a cancelled ctx can keep Deliver from looking again.
+			moved := final(fmt.Errorf("HEAD moved from %s to %s", head, after))
 			if err != nil {
 				moved = fmt.Errorf("%w: %w", moved, err)
 			}

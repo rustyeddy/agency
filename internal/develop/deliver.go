@@ -32,9 +32,22 @@ const (
 	OutcomeBlocked     Outcome = "blocked"     // Checks or findings remain after the fix rounds.
 	OutcomeLimit       Outcome = "limit"       // Time, calls, dollars or a plan's quota ran out.
 	OutcomeInterrupted Outcome = "interrupted" // The caller's context ended.
-	OutcomeFailed      Outcome = "failed"      // Anything else.
-	OutcomeAbandoned   Outcome = "abandoned"   // By Abandon.
+	OutcomeStopped     Outcome = "stopped"     // An error that may be temporary.
+	// OutcomeFailed is an error that is final: the result or its billing cannot
+	// be trusted, or trying again must end the same way.
+	OutcomeFailed    Outcome = "failed"
+	OutcomeAbandoned Outcome = "abandoned" // By Abandon.
 )
+
+// Resumable reports whether a run with this outcome can be taken up by Resume
+// or given up by Abandon. The empty outcome is that of a run that recorded none.
+func (o Outcome) Resumable() bool {
+	switch o {
+	case "", OutcomeInterrupted, OutcomeLimit, OutcomeStopped:
+		return true
+	}
+	return false
+}
 
 // DeliverOptions configure Deliver.
 type DeliverOptions struct {
@@ -137,8 +150,10 @@ var (
 // each model call and the checks. A step whose record cannot be written is not
 // started, the run ends and nothing more is written, so that it stays
 // resumable. An approval is returned only after it was recorded. A run that
-// was interrupted, hit a limit or lost its process can be taken up by Resume,
-// or given up by Abandon.
+// was interrupted, hit a limit, stopped on an error that may be temporary or
+// lost its process can be taken up by Resume, or given up by Abandon (see
+// Outcome.Resumable). A report with no RunID is of a run that never was,
+// whatever its outcome.
 //
 // A partial clone is refused before anything is written.
 //
@@ -168,7 +183,7 @@ var (
 // exactly as committed.
 //
 // Checks that could not be run (see ErrCheckNotRun, and an executable missing on
-// the host) end the run without using a fix round. In a container, exit status
+// the host) stop the run without using a fix round. In a container, exit status
 // 126 or 127 counts as a failed check, as a check can return it too.
 //
 // The error is nil only if the report's outcome is approved. An approval is a
@@ -219,6 +234,9 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 	switch {
 	case err == nil:
 		r.Outcome = OutcomeApproved
+	// First: an interruption or a limit at the same time must not hide it.
+	case isFinal(err):
+		r.Outcome = OutcomeFailed
 	case ctx.Err() != nil:
 		r.Outcome, err = OutcomeInterrupted, errors.Join(ctx.Err(), err)
 	case errors.Is(rctx.Err(), context.DeadlineExceeded):
@@ -228,7 +246,7 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 	case errors.Is(err, errBlocked):
 		r.Outcome = OutcomeBlocked
 	default:
-		r.Outcome = OutcomeFailed
+		r.Outcome = OutcomeStopped
 	}
 	if err != nil {
 		err = d.explain(verb, err)
@@ -240,7 +258,7 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 		if werr := d.save(stepNone); werr != nil {
 			// An approval that was not recorded is none.
 			if r.Outcome == OutcomeApproved {
-				r.Outcome, r.Commit = OutcomeFailed, ""
+				r.Outcome, r.Commit = OutcomeStopped, ""
 			}
 			err = d.explain(verb, errors.Join(werr, err))
 			r.Reason = err.Error()
@@ -542,7 +560,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 		return err
 	}
 	if n := added(nested, after); len(n) > 0 {
-		return fmt.Errorf("the coder made a nested repository: %s", names(n))
+		return final(fmt.Errorf("the coder made a nested repository: %s", names(n)))
 	}
 	if err := t.reset(ctx, head); err != nil {
 		return err
@@ -552,7 +570,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 		return err
 	}
 	if n := added(ignored, now); len(n) > 0 {
-		return fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n))
+		return final(fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n)))
 	}
 	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
 	sha, err := t.commit(ctx, head, message, ignored)
@@ -599,7 +617,7 @@ func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, 
 	for i, res := range results {
 		if res.Commit != head {
 			r.Checks = results[:i]
-			return false, errors.Join(fmt.Errorf("check %q ran on commit %s, not %s", res.Argv, res.Commit, head), cerr)
+			return false, errors.Join(final(fmt.Errorf("check %q ran on commit %s, not %s", res.Argv, res.Commit, head)), cerr)
 		}
 	}
 	if ctx.Err() != nil {

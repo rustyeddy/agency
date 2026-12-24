@@ -94,8 +94,28 @@ agency develop abandon RUN_ID
 whether or not it succeeded, and exit with an error unless it was approved. A
 `cost_usd` or `metered_usd` of `null` means unknown, not zero.
 
-A run that was interrupted (Ctrl-C included), hit a limit or lost its process can
-be resumed. `resume` uses the recorded plan, checks and check image in a **new**
+| Outcome | Meaning | Can be resumed or abandoned |
+| --- | --- | --- |
+| `approved` | The checks passed and the review approved. | No |
+| `blocked` | A check or a blocking finding remains after the fix rounds. | No |
+| `failed` | The result or its billing cannot be trusted, or trying again must end the same way. | No |
+| `abandoned` | You gave the run up. | No |
+| `stopped` | Any other error, which may be temporary. | Yes |
+| `interrupted` | You stopped it (Ctrl-C included). | Yes |
+| `limit` | Time, model calls or a plan's quota ran out. | Yes, with a higher limit if one of yours ran out |
+| none | The process died, or the journal could not be written. | Yes |
+
+`failed` is, for example: the coder or a check moved `HEAD` or the branch or
+changed files it must not; the coder made a nested repository or new ignored
+files; the diff is binary, too large or not text; or a model CLI was refused
+because of an API key, extra usage, tools outside its set, or because it
+finished normally without showing that the plan paid. `stopped` is, for example: Podman or an image is missing, a check
+could not be run, a model CLI crashed, the login was not confirmed before the
+call, the review answer could not be read, or the coder changed nothing. When
+there is doubt, a run is `stopped`. A refused login still counts as a model call.
+
+After a run you can resume, `start` and `resume` print the command on stderr.
+`resume` uses the recorded plan, checks and check image in a **new**
 worktree, on the run's branch with `-r2`, `-r3` and so on added; edits that were
 not committed stay in the old one. The issue must still be open, and a run with
 host checks still trusted. Limits may be raised, never lowered. `--coder-image`

@@ -336,6 +336,9 @@ func TestDevelopResumeAndAbandon(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || got.Outcome != "interrupted" {
 			t.Fatalf("%v\n%s", err, stdout.String())
 		}
+		if want := "to go on with this run: agency develop resume " + got.RunID + "\n"; !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr lacks %q: %s", want, stderr.String())
+		}
 		return got
 	}
 	first := interrupted()
@@ -363,6 +366,34 @@ func TestDevelopResumeAndAbandon(t *testing.T) {
 	}
 	if _, err := os.Stat(second.Worktree.Path); err != nil {
 		t.Errorf("abandon deleted the worktree: %v", err)
+	}
+}
+
+func TestDevelopResumeHint(t *testing.T) {
+	r := newDevRig(t)
+	journalDir := filepath.Join(t.TempDir(), "it's here")
+	run := func(plan string) (string, string) {
+		t.Helper()
+		r.write(r.plan, plan)
+		var stdout, stderr bytes.Buffer
+		err := execute(context.Background(), []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks",
+			"--journal", journalDir, "--approve", r.digest()}, &stdout, &stderr)
+		if err == nil {
+			t.Fatalf("approved: %s", stdout.String())
+		}
+		return decodeReport(t, stdout.String()).Outcome, stderr.String()
+	}
+	r.coder = func(context.Context, string) error { return errors.New("boom") }
+	outcome, stderr := run("One.\n")
+	quoted := "--journal '" + strings.ReplaceAll(journalDir, "'", `'\''`) + "'\n"
+	if outcome != "stopped" || !strings.Contains(stderr, "agency develop resume develop-issue-7-") || !strings.Contains(stderr, quoted) {
+		t.Errorf("%s: %s", outcome, stderr)
+	}
+	r.coder = func(_ context.Context, dir string) error {
+		return exec.Command("git", "-C", dir, "checkout", "-q", "--detach").Run()
+	}
+	if outcome, stderr := run("Two.\n"); outcome != "failed" || strings.Contains(stderr, "resume") {
+		t.Errorf("%s: %s", outcome, stderr)
 	}
 }
 

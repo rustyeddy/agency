@@ -78,7 +78,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 
 	resume := &cobra.Command{
 		Use:   "resume RUN_ID",
-		Short: "Go on with a run that was interrupted or hit a limit",
+		Short: "Go on with a run that was interrupted, hit a limit or stopped",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return f.resume(cmd.Context(), args[0], stdout, stderr)
@@ -291,7 +291,9 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	report, err := develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, develop.DeliverOptions{
 		Dir: worktree, Checks: checks, CheckOptions: options, Journal: j, MaxCalls: f.maxCalls, Timeout: f.timeout,
 	})
-	return printReport(stdout, report, err)
+	err = printReport(stdout, report, err)
+	f.hintResume(stderr, report)
+	return err
 }
 
 func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr io.Writer) error {
@@ -343,7 +345,29 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 	report, err := develop.Resume(ctx, t.Checkout, runID, coder, reviewer, develop.ResumeOptions{
 		Dir: worktree, Journal: j, MaxCalls: f.maxCalls, Timeout: f.timeout,
 	})
-	return printReport(stdout, report, err)
+	err = printReport(stdout, report, err)
+	f.hintResume(stderr, report)
+	return err
+}
+
+// hintResume says how to go on with a run that can be resumed.
+func (f *developFlags) hintResume(stderr io.Writer, report develop.Report) {
+	if report.RunID == "" || !report.Outcome.Resumable() {
+		return
+	}
+	command := "agency develop resume " + report.RunID
+	if f.journalDir != "" {
+		dir, err := f.journalPath()
+		if err != nil {
+			dir = f.journalDir
+		}
+		command += " --journal '" + strings.ReplaceAll(dir, "'", `'\''`) + "'"
+	}
+	note := ""
+	if report.Outcome == develop.OutcomeLimit {
+		note = " (raise --max-calls or --timeout if that limit was reached)"
+	}
+	fmt.Fprintf(stderr, "to go on with this run: %s%s\n", command, note)
 }
 
 func announce(stderr io.Writer, worktree, journalDir string) {

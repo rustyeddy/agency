@@ -15,7 +15,8 @@
 // have been, for the operator to check and decide about.
 //
 // Deliver records its progress in a journal. Resume goes on with a run that was
-// interrupted, hit a limit or lost its process, in a new worktree; Abandon
+// interrupted, hit a limit, stopped on an error that may be temporary or lost
+// its process, in a new worktree; Abandon
 // marks such a run as given up; Load reads one. A run's limits cover all its
 // sessions together: calls, cost and running time carry over, and time while
 // it is stopped does not count, nor, after a crash, the time since the last

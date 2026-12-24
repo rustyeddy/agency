@@ -255,8 +255,12 @@ whose first process is still alive is safe for the result, but may cost an extra
 model call. `Abandon` stops a live process the same way, at its next record.
 
 **Outcomes.** `approved`, `blocked`, `failed` and `abandoned` are final. A run
-with no outcome (its process died, or the journal failed), `interrupted` or
-`limit` can be resumed or abandoned.
+with no outcome (its process died, or the journal failed), `interrupted`,
+`limit` or `stopped` can be resumed or abandoned. `stopped` is an error that may
+be temporary; `failed` is one that is evidence the result or its billing cannot
+be trusted, or that must happen again ([develop.md](develop.md#runs)). Records
+written before `stopped` existed keep `failed`, and stay final. A build that does
+not know `stopped` refuses such a record.
 
 **Resume** verifies the approval, the origin and that the recorded commits are
 there and form one chain from the plan's base. It never uses, cleans or deletes
@@ -266,7 +270,7 @@ plan's base is given its committed bytes, whatever checkout converted it to, so
 that checks see what was committed; files unchanged from the base stay as
 checked out. A symlink that differs from the base is not made by `agency`: if
 checkout did not make it as committed (with `core.symlinks=false`, say), the run
-fails before any check or review. A committed round without a result is
+stops before any check or review. A committed round without a result is
 checked and reviewed again; a round that was not committed is done again.
 Calls, cost and running time carry over. `MaxCalls`, `MaxUSD` and `Timeout` may
 be raised, never lowered; the two fix rounds are fixed. Time while a run was

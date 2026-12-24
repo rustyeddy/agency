@@ -26,8 +26,8 @@ type ResumeOptions struct {
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
-// recorded outcome, whose process died, or one that ended "interrupted" or
-// "limit". Every other outcome is final. The plan, approval, checks, author and
+// recorded outcome, whose process died, or one that ended "interrupted",
+// "limit" or "stopped". Every other outcome is final. The plan, approval, checks, author and
 // limits are the recorded ones; the coder and reviewer are not recorded and are
 // given again.
 //
@@ -37,7 +37,7 @@ type ResumeOptions struct {
 // differ from the plan's base are given their committed bytes there, so that
 // checkout's conversions do not change what is checked. A symlink that differs
 // and that checkout did not make as committed (with core.symlinks=false, say)
-// ends the run as failed. Edits that
+// stops the run. Edits that
 // were not committed stay in the old worktree and are not used. A round with a
 // commit and no result has all its checks run again and is reviewed; a round
 // whose failed check or blocking findings were recorded is followed by the next
@@ -175,8 +175,7 @@ func (d *delivery) raise(opts ResumeOptions) error {
 
 // resumable fails for a final outcome.
 func resumable(o Outcome) error {
-	switch o {
-	case "", OutcomeInterrupted, OutcomeLimit:
+	if o.Resumable() {
 		return nil
 	}
 	return fmt.Errorf("the run is %s, which is final", o)
