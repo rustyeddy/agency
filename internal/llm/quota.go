@@ -23,6 +23,21 @@ var ErrQuota = errors.New("plan usage limit reached")
 // error included), and never retried.
 var ErrRefused = errors.New("call refused: billing or tool policy")
 
+// ErrMayPass is matched, besides ErrRefused, by a refusal that shows no
+// wrongdoing and may not happen again: the login could not be confirmed before
+// the call, or the call failed before its output could show how it was billed. It
+// changes nothing about fallbacks, which a refusal never reaches.
+var ErrMayPass = errors.New("the refusal may pass")
+
+// MayPass marks err, a refusal, as matching ErrMayPass, without changing what it
+// says.
+func MayPass(err error) error { return mayPass{err} }
+
+type mayPass struct{ error }
+
+func (e mayPass) Is(target error) bool { return target == ErrMayPass }
+func (e mayPass) Unwrap() error        { return e.error }
+
 // ErrQuotaUnknown is returned by a QuotaReader that cannot tell how much of
 // the plan is used. Unknown is not "available" and not "exhausted".
 var ErrQuotaUnknown = errors.New("plan quota unknown")

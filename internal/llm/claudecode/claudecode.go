@@ -409,7 +409,8 @@ func (a *Agent) withStderr(err error, sec secret, stderr []byte) error {
 // checkAuth asks the CLI, with the same environment and launcher as the call and
 // before every call, how it would authenticate: the login this mode expects
 // (see tokenAuth), or something else, which is refused. It makes no model call
-// and reads only three fields of the answer.
+// and reads only three fields of the answer. So its refusals may pass
+// (llm.ErrMayPass).
 func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, env []string, sec secret) error {
 	res, rerr, aerr, lerr := a.exec(ctx, launch, proc.Spec{Dir: dir, Env: env, Limit: 1 << 20, Timeout: a.authTimeout,
 		Args: []string{"auth", "status", "--json"}}, sec)
@@ -423,6 +424,9 @@ func (a *Agent) checkAuth(ctx context.Context, launch LaunchFunc, dir string, en
 	}
 	fail := func(err error) error {
 		err = a.withStderr(err, sec, res.Stderr)
+		if errors.Is(err, llm.ErrRefused) {
+			err = llm.MayPass(err)
+		}
 		if aerr != nil {
 			err = fmt.Errorf("%w; %w", err, aerr)
 		}
@@ -561,6 +565,17 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	// Strict finds the result stream malformed, and then the refusals for missing
 	// evidence.
 	cut := interrupted(ctx, res, runErr)
+	wrongSource := ev.initSeen && ev.apiKeySource != subscriptionKeySource
+	wrongTools := ev.initSeen && (!subset(ev.tools, allowed) || a.Strict && ev.noTools)
+	usedExtra := ev.overage != nil && *ev.overage
+	// unproven is a refusal for want of evidence only. A run that failed may
+	// have ended before it could give any, so that may pass.
+	unproven := func(err error) error {
+		if (runErr != nil || ev.isError) && !wrongSource && !wrongTools && !usedExtra {
+			return llm.MayPass(err)
+		}
+		return err
+	}
 	switch {
 	case unverified != nil:
 		if limited {
@@ -571,15 +586,15 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 		if cut {
 			err = fmt.Errorf("%w; %w", err, runErr)
 		}
-		return out, err
-	case ev.initSeen && ev.apiKeySource != subscriptionKeySource:
+		return out, unproven(err)
+	case wrongSource:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the session authenticated with apiKeySource %q, not a subscription login: %w",
 			llm.Redact(shown.apiKeySource), ErrAPIBilling)
-	case ev.initSeen && (!subset(ev.tools, allowed) || a.Strict && ev.noTools):
+	case wrongTools:
 		out.Billing = ""
 		return out, fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(shown.tools, ",")), allowed)
-	case ev.overage != nil && *ev.overage:
+	case usedExtra:
 		out.Billing = ""
 		return out, fmt.Errorf("claude code: the rate-limit event says the call used extra usage: %w", ErrExtraUsage)
 	case cut:
@@ -602,13 +617,13 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 		return out, fmt.Errorf("claude code: %w: %s", llm.ErrQuota, trim(shown.errText))
 	case !ev.initSeen:
 		out.Billing = ""
-		return out, fmt.Errorf("claude code: no init message, so no confirmation of a subscription login: %w", ErrAPIBilling)
+		return out, unproven(fmt.Errorf("claude code: no init message, so no confirmation of a subscription login: %w", ErrAPIBilling))
 	case ev.overage == nil:
 		out.Billing = ""
-		return out, fmt.Errorf("claude code: no rate-limit event with isUsingOverage, so nothing confirms the call stayed within the plan: %w", ErrExtraUsage)
+		return out, unproven(fmt.Errorf("claude code: no rate-limit event with isUsingOverage, so nothing confirms the call stayed within the plan: %w", ErrExtraUsage))
 	case windowless: // After the limit cases: a limit is llm.ErrQuota, billing unknown.
 		out.Billing = ""
-		return out, fmt.Errorf("claude code: no plan usage window was reported, so nothing confirms the token is a subscription's: %w", ErrAPIBilling)
+		return out, unproven(fmt.Errorf("claude code: no plan usage window was reported, so nothing confirms the token is a subscription's: %w", ErrAPIBilling))
 	case a.Strict && ev.results == 0 && badResult == nil:
 		if runErr != nil {
 			return out, fmt.Errorf("claude code: the run ended without a result event: %w", runErr)

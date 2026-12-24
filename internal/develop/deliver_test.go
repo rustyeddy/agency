@@ -244,7 +244,7 @@ func TestDeliverChecksNotRun(t *testing.T) {
 	r := newRig(t)
 	r.opts.Checks = []Check{check("no-such-command-agency")}
 	report, err := r.deliver(t, context.Background())
-	want(t, report, err, OutcomeFailed, "could not be run")
+	want(t, report, err, OutcomeStopped, "could not be run")
 	if len(r.tasks) != 1 || len(r.inputs) != 0 {
 		t.Errorf("a fix round was used: %d coder calls", len(r.tasks))
 	}
@@ -254,7 +254,7 @@ func TestDeliverChecksNotRun(t *testing.T) {
 	podman, _ := fakePodman(t, "exit 125")
 	r.opts.CheckOptions = CheckOptions{Image: "example.com/image", PodmanPath: podman}
 	report, err = r.deliver(t, context.Background())
-	want(t, report, err, OutcomeFailed, "could not be run")
+	want(t, report, err, OutcomeStopped, "could not be run")
 	if !errors.Is(err, ErrCheckNotRun) || len(r.tasks) != 1 {
 		t.Errorf("err = %v, %d coder calls", err, len(r.tasks))
 	}
@@ -264,13 +264,13 @@ func TestDeliverNoChange(t *testing.T) {
 	r := newRig(t)
 	r.steps = nil
 	report, err := r.deliver(t, context.Background())
-	want(t, report, err, OutcomeFailed, "no change")
+	want(t, report, err, OutcomeStopped, "no change")
 
 	r = newRig(t)
 	r.steps = []step{writes("summary.txt", "one\n")} // Nothing in the fix round.
 	r.reviews = []func(ReviewInput) string{func(in ReviewInput) string { return blockedAnswer(in.Commit, "no") }}
 	report, err = r.deliver(t, context.Background())
-	want(t, report, err, OutcomeFailed, "no change")
+	want(t, report, err, OutcomeStopped, "no change")
 	if len(report.Rounds) != 2 || len(r.inputs) != 1 {
 		t.Fatalf("report = %+v", report)
 	}
@@ -284,7 +284,7 @@ func TestDeliverCallErrors(t *testing.T) {
 		outcome Outcome
 		is      error
 	}{
-		{"coder error", func(r *rig) { r.coder = FakeCoder{Err: os.ErrInvalid} }, OutcomeFailed, os.ErrInvalid},
+		{"coder error", func(r *rig) { r.coder = FakeCoder{Err: os.ErrInvalid} }, OutcomeStopped, os.ErrInvalid},
 		{"coder quota", func(r *rig) { r.coder = FakeCoder{Err: quota} }, OutcomeLimit, llm.ErrQuota},
 		{"reviewer quota", func(r *rig) { r.reviewer = FakeReviewer{Err: quota} }, OutcomeLimit, llm.ErrQuota},
 		{"reviewer refused", func(r *rig) { r.reviewer = FakeReviewer{Err: codex.ErrToolUse} }, OutcomeFailed, llm.ErrRefused},
@@ -293,7 +293,7 @@ func TestDeliverCallErrors(t *testing.T) {
 			r.reviewer = FakeReviewer{Func: func(_ context.Context, in ReviewInput) (ReviewResult, error) {
 				return ReviewResult{Answer: approval(in.Commit)}, os.ErrInvalid
 			}}
-		}, OutcomeFailed, os.ErrInvalid},
+		}, OutcomeStopped, os.ErrInvalid},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newRig(t)
@@ -346,7 +346,7 @@ func TestDeliverLimits(t *testing.T) {
 			r.coderResult.CostUSD = cost(5)
 		}, OutcomeApproved, "", 1, 1},
 		{"unknown cost without a cap", func(r *rig) { r.coderResult = Result{} }, OutcomeApproved, "", 1, 1},
-		{"negative limit", func(r *rig) { r.opts.MaxCalls = -1 }, OutcomeFailed, "negative", 0, 0},
+		{"negative limit", func(r *rig) { r.opts.MaxCalls = -1 }, OutcomeStopped, "negative", 0, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newRig(t)
@@ -466,7 +466,7 @@ func TestDeliverUnusableReview(t *testing.T) {
 	r := newRig(t)
 	r.reviews = []func(ReviewInput) string{func(ReviewInput) string { return "APPROVE" }}
 	report, err := r.deliver(t, context.Background())
-	want(t, report, err, OutcomeFailed, "unusable")
+	want(t, report, err, OutcomeStopped, "unusable")
 	if len(r.tasks) != 1 {
 		t.Errorf("%d coder calls", len(r.tasks))
 	}
@@ -480,7 +480,7 @@ func TestDeliverStaleSHA(t *testing.T) {
 		func(ReviewInput) string { return approval(first) },
 	}
 	report, err := r.deliver(t, context.Background())
-	want(t, report, err, OutcomeFailed, "is about commit")
+	want(t, report, err, OutcomeStopped, "is about commit")
 }
 
 // Covers: hooks in the hooks directory, a content filter's clean and process

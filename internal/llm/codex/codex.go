@@ -90,7 +90,8 @@ func (a *Agent) checkLogin(ctx context.Context, dir string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("codex: `codex login status` did not report %q; refusing to run: %w", chatGPTLogin, ErrAPIBilling)
+	// No model call was made, so this may pass.
+	return llm.MayPass(fmt.Errorf("codex: `codex login status` did not report %q; refusing to run: %w", chatGPTLogin, ErrAPIBilling))
 }
 
 var (
@@ -154,6 +155,9 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 			if runErr != nil {
 				err = fmt.Errorf("%w; %w", err, runErr)
 			}
+			if runErr != nil && !res.StdoutTruncated && onlyLastLineCut(res.Stdout) {
+				err = llm.MayPass(err)
+			}
 			return out, err
 		}
 		// A limit reported by either is kept.
@@ -176,6 +180,18 @@ func (a *Agent) Run(ctx context.Context, req llm.Request) (llm.Response, error) 
 	}
 	out.Text = ev.text
 	return out, nil
+}
+
+// onlyLastLineCut reports whether the last non-empty line of out is not whole
+// JSON and everything before it passes checkToolFree.
+func onlyLastLineCut(out []byte) bool {
+	out = bytes.TrimSpace(out)
+	i := bytes.LastIndexByte(out, '\n') + 1
+	if len(out) == 0 || json.Valid(out[i:]) {
+		return false
+	}
+	_, err := checkToolFree(out[:i])
+	return err == nil
 }
 
 // eventTypes are the events a ToolFree run may print, true for those that carry

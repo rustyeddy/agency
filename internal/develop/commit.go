@@ -212,10 +212,15 @@ func (t *tree) files(ctx context.Context, rev string) ([]file, error) {
 	return list, nil
 }
 
+var errDotGitType = errors.New("the worktree's .git is not a regular file")
+
 func readDotGit(dir string) (string, error) {
 	path := filepath.Join(dir, ".git")
 	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("the worktree's .git is not a regular file: %v", err)
+		if err != nil {
+			return "", fmt.Errorf("look at the worktree's .git: %w", err)
+		}
+		return "", errDotGitType
 	}
 	b, err := os.ReadFile(path)
 	return string(b), err
@@ -242,27 +247,46 @@ func (t *tree) git(ctx context.Context, extra [][2]string, limit int, args ...st
 // branch, with HEAD at head.
 func (t *tree) onBranch(ctx context.Context, head string) error {
 	dotGit, err := readDotGit(t.wt.Path)
-	if err != nil {
+	switch {
+	case errors.Is(err, errDotGitType) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+		return final(err) // It was there when the worktree was made.
+	case err != nil:
 		return err
-	}
-	if dotGit != t.dotGit {
-		return errors.New("the worktree's .git file was changed")
+	case dotGit != t.dotGit:
+		return final(errors.New("the worktree's .git file was changed"))
 	}
 	if err := requireWorktree(ctx, t.wt.Path); err != nil {
 		return err
 	}
-	ref, err := git(ctx, t.wt.Path, "symbolic-ref", "HEAD")
-	if err != nil || ref != "refs/heads/"+t.wt.Branch {
-		return errors.Join(fmt.Errorf("the worktree is no longer on branch %s", t.wt.Branch), err)
+	// With -q, status 1 says that HEAD is not a symbolic ref.
+	res, err := runGit(ctx, t.wt.Path, nil, "symbolic-ref", "-q", "HEAD")
+	left := final(fmt.Errorf("the worktree is no longer on branch %s", t.wt.Branch))
+	switch {
+	case ctx.Err() == nil && res.ExitCode == 1:
+		return left
+	case err != nil:
+		return err
+	case strings.TrimSpace(string(res.Stdout)) != "refs/heads/"+t.wt.Branch:
+		return left
 	}
 	now, err := git(ctx, t.wt.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
+		if t.branchGone(ctx) {
+			return final(fmt.Errorf("branch %s was deleted: %w", t.wt.Branch, err))
+		}
 		return err
 	}
 	if now != head {
-		return fmt.Errorf("HEAD moved from %s to %s", head, now)
+		return final(fmt.Errorf("HEAD moved from %s to %s", head, now))
 	}
 	return nil
+}
+
+// branchGone reports that git listed the branch of the worktree without finding
+// it, and without complaint: a ref it cannot read makes it complain.
+func (t *tree) branchGone(ctx context.Context) bool {
+	res, err := runGit(ctx, t.wt.Path, nil, "for-each-ref", "refs/heads/"+t.wt.Branch)
+	return err == nil && len(res.Stdout) == 0 && len(res.Stderr) == 0
 }
 
 // intact is onBranch with no tracked or unignored file differing from head,
@@ -287,7 +311,7 @@ func (t *tree) intact(ctx context.Context, head string) error {
 		return err
 	}
 	if out != "" {
-		return fmt.Errorf("files differ from commit %s: %s", head, names(strings.Split(strings.TrimSuffix(out, "\n"), "\n")))
+		return final(fmt.Errorf("files differ from commit %s: %s", head, names(strings.Split(strings.TrimSuffix(out, "\n"), "\n"))))
 	}
 	return t.sameBytes(ctx, head)
 }
@@ -346,7 +370,7 @@ func (t *tree) sameBytes(ctx context.Context, commit string) error {
 	}
 	if len(differ) > 0 {
 		slices.Sort(differ)
-		return fmt.Errorf("the worktree does not hold the bytes or mode of commit %s, or of the checkout for a file unchanged since it (a line-ending or other conversion?): %s", commit, names(differ))
+		return final(fmt.Errorf("the worktree does not hold the bytes or mode of commit %s, or of the checkout for a file unchanged since it (a line-ending or other conversion?): %s", commit, names(differ)))
 	}
 	return nil
 }
@@ -429,7 +453,7 @@ func blobID(ctx context.Context, content io.Reader, size int64, length int) (str
 		return "", err
 	}
 	if n != size {
-		return "", errors.New("the file changed while it was read")
+		return "", final(errors.New("the file changed while it was read"))
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -458,11 +482,13 @@ func (t *tree) emptyGitlinks(ctx context.Context, rev string) error {
 		}
 		path := f.path
 		files, err := os.ReadDir(filepath.Join(t.wt.Path, path))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		switch {
+		case errors.Is(err, syscall.ENOTDIR):
+			return final(fmt.Errorf("the directory of gitlink %q was replaced: %w", path, err))
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
 			return err
-		}
-		if len(files) > 0 {
-			return fmt.Errorf("the directory of gitlink %q is not empty, and no commit would hold what is in it", path)
+		case len(files) > 0:
+			return final(fmt.Errorf("the directory of gitlink %q is not empty, and no commit would hold what is in it", path))
 		}
 	}
 	return nil
@@ -588,7 +614,7 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 	}
 	for _, c := range diff {
 		if c.status == "A" && ignored[c.path] {
-			return "", fmt.Errorf("a file that was ignored before the coder ran would be committed: %q", c.path)
+			return "", final(fmt.Errorf("a file that was ignored before the coder ran would be committed: %q", c.path))
 		}
 	}
 	fromStart, err := t.changes(ctx, t.wt.Base, next)
@@ -607,7 +633,7 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 	}
 	for _, c := range fromBase {
 		if c.mode == gitlinkMode {
-			return "", fmt.Errorf("refusing to commit a nested repository (gitlink) the base did not have: %q", c.path)
+			return "", final(fmt.Errorf("refusing to commit a nested repository (gitlink) the base did not have: %q", c.path))
 		}
 	}
 	var who [][2]string
@@ -622,7 +648,7 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 	sha := strings.TrimSpace(out)
 	// The old value makes this fail if the branch moved in the meantime.
 	if _, err := t.git(ctx, who, listLimit, "update-ref", "refs/heads/"+t.wt.Branch, sha, prev); err != nil {
-		return "", err
+		return "", errors.Join(err, t.onBranch(ctx, prev)) // Say so if it moved.
 	}
 	if err := t.verifyParent(ctx, sha, prev); err != nil {
 		return sha, err
@@ -649,7 +675,7 @@ func parentIs(object, sha, prev string) error {
 		}
 	}
 	if len(parents) != 1 || parents[0] != prev {
-		return fmt.Errorf("commit %s does not have %s as its only parent", sha, prev)
+		return final(fmt.Errorf("commit %s does not have %s as its only parent", sha, prev))
 	}
 	return nil
 }
@@ -664,7 +690,7 @@ func (t *tree) diff(ctx context.Context, commit string) (string, error) {
 	}
 	for _, entry := range strings.Split(stat, "\x00") {
 		if name, ok := strings.CutPrefix(entry, "-\t-\t"); ok {
-			return "", fmt.Errorf("the diff has a binary change, which cannot be reviewed: %q", name)
+			return "", final(fmt.Errorf("the diff has a binary change, which cannot be reviewed: %q", name))
 		}
 	}
 	off, err := overrides(ctx, t.wt.Path)
@@ -673,14 +699,14 @@ func (t *tree) diff(ctx context.Context, commit string) (string, error) {
 	}
 	res, err := runGitLimit(ctx, t.wt.Path, off, maxDiff, append(args, "-p", "--full-index", t.base, commit)...)
 	if res.StdoutTruncated {
-		return "", fmt.Errorf("the diff is larger than %d bytes, so it cannot be reviewed whole", maxDiff)
+		return "", final(fmt.Errorf("the diff is larger than %d bytes, so it cannot be reviewed whole", maxDiff))
 	}
 	if err != nil {
 		return "", err
 	}
 	// An attribute can force a binary file to be shown as text.
 	if !utf8.Valid(res.Stdout) || bytes.IndexByte(res.Stdout, 0) >= 0 {
-		return "", errors.New("the diff holds bytes that are not text, which cannot be reviewed")
+		return "", final(errors.New("the diff holds bytes that are not text, which cannot be reviewed"))
 	}
 	return string(res.Stdout), nil
 }

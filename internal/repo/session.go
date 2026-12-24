@@ -183,11 +183,15 @@ func (s *Session) ToolRepo() *tool.Repo {
 
 // CheckJournal refuses a journal directory inside the target checkout: a run
 // must leave the checkout unchanged.
-func (s *Session) CheckJournal(dir string) error {
+func (s *Session) CheckJournal(dir string) error { return s.Repo.CheckJournal(dir) }
+
+// CheckJournal refuses a journal directory inside the checkout. An empty dir
+// names no journal.
+func (r *Repo) CheckJournal(dir string) error {
 	if dir == "" {
 		return nil
 	}
-	in, err := s.Repo.insideRepo(dir)
+	in, err := r.insideRepo(dir)
 	if err != nil {
 		return fmt.Errorf("journal directory: %w", err)
 	}

@@ -15,7 +15,8 @@
 // have been, for the operator to check and decide about.
 //
 // Deliver records its progress in a journal. Resume goes on with a run that was
-// interrupted, hit a limit or lost its process, in a new worktree; Abandon
+// interrupted, hit a limit, stopped on an error that may be temporary or lost
+// its process, in a new worktree; Abandon
 // marks such a run as given up; Load reads one. A run's limits cover all its
 // sessions together: calls, cost and running time carry over, and time while
 // it is stopped does not count, nor, after a crash, the time since the last
@@ -42,10 +43,10 @@ import (
 
 // Plan is the work to be approved and then implemented.
 type Plan struct {
-	Repo  string // OWNER/NAME.
-	Issue int
-	Base  string // Full 40-hex commit SHA, lowercase.
-	Body  string // The plan text.
+	Repo  string `json:"repo"` // OWNER/NAME.
+	Issue int    `json:"issue"`
+	Base  string `json:"base"` // Full 40-hex commit SHA, lowercase.
+	Body  string `json:"body"` // The plan text.
 }
 
 // Digest is the lowercase hex SHA-256 of the plan's four fields, each written

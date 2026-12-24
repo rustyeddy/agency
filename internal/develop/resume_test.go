@@ -591,7 +591,7 @@ func TestResumeAndAbandonRefuseFinalOutcomes(t *testing.T) {
 						return Result{Billing: llm.BillingPlan}, nil
 					}
 				case OutcomeFailed:
-					opts.Checks = []Check{check("no-such-command-agency")}
+					opts.Checks = []Check{check("sh", "-c", "echo x >>kept.txt")}
 				}
 				report, err, _ := f.deliver(t, context.Background(), opts)
 				want(t, report, err, outcome, "")
@@ -856,7 +856,7 @@ func TestResumeRefusesTamperedRecords(t *testing.T) {
 func TestDeliverFinalRecordFails(t *testing.T) {
 	f := newFlow(t)
 	report, err, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 19}))
-	want(t, report, err, OutcomeFailed, "the disk is gone")
+	want(t, report, err, OutcomeStopped, "the disk is gone")
 	if report.Commit != "" || !errors.Is(err, errDisk) {
 		t.Errorf("report = %+v", report)
 	}
@@ -869,7 +869,7 @@ func TestDeliverJournalRequiredAndRunIDs(t *testing.T) {
 	f := newFlow(t)
 	opts := f.options(t, nil)
 	report, err, _ := f.deliver(t, context.Background(), opts)
-	want(t, report, err, OutcomeFailed, "journal is required")
+	want(t, report, err, OutcomeStopped, "journal is required")
 	if _, serr := os.Lstat(opts.Dir); report.RunID != "" || !errors.Is(serr, fs.ErrNotExist) {
 		t.Errorf("run %q, %v", report.RunID, serr)
 	}
@@ -997,7 +997,7 @@ func TestResumeSymlinks(t *testing.T) {
 			}
 			report, err := f.resume(t, context.Background(), report.RunID, ResumeOptions{})
 			if tt.refused {
-				want(t, report, err, OutcomeFailed, fmt.Sprintf("checkout did not make the symlink %q as committed (core.symlinks?)", tt.link))
+				want(t, report, err, OutcomeStopped, fmt.Sprintf("checkout did not make the symlink %q as committed (core.symlinks?)", tt.link))
 				if _, err := os.Stat(checked); !errors.Is(err, fs.ErrNotExist) || len(f.reviewed) != 0 {
 					t.Errorf("checked or reviewed: %v, %d reviews", err, len(f.reviewed))
 				}
@@ -1031,7 +1031,7 @@ func TestResumeRestoreTooLarge(t *testing.T) {
 	defer func(n int) { maxRestore = n }(maxRestore)
 	maxRestore = 4
 	report, err := f.resume(t, context.Background(), report.RunID, ResumeOptions{})
-	want(t, report, err, OutcomeFailed, "put the committed bytes")
+	want(t, report, err, OutcomeStopped, "put the committed bytes")
 	if got := read(t, filepath.Join(report.Worktree.Path, "kept.txt")); got != "round one\r\n" {
 		t.Errorf("kept.txt holds %q", got)
 	}
@@ -1235,7 +1235,7 @@ func TestResumeComparesWithThePlanBase(t *testing.T) {
 		return Result{Billing: llm.BillingPlan}, nil
 	}
 	report, err := f.resume(t, context.Background(), report.RunID, ResumeOptions{})
-	want(t, report, err, OutcomeFailed, "nothing differs from the base")
+	want(t, report, err, OutcomeStopped, "nothing differs from the base")
 }
 
 func TestResumeCrashesAgain(t *testing.T) {

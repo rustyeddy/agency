@@ -121,7 +121,7 @@ func TestDeliverRefusesPartialClone(t *testing.T) {
 	gitT(t, r.checkout, "config", "remote.origin.promisor", "true")
 	refs := branches(t, r.checkout)
 	report, err := r.deliver(t, context.Background())
-	want(t, report, err, OutcomeFailed, "partial clone")
+	want(t, report, err, OutcomeStopped, "partial clone")
 	if _, err := os.Lstat(r.dir); !errors.Is(err, os.ErrNotExist) || report.Worktree.Path != "" || len(r.tasks) != 0 {
 		t.Errorf("worktree %+v, %d coder calls, %v", report.Worktree, len(r.tasks), err)
 	}

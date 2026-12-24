@@ -243,7 +243,7 @@ func (s *runState) validate() error {
 		return fmt.Errorf("unknown step %q", s.Step)
 	}
 	switch s.Outcome {
-	case "", OutcomeApproved, OutcomeBlocked, OutcomeLimit, OutcomeInterrupted, OutcomeFailed, OutcomeAbandoned:
+	case "", OutcomeApproved, OutcomeBlocked, OutcomeLimit, OutcomeInterrupted, OutcomeStopped, OutcomeFailed, OutcomeAbandoned:
 	default:
 		return fmt.Errorf("unknown outcome %q", s.Outcome)
 	}

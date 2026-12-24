@@ -26,8 +26,8 @@ type ResumeOptions struct {
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
-// recorded outcome, whose process died, or one that ended "interrupted" or
-// "limit". Every other outcome is final. The plan, approval, checks, author and
+// recorded outcome, whose process died, or one that ended "interrupted",
+// "limit" or "stopped". Every other outcome is final. The plan, approval, checks, author and
 // limits are the recorded ones; the coder and reviewer are not recorded and are
 // given again.
 //
@@ -37,7 +37,7 @@ type ResumeOptions struct {
 // differ from the plan's base are given their committed bytes there, so that
 // checkout's conversions do not change what is checked. A symlink that differs
 // and that checkout did not make as committed (with core.symlinks=false, say)
-// ends the run as failed. Edits that
+// stops the run. Edits that
 // were not committed stay in the old worktree and are not used. A round with a
 // commit and no result has all its checks run again and is reviewed; a round
 // whose failed check or blocking findings were recorded is followed by the next
@@ -175,8 +175,7 @@ func (d *delivery) raise(opts ResumeOptions) error {
 
 // resumable fails for a final outcome.
 func resumable(o Outcome) error {
-	switch o {
-	case "", OutcomeInterrupted, OutcomeLimit:
+	if o.Resumable() {
 		return nil
 	}
 	return fmt.Errorf("the run is %s, which is final", o)
@@ -211,9 +210,14 @@ func Load(j journal.Journal, runID string) (Report, error) {
 	return loaded(runID, s), nil
 }
 
+// Runs lists the IDs of the runs recorded in j, whether or not Load can read
+// them.
+func Runs(j journal.Journal) ([]string, error) { return j.List(recordKind) }
+
 // loaded is the report of a recorded state.
 func loaded(runID string, s runState) Report {
 	d := s.restore()
+	d.describe()
 	r := d.report
 	r.RunID, r.Outcome, r.Reason = runID, s.Outcome, s.Reason
 	if s.Outcome == "" {
@@ -226,8 +230,13 @@ func loaded(runID string, s runState) Report {
 	last := s.Sessions[len(s.Sessions)-1]
 	r.Worktree = Worktree{Path: last.Path, Branch: last.Branch, Base: last.Start}
 	for _, ses := range s.Sessions {
-		_, err := os.Lstat(ses.Path)
-		r.Sessions = append(r.Sessions, Session{Path: ses.Path, Branch: ses.Branch, Start: ses.Start, Exists: err == nil})
+		r.Sessions = append(r.Sessions, ses.report())
 	}
 	return r
+}
+
+// report is s for a Report, with whether its worktree is there now.
+func (s storedSession) report() Session {
+	_, err := os.Lstat(s.Path)
+	return Session{Path: s.Path, Branch: s.Branch, Start: s.Start, Exists: err == nil}
 }

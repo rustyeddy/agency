@@ -17,9 +17,10 @@ import (
 const (
 	// maxFixRounds is how many times failed checks or blocking findings, taken
 	// together, go back to the coder.
-	maxFixRounds    = 2
-	defaultMaxCalls = 6 // Coder and reviewer calls of every round.
-	defaultRunTime  = 2 * time.Hour
+	maxFixRounds = 2
+	// DefaultMaxCalls and DefaultTimeout are the limits of a run that names none.
+	DefaultMaxCalls = 6             // Coder and reviewer calls of every round.
+	DefaultTimeout  = 2 * time.Hour // Of the whole run.
 )
 
 // Outcome is how a delivery ended.
@@ -31,9 +32,22 @@ const (
 	OutcomeBlocked     Outcome = "blocked"     // Checks or findings remain after the fix rounds.
 	OutcomeLimit       Outcome = "limit"       // Time, calls, dollars or a plan's quota ran out.
 	OutcomeInterrupted Outcome = "interrupted" // The caller's context ended.
-	OutcomeFailed      Outcome = "failed"      // Anything else.
-	OutcomeAbandoned   Outcome = "abandoned"   // By Abandon.
+	OutcomeStopped     Outcome = "stopped"     // An error that may be temporary.
+	// OutcomeFailed is an error that is final: the result or its billing cannot
+	// be trusted, or trying again must end the same way.
+	OutcomeFailed    Outcome = "failed"
+	OutcomeAbandoned Outcome = "abandoned" // By Abandon.
 )
+
+// Resumable reports whether a run with this outcome can be taken up by Resume
+// or given up by Abandon. The empty outcome is that of a run that recorded none.
+func (o Outcome) Resumable() bool {
+	switch o {
+	case "", OutcomeInterrupted, OutcomeLimit, OutcomeStopped:
+		return true
+	}
+	return false
+}
 
 // DeliverOptions configure Deliver.
 type DeliverOptions struct {
@@ -63,29 +77,29 @@ type DeliverOptions struct {
 
 // Call is one model call that was made.
 type Call struct {
-	Role    string // "coder" or "reviewer".
-	Billing string // llm.BillingPlan, or anything else for metered or unconfirmed.
-	CostUSD *float64
+	Role    string   `json:"role"`    // "coder" or "reviewer".
+	Billing string   `json:"billing"` // llm.BillingPlan, or anything else for metered or unconfirmed.
+	CostUSD *float64 `json:"cost_usd"`
 }
 
 // Round is what one round of a delivery did. Fields of steps it did not reach
 // are empty.
 type Round struct {
-	Summary string // The coder's.
-	Commit  string
-	Checks  []CheckResult
-	Verdict *Verdict
+	Summary string        `json:"summary"` // The coder's.
+	Commit  string        `json:"commit"`
+	Checks  []CheckResult `json:"checks"`
+	Verdict *Verdict      `json:"verdict"`
 }
 
 // Session is one worktree of a run: Deliver makes the first, each Resume one
 // more.
 type Session struct {
-	Path   string
-	Branch string
-	Start  string // The commit it was checked out at.
-	// Exists is whether something is at Path now. Only Load and Abandon fill it
-	// in. A session's worktree may never have been made.
-	Exists bool
+	Path   string `json:"path"`
+	Branch string `json:"branch"`
+	Start  string `json:"start"` // The commit it was checked out at.
+	// Exists is whether something was at Path when the report was made. A
+	// session's worktree may never have been made.
+	Exists bool `json:"exists"`
 }
 
 // Report is what a delivery did, whether or not it succeeded.
@@ -93,20 +107,35 @@ type Report struct {
 	// RunID names the run that was attempted; empty if it was refused before it
 	// was named. If the first record could not be written, the journal may not
 	// have it.
-	RunID      string
-	Sessions   []Session
-	Outcome    Outcome
-	Reason     string // Empty when approved.
-	Worktree   Worktree
-	PlanDigest string
+	RunID string `json:"run_id"`
+	// Plan is what was approved.
+	Plan Plan `json:"plan"`
+	// HostChecks is whether the checks run on the host; otherwise they run in
+	// CheckImage.
+	HostChecks bool      `json:"host_checks"`
+	CheckImage string    `json:"check_image"`
+	Sessions   []Session `json:"sessions"`
+	Outcome    Outcome   `json:"outcome"`
+	Reason     string    `json:"reason"` // Empty when approved.
+	Worktree   Worktree  `json:"worktree"`
+	PlanDigest string    `json:"plan_digest"`
 	// Commit is set only when approved: the commit that passed the checks and was
 	// reviewed, and HEAD of the worktree when Deliver returned.
-	Commit string
-	Rounds []Round
-	Calls  []Call
+	Commit string  `json:"commit"`
+	Rounds []Round `json:"rounds"`
+	Calls  []Call  `json:"calls"`
 	// MeteredUSD is the total reported cost of the metered calls. Nil means it is
 	// unknown, because one of them reported none; it is not zero.
-	MeteredUSD *float64
+	MeteredUSD *float64 `json:"metered_usd"`
+}
+
+// describe fills in what the run was asked to do.
+func (d *delivery) describe() {
+	o := d.opts.CheckOptions
+	d.report.Plan, d.report.HostChecks, d.report.CheckImage = d.plan, o.Host, o.Image
+	if o.Host {
+		d.report.CheckImage = "" // Not used.
+	}
 }
 
 var (
@@ -121,8 +150,10 @@ var (
 // each model call and the checks. A step whose record cannot be written is not
 // started, the run ends and nothing more is written, so that it stays
 // resumable. An approval is returned only after it was recorded. A run that
-// was interrupted, hit a limit or lost its process can be taken up by Resume,
-// or given up by Abandon.
+// was interrupted, hit a limit, stopped on an error that may be temporary or
+// lost its process can be taken up by Resume, or given up by Abandon (see
+// Outcome.Resumable). A report with no RunID is of a run that never was,
+// whatever its outcome.
 //
 // A partial clone is refused before anything is written.
 //
@@ -152,7 +183,7 @@ var (
 // exactly as committed.
 //
 // Checks that could not be run (see ErrCheckNotRun, and an executable missing on
-// the host) end the run without using a fix round. In a container, exit status
+// the host) stop the run without using a fix round. In a container, exit status
 // 126 or 127 counts as a failed check, as a check can return it too.
 //
 // The error is nil only if the report's outcome is approved. An approval is a
@@ -160,10 +191,10 @@ var (
 func Deliver(ctx context.Context, checkout string, plan Plan, approval Approval, coder Coder, reviewer Reviewer, opts DeliverOptions) (Report, error) {
 	d := &delivery{plan: plan, approval: approval, coder: coder, reviewer: reviewer, opts: opts, began: time.Now()}
 	if d.opts.Timeout == 0 {
-		d.opts.Timeout = defaultRunTime
+		d.opts.Timeout = DefaultTimeout
 	}
 	if d.opts.MaxCalls == 0 {
-		d.opts.MaxCalls = defaultMaxCalls
+		d.opts.MaxCalls = DefaultMaxCalls
 	}
 	return d.drive(ctx, "deliver", checkout, func(ctx context.Context) error {
 		return d.begin(ctx, checkout)
@@ -192,13 +223,20 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 		}
 	}
 	r := &d.report
+	// A run that was refused before it was named has nothing to describe.
+	if r.RunID != "" {
+		d.describe()
+	}
 	r.MeteredUSD = metered(r.Calls)
 	for _, s := range d.sessions {
-		r.Sessions = append(r.Sessions, Session{Path: s.Path, Branch: s.Branch, Start: s.Start})
+		r.Sessions = append(r.Sessions, s.report())
 	}
 	switch {
 	case err == nil:
 		r.Outcome = OutcomeApproved
+	// First: an interruption or a limit at the same time must not hide it.
+	case isFinal(err):
+		r.Outcome = OutcomeFailed
 	case ctx.Err() != nil:
 		r.Outcome, err = OutcomeInterrupted, errors.Join(ctx.Err(), err)
 	case errors.Is(rctx.Err(), context.DeadlineExceeded):
@@ -208,7 +246,7 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 	case errors.Is(err, errBlocked):
 		r.Outcome = OutcomeBlocked
 	default:
-		r.Outcome = OutcomeFailed
+		r.Outcome = OutcomeStopped
 	}
 	if err != nil {
 		err = d.explain(verb, err)
@@ -220,7 +258,7 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 		if werr := d.save(stepNone); werr != nil {
 			// An approval that was not recorded is none.
 			if r.Outcome == OutcomeApproved {
-				r.Outcome, r.Commit = OutcomeFailed, ""
+				r.Outcome, r.Commit = OutcomeStopped, ""
 			}
 			err = d.explain(verb, errors.Join(werr, err))
 			r.Reason = err.Error()
@@ -457,6 +495,16 @@ func (d *delivery) allow(ctx context.Context) error {
 	return nil
 }
 
+// saveResult records a step that ended with err, and returns err. If err is
+// final the record already says so, so that a process that dies next does not
+// leave a run that can be resumed.
+func (d *delivery) saveResult(err error) error {
+	if isFinal(err) {
+		d.report.Outcome, d.report.Reason = OutcomeFailed, err.Error()
+	}
+	return errors.Join(d.save(stepNone), err)
+}
+
 // startCall records that a call is about to be made. Until account replaces it,
 // it is a call of unknown billing and cost.
 func (d *delivery) startCall(step, role string) error {
@@ -506,11 +554,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 	}
 	res, cerr := d.coder.Code(ctx, t.wt.Path, Task{Plan: d.plan, Feedback: feedback})
 	r.Summary = res.Summary
-	err = d.account("coder", res.Billing, res.CostUSD, cerr)
-	if serr := d.save(stepNone); serr != nil {
-		return errors.Join(serr, err)
-	}
-	if err != nil {
+	if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, cerr)); err != nil {
 		return err
 	}
 	if err := t.onBranch(ctx, head); err != nil {
@@ -522,7 +566,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 		return err
 	}
 	if n := added(nested, after); len(n) > 0 {
-		return fmt.Errorf("the coder made a nested repository: %s", names(n))
+		return final(fmt.Errorf("the coder made a nested repository: %s", names(n)))
 	}
 	if err := t.reset(ctx, head); err != nil {
 		return err
@@ -532,7 +576,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 		return err
 	}
 	if n := added(ignored, now); len(n) > 0 {
-		return fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n))
+		return final(fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n)))
 	}
 	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
 	sha, err := t.commit(ctx, head, message, ignored)
@@ -554,10 +598,10 @@ func (d *delivery) check(ctx context.Context, i int, head string, r *Round) (boo
 	if failed {
 		d.stages[i] = stageCheckFailed
 	}
-	if serr := d.save(stepNone); serr != nil {
-		return false, errors.Join(serr, err)
+	if err := d.saveResult(err); err != nil {
+		return false, err
 	}
-	return failed, err
+	return failed, nil
 }
 
 func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, error) {
@@ -579,7 +623,7 @@ func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, 
 	for i, res := range results {
 		if res.Commit != head {
 			r.Checks = results[:i]
-			return false, errors.Join(fmt.Errorf("check %q ran on commit %s, not %s", res.Argv, res.Commit, head), cerr)
+			return false, errors.Join(final(fmt.Errorf("check %q ran on commit %s, not %s", res.Argv, res.Commit, head)), cerr)
 		}
 	}
 	if ctx.Err() != nil {
@@ -622,22 +666,23 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 	if blocked {
 		d.stages[i] = stageBlocked
 	}
-	if serr := d.save(stepNone); serr != nil {
-		return false, errors.Join(serr, err)
+	if err := d.saveResult(err); err != nil {
+		return false, err
 	}
-	return blocked, err
+	return blocked, nil
 }
 
 // verdict reads the reviewer's answer about head into r.
 func (d *delivery) verdict(ctx context.Context, head, answer string, r *Round) error {
 	v, err := parseVerdict(answer, head)
 	if err != nil {
-		return fmt.Errorf("the review is unusable: %w", err)
+		err = fmt.Errorf("the review is unusable: %w", err)
+	} else {
+		r.Verdict = &v
 	}
-	r.Verdict = &v
-	// Also the last look before an approval is returned.
-	if err := d.tree.intact(ctx, head); err != nil {
-		return fmt.Errorf("after the review: %w", err)
+	// Whatever the answer; also the last look before an approval is returned.
+	if ierr := d.tree.intact(ctx, head); ierr != nil {
+		err = errors.Join(err, fmt.Errorf("after the review: %w", ierr))
 	}
-	return nil
+	return err
 }

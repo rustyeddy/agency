@@ -1182,7 +1182,7 @@ func TestEveryFormOfTheTokenIsRedacted(t *testing.T) {
 
 func TestRedactedErrorsKeepTheirSentinels(t *testing.T) {
 	sec := newSecret(secretToken)
-	for _, want := range []error{ErrAPIBilling, ErrExtraUsage, ErrToolPolicy, llm.ErrQuota, llm.ErrRefused, llm.ErrQuotaUnknown,
+	for _, want := range []error{ErrAPIBilling, ErrExtraUsage, ErrToolPolicy, llm.ErrQuota, llm.ErrRefused, llm.ErrMayPass, llm.ErrQuotaUnknown,
 		proc.ErrTimeout, context.Canceled, context.DeadlineExceeded, os.ErrNotExist, os.ErrPermission} {
 		// The token is in a wrapped value, not only in the outermost text.
 		orig := fmt.Errorf("outer: %w; %w", errors.New(secretToken), want)
@@ -1696,5 +1696,62 @@ func TestEventWithoutWindowsKeepsTheWindows(t *testing.T) {
 		strconv.FormatInt(reset, 10) + `}}` + "\n"))
 	if !ev.limited || ev.resetsAt != reset || ev.quota == nil || !ev.quota.Reached || ev.quota.Status != "rejected" || len(ev.quota.Windows) != 2 {
 		t.Fatalf("events = %+v quota %+v", ev, ev.quota)
+	}
+}
+
+// A refused login made no model call, so it may pass, in token mode too.
+func TestARefusedLoginMayPass(t *testing.T) {
+	for _, token := range []string{"", "MY_TOKEN"} {
+		for name, auth := range map[string]string{"logged out": `{"loggedIn":false}`, "unreadable": "no", "failed": ""} {
+			bin, data := fakeClaude(t, auth)
+			if name == "failed" {
+				write(t, filepath.Join(data, "auth.code"), "1")
+			}
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
+			a.TokenEnv = token
+			_, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, ErrAPIBilling) || !errors.Is(err, llm.ErrRefused) || !errors.Is(err, llm.ErrMayPass) {
+				t.Errorf("%s, token %q: %v", name, token, err)
+			}
+		}
+	}
+}
+
+// A call that failed before it showed how it was billed may pass, unless what was
+// read shows wrongdoing. One that ran to its end may not.
+func TestWhichUnverifiedCallsMayPass(t *testing.T) {
+	const partial = `{"type":"assi`
+	for name, tt := range map[string]struct {
+		events, code string
+		mayPass      bool
+	}{
+		"cut":                    {initPlan + partial, "137", true},
+		"cut before anything":    {partial, "143", true},
+		"cut, api key":           {strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1) + partial, "137", false},
+		"cut, extra usage":       {initOnly + strings.Replace(allowedEvent, `"isUsingOverage":false`, `"isUsingOverage":true`, 1) + partial, "137", false},
+		"cut, tool outside":      {strings.Replace(initPlan, `"Glob"`, `"Glob","Bash"`, 1) + partial, "137", false},
+		"ran to its end":         {initPlan + partial, "0", false},
+		"failed by itself":       {initPlan + partial, "1", true},
+		"failed without init":    {"", "1", true},
+		"failed, api key":        {strings.Replace(initPlan, `"none"`, `"ANTHROPIC_API_KEY"`, 1), "1", false},
+		"failed after init":      {initOnly, "1", true},
+		"no evidence, no error":  {initOnly, "0", false},
+		"no init, ran to an end": {resultOK, "0", false},
+	} {
+		for _, token := range []string{"", "MY_TOKEN"} {
+			auth := planAuth
+			if token != "" {
+				auth = tokenPlanAuth
+			}
+			bin, data := fakeClaude(t, auth)
+			write(t, filepath.Join(data, "run.out"), tt.events)
+			write(t, filepath.Join(data, "run.code"), tt.code)
+			a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin", "MY_TOKEN": secretToken}))
+			a.TokenEnv = token
+			_, err := a.Run(context.Background(), llm.Request{})
+			if !errors.Is(err, llm.ErrRefused) || errors.Is(err, llm.ErrMayPass) != tt.mayPass {
+				t.Errorf("%s, token %q: may pass %t: %v", name, token, errors.Is(err, llm.ErrMayPass), err)
+			}
+		}
 	}
 }

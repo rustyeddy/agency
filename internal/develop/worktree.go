@@ -15,9 +15,9 @@ import (
 
 // Worktree is a linked git worktree and the new branch checked out in it.
 type Worktree struct {
-	Path   string
-	Branch string
-	Base   string // Full commit SHA the branch started from.
+	Path   string `json:"path"`
+	Branch string `json:"branch"`
+	Base   string `json:"base"` // Full commit SHA the branch started from.
 }
 
 // CreateWorktree adds a worktree at dir on a new branch starting at base.

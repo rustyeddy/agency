@@ -534,3 +534,39 @@ func TestDefaultModeAcceptsOtherItems(t *testing.T) {
 		t.Fatalf("res = %+v, err = %v", res, err)
 	}
 }
+
+func TestWhichRefusalsMayPass(t *testing.T) {
+	const partial = `{"type":"item.comp`
+	const tool = `{"type":"item.completed","item":{"type":"command_execution"}}` + "\n"
+	const message = `{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}` + "\n"
+	for name, tt := range map[string]struct {
+		out, code string
+		mayPass   bool
+	}{
+		"cut":                 {message + partial + "\n\n", "137", true},
+		"cut at once":         {partial, "125", true},
+		"cut, tool use":       {tool + partial, "137", false},
+		"cut, unknown event":  {`{"type":"tool.called"}` + "\n" + partial, "137", false},
+		"cut, bad earlier":    {"warning\n" + message + partial, "137", false},
+		"cut, last is tool":   {message + tool, "137", false},
+		"cut, key twice":      {message + `{"type":"error","type":"error"}`, "137", false},
+		"failed by itself":    {message + partial, "1", true},
+		"not cut, successful": {message + partial, "0", false},
+	} {
+		bin, data := fakeCodex(t)
+		write(t, filepath.Join(data, "exec.out"), tt.out)
+		write(t, filepath.Join(data, "exec.code"), tt.code)
+		a := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"}))
+		a.ToolFree = true
+		_, err := a.Run(context.Background(), llm.Request{})
+		if !errors.Is(err, ErrToolUse) || errors.Is(err, llm.ErrMayPass) != tt.mayPass {
+			t.Errorf("%s: may pass %t: %v", name, errors.Is(err, llm.ErrMayPass), err)
+		}
+	}
+	bin, data := fakeCodex(t)
+	write(t, filepath.Join(data, "login.out"), "Logged in using an API key\n")
+	_, err := New(bin, "m", "", env(map[string]string{"PATH": "/usr/bin:/bin"})).Run(context.Background(), llm.Request{})
+	if !errors.Is(err, ErrAPIBilling) || !errors.Is(err, llm.ErrMayPass) {
+		t.Errorf("login: %v", err)
+	}
+}

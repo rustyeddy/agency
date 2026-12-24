@@ -23,13 +23,14 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 
 | Package | Role |
 | --- | --- |
-| `cmd/agency` | Composition root: loads the configuration, builds the runtime, journal, engine and service, and hands the service to a command or the HTTP transport. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `version`. |
+| `cmd/agency` | Composition root: loads the configuration, builds the runtime, journal, engine and service, and hands the service to a command or the HTTP transport. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `develop` does not use the engine or the service. |
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
 | `internal/service` | The application boundary for workflow use cases. It knows nothing about transports. |
 | `internal/transport` | HTTP handler over the service. Transports must not bypass the service. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). |
 | `internal/target` | The operator's repository map (`~/.config/agency/repos.json`, shared with the Python launcher) and resolving `example 72` or a GitHub URL to one confirmed target. Read-only. |
+| `internal/develop` | From an approved plan to a reviewed commit in a git worktree, journaled and resumable. Run by [`agency develop`](develop.md). |
 | `internal/tool` | The command tool: executable resolution, environment, process handling and output limits. |
 | `internal/proc` | Running external programs: no shell, minimal environment, bounded output, process-group kill. Shared by command tools and the plan providers. |
 | `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. Provider `openrouter` reuses `llm/claude` against OpenRouter's Anthropic-format endpoint, with bearer authentication and its provider, cost and BYOK response fields; the direct Claude provider ignores those fields. `llm/codex` and `llm/claudecode` run the official CLIs on a subscription plan (see the README), report `Billing: plan` and a quota snapshot, and expose `QuotaReader`; the model runtime reads the quota before a plan call and switches to the role's fallback. |

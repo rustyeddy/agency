@@ -75,20 +75,20 @@ type CheckOptions struct {
 
 // CheckResult is what one check did, as observed by this package.
 type CheckResult struct {
-	Argv []string
+	Argv []string `json:"argv"`
 	// ExitCode is, in Host mode, -1 if the command did not start or was killed
 	// by a signal. In a container it is what podman reports: 128 plus the signal
 	// number if the command was killed by one, 125 if podman itself failed (see
 	// ErrCheckNotRun), 126 or 127 if the command could not be run (or itself
 	// exited so), 255 at podman's own --timeout; -1 only if the podman client
 	// did not start or was itself killed.
-	ExitCode int
+	ExitCode int `json:"exit_code"`
 	// Commit is HEAD of the worktree just before this check ran. It does not
 	// say the tree was clean: uncommitted changes are checked too.
-	Commit     string
-	StdoutTail string // The last 2 KiB.
-	StderrTail string // The last 2 KiB.
-	Err        string // Empty means the check passed.
+	Commit     string `json:"commit"`
+	StdoutTail string `json:"stdout_tail"` // The last 2 KiB.
+	StderrTail string `json:"stderr_tail"` // The last 2 KiB.
+	Err        string `json:"error"`       // Empty means the check passed.
 }
 
 // RunChecks runs checks in order in the worktree at dir and stops at the first
@@ -174,7 +174,8 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 		case herr != nil:
 			err = errors.Join(fmt.Errorf("HEAD could not be read after the check (was %s): %w", head, herr), err)
 		case after != head:
-			moved := fmt.Errorf("HEAD moved from %s to %s", head, after)
+			// Marked here: a cancelled ctx can keep Deliver from looking again.
+			moved := final(fmt.Errorf("HEAD moved from %s to %s", head, after))
 			if err != nil {
 				moved = fmt.Errorf("%w: %w", moved, err)
 			}
