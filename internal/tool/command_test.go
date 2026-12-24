@@ -76,7 +76,9 @@ func TestOutputLimitTruncatesAndSaysSo(t *testing.T) {
 
 func TestTimeoutKillsTheWholeProcessGroup(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "survivor")
-	f := sh(t, `(sleep 1; touch "$1") & sleep 30`, func(s *workflow.CommandSpec) { s.TimeoutSeconds = 1 })
+	// The child writes 1s after the timeout kill, and 1s before the later group
+	// kill (about 3s in) that would hide a first kill which missed it.
+	f := sh(t, `(sleep 2; touch "$1") & sleep 30`, func(s *workflow.CommandSpec) { s.TimeoutSeconds = 1 })
 	start := time.Now()
 	out, err := f(context.Background(), json.RawMessage(`{"arg":"`+marker+`"}`))
 	var r workflow.CommandResult
@@ -84,7 +86,7 @@ func TestTimeoutKillsTheWholeProcessGroup(t *testing.T) {
 	if err == nil || !r.TimedOut || time.Since(start) > 10*time.Second {
 		t.Fatalf("%+v, %v after %s", r, err, time.Since(start))
 	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(time.Until(start.Add(4 * time.Second))) // A surviving child has written by now.
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("a descendant survived the timeout")
 	}
