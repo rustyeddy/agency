@@ -363,12 +363,13 @@ default branch, with its head and base in this repository. A run that ended
 squash and rebase are all the same here. The issue may be closed.
 
 **It shows** the repository, the run, the pull request and its head commit, each
-worktree and branch to be removed with its commit, what is gone already, and a
-digest.
+worktree and branch to be removed with its commit (for a worktree whose branch
+is gone, the commit it holds), what is gone already, and a digest.
 
 **Ignored files are deleted** with their worktree, as `git worktree remove`
 does. The preview lists them (the first 50 of each worktree, then how many
-more); the digest covers them all.
+more); the digest covers them all, including every file in a directory that git
+names as a whole.
 
 **It removes**, for each session, the worktree (`git worktree remove`, never
 with `--force`) and then the branch, only if it is still at the same commit. A

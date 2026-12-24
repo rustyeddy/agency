@@ -161,7 +161,10 @@ func printCleanup(w io.Writer, c develop.Cleanup, url string) error {
 			fmt.Fprintf(&gone, "  worktree %q\n", i.Path)
 		} else {
 			fmt.Fprintf(&remove, "  worktree %q\n", i.Worktree)
-			for _, name := range i.Ignored[:min(len(i.Ignored), maxShownIgnored)] {
+			if i.Held != "" {
+				fmt.Fprintf(&remove, "    its branch is gone; it holds commit %s\n", i.Held)
+			}
+			for_, name := range i.Ignored[:min(len(i.Ignored), maxShownIgnored)] {
 				fmt.Fprintf(&remove, "    ignored, deleted with it: %q\n", name)
 			}
 			if more := len(i.Ignored) - maxShownIgnored; more > 0 {

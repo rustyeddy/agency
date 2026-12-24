@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,6 +96,97 @@ func TestCleanupBranchGoneAtAnAncestor(t *testing.T) {
 	if got := gitT(t, checkout, "for-each-ref", "--format=%(refname)", "refs/heads/agency"); got != "" {
 		t.Errorf("branches: %s", got)
 	}
+}
+
+// goneAtTwo gives the run a second commit, which it returns as the merged head,
+// and deletes the first branch, whose worktree stays at the first commit.
+func goneAtTwo(t *testing.T, checkout string, r Report) (head string) {
+	t.Helper()
+	two := r.Sessions[1].Path
+	write(t, filepath.Join(two, "dir", "more.txt"), "more\n", 0o644)
+	write(t, filepath.Join(two, "doc.txt"), "two\n", 0o644)
+	gitT(t, two, "add", "-A")
+	gitT(t, two, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "more")
+	gitT(t, checkout, "update-ref", "-d", "refs/heads/agency/one")
+	return gitT(t, two, "rev-parse", "HEAD")
+}
+
+func TestCleanupPreviewWritesNoObject(t *testing.T) {
+	checkout, r, _ := cleanupFixture(t)
+	head := goneAtTwo(t, checkout, r)
+	one := r.Sessions[0].Path
+	write(t, filepath.Join(one, "doc.txt"), "staged\n", 0o644)
+	gitT(t, one, "add", "-A")
+	before := gitT(t, checkout, "count-objects", "-v")
+	if _, err := PlanCleanup(context.Background(), checkout, r, "main", head); err == nil {
+		t.Fatal("no error")
+	}
+	if after := gitT(t, checkout, "count-objects", "-v"); after != before {
+		t.Errorf("objects:\n%s\nthen:\n%s", before, after)
+	}
+}
+
+func TestCleanupHeldCommitChanged(t *testing.T) {
+	checkout, r, base := cleanupFixture(t)
+	head := goneAtTwo(t, checkout, r)
+	c, err := PlanCleanup(context.Background(), checkout, r, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Items[0].Held != base {
+		t.Fatalf("held %s, not %s", c.Items[0].Held, base)
+	}
+	// The index and files now hold the head, with its subdirectory.
+	gitT(t, r.Sessions[0].Path, "read-tree", "--reset", "-u", head)
+	now, err := PlanCleanup(context.Background(), checkout, r, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if now.Items[0].Held != head || now.Digest() == c.Digest() {
+		t.Errorf("held %s, digest %s", now.Items[0].Held, now.Digest())
+	}
+	if err := c.Remove(context.Background()); err == nil || !strings.Contains(err.Error(), "changed since the plan") {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupIgnoredDirectory(t *testing.T) {
+	checkout, r, head := cleanupFixture(t)
+	write(t, filepath.Join(checkout, ".git", "info", "exclude"), "cache/\n", 0o644)
+	nested := filepath.Join(r.Sessions[0].Path, "cache", "nested")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, nested, "init", "-q")
+	c, err := PlanCleanup(context.Background(), checkout, r, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(nested, "new.txt"), "x", 0o644)
+	if err := c.Remove(context.Background()); err == nil || !strings.Contains(err.Error(), "changed since the plan") {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupBranchTakenDuringRemoval(t *testing.T) {
+	checkout, r, head := cleanupFixture(t)
+	c, err := PlanCleanup(context.Background(), checkout, r, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A git that checks the branch out elsewhere once its worktree is removed.
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, again := t.TempDir(), filepath.Join(t.TempDir(), "again")
+	write(t, filepath.Join(bin, "git"), "#!/bin/sh\n'"+git+"' \"$@\" || exit $?\n"+
+		"if [ \"$1 $2\" = 'worktree remove' ]; then '"+git+"' worktree add -q '"+again+"' agency/one; fi\n", 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := c.Remove(context.Background()); err == nil || !strings.Contains(err.Error(), "checked out in another worktree") {
+		t.Fatal(err)
+	}
+	gitT(t, checkout, "rev-parse", "--verify", "refs/heads/agency/one")
 }
 
 func TestCleanupCancelled(t *testing.T) {

@@ -5,10 +5,12 @@ package develop
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -42,9 +44,9 @@ type CleanupItem struct {
 	Ignored  []string // Its ignored paths, which are deleted with it.
 	Commit   string   // The branch's commit; empty if the branch is gone.
 
-	// at is set for a worktree whose branch is gone: a commit of the pull
+	// Held is set for a worktree whose branch is gone: the commit of the pull
 	// request whose tree its index holds.
-	at string
+	Held string
 }
 
 // Empty reports whether nothing is left to remove.
@@ -57,7 +59,7 @@ func (c Cleanup) Empty() bool {
 func (c Cleanup) Digest() string {
 	fields := []string{"agency/develop/cleanup/v1", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, strconv.Itoa(len(c.Items))}
 	for _, i := range c.Items {
-		fields = append(fields, i.Worktree, strconv.Itoa(len(i.Ignored)))
+		fields = append(fields, i.Worktree, i.Held, strconv.Itoa(len(i.Ignored)))
 		fields = append(fields, i.Ignored...)
 		fields = append(fields, i.Branch, i.Commit)
 	}
@@ -121,11 +123,10 @@ func (c Cleanup) remove(ctx context.Context, item CleanupItem, removed *[]string
 		defer cancel()
 		return do(sctx)
 	}
-	var at string
+	at := item.Held
 	err := step(func(ctx context.Context) error {
 		now, err := c.look(ctx, item.Path, item.Branch)
-		at = now.at
-		if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || !slices.Equal(now.Ignored, item.Ignored)) {
+		if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || now.Held != item.Held || !slices.Equal(now.Ignored, item.Ignored)) {
 			err = fmt.Errorf("worktree %q or branch %s changed since the plan", item.Path, item.Branch)
 		}
 		return err
@@ -187,6 +188,17 @@ func (c Cleanup) remove(ctx context.Context, item CleanupItem, removed *[]string
 		off, err := hookOverrides(ctx, c.checkout)
 		if err != nil {
 			return err
+		}
+		// update-ref deletes a checked-out branch too, and the removal of the
+		// worktree has freed it for another to take: look again.
+		list, err := listWorktrees(ctx, c.checkout)
+		if err != nil {
+			return err
+		}
+		for _, w := range list {
+			if w.branch == ref {
+				return fmt.Errorf("branch %s is checked out in another worktree, %q", item.Branch, w.path)
+			}
 		}
 		if _, err := runGit(ctx, c.checkout, off, "update-ref", "--no-deref", "-d", ref, commit); err != nil {
 			return fmt.Errorf("delete branch %s: %w", item.Branch, err)
@@ -278,7 +290,7 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 		return item, fmt.Errorf("worktree %q holds the current directory: leave it first", path)
 	}
 	item.Worktree = real
-	item.Ignored, item.at, err = c.unchanged(ctx, real, item.Commit == "")
+	item.Ignored, item.Held, err = c.unchanged(ctx, real, item.Commit == "")
 	return item, err
 }
 
@@ -310,6 +322,7 @@ func (c Cleanup) unchanged(ctx context.Context, dir string, gone bool) ([]string
 	if err != nil {
 		return nil, "", err
 	}
+	var index []file
 	for _, line := range strings.Split(out, "\x00") {
 		if line == "" {
 			continue
@@ -323,6 +336,7 @@ func (c Cleanup) unchanged(ctx context.Context, dir string, gone bool) ([]string
 		if f[0] == "S" || f[0] != strings.ToUpper(f[0]) {
 			return nil, "", fmt.Errorf("worktree %q: %q is marked assume-unchanged or skip-worktree", dir, name)
 		}
+		index = append(index, file{entry{mode: f[1], sha: f[2]}, name})
 		if f[1] == gitlinkMode {
 			files, err := os.ReadDir(filepath.Join(dir, name))
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -341,6 +355,15 @@ func (c Cleanup) unchanged(ctx context.Context, dir string, gone bool) ([]string
 	for _, entry := range strings.Split(out, "\x00") {
 		if name, ok := strings.CutPrefix(entry, "!! "); ok {
 			ignored = append(ignored, name)
+			// git may name a whole directory, such as a nested repository: name
+			// what is in it too, so that the digest covers that.
+			if strings.HasSuffix(name, "/") {
+				below, err := filesBelow(dir, name)
+				if err != nil {
+					return nil, "", fmt.Errorf("worktree %q: list ignored directory %q: %w", dir, name, err)
+				}
+				ignored = append(ignored, below...)
+			}
 		} else if entry != "" && !(gone && strings.HasPrefix(entry, "A  ")) {
 			return nil, "", fmt.Errorf("worktree %q has changes or untracked files: %q", dir, entry)
 		}
@@ -348,25 +371,79 @@ func (c Cleanup) unchanged(ctx context.Context, dir string, gone bool) ([]string
 	if !gone {
 		return ignored, "", nil
 	}
-	at, err := c.holding(ctx, dir, off)
+	at, err := c.holding(ctx, dir, off, index)
 	if err != nil {
 		return nil, "", fmt.Errorf("worktree %q: its branch is gone, and its index cannot be shown to hold a commit of the pull request, whose head is %s (`git fetch origin` if the checkout lacks it): %w", dir, c.Head, err)
 	}
 	return ignored, at, nil
 }
 
+// filesBelow lists what is not a directory below name, a directory of root,
+// without following symbolic links. The paths are relative to root.
+func filesBelow(root, name string) ([]string, error) {
+	var list []string
+	err := filepath.WalkDir(filepath.Join(root, name), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		list = append(list, filepath.ToSlash(rel))
+		return err
+	})
+	return list, err
+}
+
+// treeName is the name git gives the tree that holds index, whose paths are in
+// the index's order, which is also a tree's. It is worked out here because
+// `git write-tree` writes objects and the index. newHash is the repository's.
+func treeName(index []file, newHash func() hash.Hash) (string, error) {
+	var body []byte
+	for i := 0; i < len(index); i++ {
+		name, _, isDir := strings.Cut(index[i].path, "/")
+		mode, sha := index[i].mode, index[i].sha
+		if isDir {
+			var below []file
+			for ; i < len(index); i++ {
+				rest, ok := strings.CutPrefix(index[i].path, name+"/")
+				if !ok {
+					break
+				}
+				below = append(below, file{index[i].entry, rest})
+			}
+			i--
+			sub, err := treeName(below, newHash)
+			if err != nil {
+				return "", err
+			}
+			mode, sha = "40000", sub
+		}
+		raw, err := hex.DecodeString(sha)
+		if err != nil {
+			return "", fmt.Errorf("object name %q: %w", sha, err)
+		}
+		body = append(body, mode+" "+name+"\x00"...)
+		body = append(body, raw...)
+	}
+	h := newHash()
+	fmt.Fprintf(h, "tree %d\x00", len(body))
+	h.Write(body)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // historyLimit bounds the list of the commits of a pull request's history.
 const historyLimit = 64 << 20
 
 // holding is the newest commit, of the merged head and its ancestors, whose tree
-// is that of the index of the worktree at dir.
-func (c Cleanup) holding(ctx context.Context, dir string, off [][2]string) (string, error) {
-	// This writes no new object if there is such a commit.
-	tree, err := wholeOutput(ctx, dir, off, "write-tree")
+// holds what index, that of the worktree at dir, holds.
+func (c Cleanup) holding(ctx context.Context, dir string, off [][2]string, index []file) (string, error) {
+	newHash := sha1.New
+	if len(c.Head) == 2*sha256.Size {
+		newHash = sha256.New
+	}
+	tree, err := treeName(index, newHash)
 	if err != nil {
 		return "", err
 	}
-	tree = strings.TrimSpace(tree)
 	// A signature is not shown, as that runs a program of the configuration.
 	res, err := runGitLimit(ctx, dir, off, historyLimit, "log", "--no-show-signature", "--no-decorate", "--format=%T %H", c.Head, "--")
 	if err := complete(res, err); err != nil {
