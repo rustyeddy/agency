@@ -23,7 +23,7 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
-| `internal/develop/` | Takes an approved plan to a reviewed commit on a new branch: coder, commit, checks and review in a git worktree. Its progress is journaled, so an unfinished run can be resumed or abandoned. It never pushes or merges. [`agency develop`](docs/develop.md) runs it. |
+| `internal/develop/` | Takes an approved plan to a reviewed commit on a new branch: coder, commit, checks and review in a git worktree. Its progress is journaled, so an unfinished run can be resumed or abandoned. It never pushes or merges, and deletes only a merged run's worktrees and branches, on request. [`agency develop`](docs/develop.md) runs it. |
 | `internal/publish/` | What publishing an approved run puts on GitHub: the evidence it needs, the scan, title, body and digest. It sends nothing itself; `agency develop publish --approve` does, through `internal/repo`. |
 | `internal/strictjson/` | The duplicate-key check for JSON that must not be read two ways. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
@@ -45,6 +45,7 @@ build/agency run --workflow review --objective "Review the release notes" --jour
 build/agency serve --listen 127.0.0.1:8090
 build/agency resolve example 72   # needs a repository map, see below
 build/agency develop start example 72 --plan plan.md --check-image IMAGE   # preview; see docs/develop.md
+build/agency develop cleanup RUN_ID   # preview removing a merged run's worktrees and branches
 build/agency version
 ```
 
