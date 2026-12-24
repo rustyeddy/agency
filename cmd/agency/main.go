@@ -252,7 +252,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	}
 	serveCmd.Flags().StringVar(&address, "listen", "127.0.0.1:8090", "HTTP listen address")
 
-	root.AddCommand(validate, plan, run, serveCmd, newMetricsCommand(stdout), newResolveCommand(stdout))
+	root.AddCommand(validate, plan, run, serveCmd, newMetricsCommand(stdout), newResolveCommand(stdout), newDevelopCommand(stdout, stderr))
 	version.Add(root)
 	return root
 }

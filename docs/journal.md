@@ -203,8 +203,8 @@ revision, and old revisions are never rewritten.
 - `delivery`, ID `develop-issue-<n>-<12 hex of the plan digest>-<16 random
   hex>`: the progress of one run of `develop.Deliver`, one record per run. Each
   change of state is a new revision holding the **whole** state, so the latest
-  revision is all that `Resume`, `Abandon` and `Load` read. See below. No
-  `agency` command writes or reads it yet.
+  revision is all that `Resume`, `Abandon` and `Load` read. See below.
+  [`agency develop`](develop.md) writes and reads it.
 
 Records of other kinds are unchanged, and journals written before `tool_call`
 existed remain readable.

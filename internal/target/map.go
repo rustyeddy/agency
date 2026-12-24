@@ -197,6 +197,16 @@ func (m Map) Lookup(shortcut string) (Repo, error) {
 	return Repo{}, fmt.Errorf("unknown repository shortcut %q in %s; known: %s", shortcut, m.Path, strings.Join(known, ", "))
 }
 
+// LookupGitHub finds a repository by its OWNER/NAME, in any case.
+func (m Map) LookupGitHub(name string) (Repo, error) {
+	for _, r := range m.Repos {
+		if strings.EqualFold(r.GitHub, name) {
+			return r, nil
+		}
+	}
+	return Repo{}, fmt.Errorf("%s is not in the repository map %s", name, m.Path)
+}
+
 func expandHome(p, home string) string {
 	if home != "" && (p == "~" || strings.HasPrefix(p, "~/")) {
 		// Not filepath.Join, which would clean away a "..": see decodeRepo.

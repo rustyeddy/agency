@@ -42,10 +42,10 @@ import (
 
 // Plan is the work to be approved and then implemented.
 type Plan struct {
-	Repo  string // OWNER/NAME.
-	Issue int
-	Base  string // Full 40-hex commit SHA, lowercase.
-	Body  string // The plan text.
+	Repo  string `json:"repo"` // OWNER/NAME.
+	Issue int    `json:"issue"`
+	Base  string `json:"base"` // Full 40-hex commit SHA, lowercase.
+	Body  string `json:"body"` // The plan text.
 }
 
 // Digest is the lowercase hex SHA-256 of the plan's four fields, each written

@@ -19,15 +19,15 @@ Workflows can live in other repositories: pass their file with `--config`.
 
 | Path | Contents |
 | --- | --- |
-| `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `version`. |
+| `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. |
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
-| `internal/develop/` | Takes an approved plan to a reviewed commit on a new branch: coder, commit, checks and review in a git worktree. Its progress is journaled, so an interrupted run can be resumed or abandoned. It never pushes or merges, and no `agency` command uses it yet. |
+| `internal/develop/` | Takes an approved plan to a reviewed commit on a new branch: coder, commit, checks and review in a git worktree. Its progress is journaled, so an interrupted run can be resumed or abandoned. It never pushes or merges. [`agency develop`](docs/develop.md) runs it. |
 | `internal/strictjson/` | The duplicate-key check for JSON that must not be read two ways. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
-| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md), [plan and review](docs/sdlc.md) and the proposed [workflow state machine](docs/workflow-state-machine.md). |
+| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md), [plan and review](docs/sdlc.md), [develop](docs/develop.md) and the proposed [workflow state machine](docs/workflow-state-machine.md). |
 | `skills/` | Markdown skill files for software development, content and web graphics. Not part of the Go module. |
 | `launcher/` | The runtime-agnostic SDLC pipeline scripts and their tests. Not part of the Go module. |
 
@@ -43,6 +43,7 @@ build/agency plan --workflow review
 build/agency run --workflow review --objective "Review the release notes" --journal /tmp/agency-journal
 build/agency serve --listen 127.0.0.1:8090
 build/agency resolve example 72   # needs a repository map, see below
+build/agency develop start example 72 --plan plan.md --check-image IMAGE   # preview; see docs/develop.md
 build/agency version
 ```
 
@@ -58,6 +59,11 @@ shortcut from the operator's [repository map](launcher/README.md#repository-map)
 (`example 72`, `example pr 72`) or an exact GitHub URL. It is read-only. The
 checkout's only `origin` must be an HTTPS or SSH URL of that repository, and its
 path in the map must not contain `..`.
+
+`develop` takes a plan you approved for an issue to a reviewed commit on a new
+local branch: `start`, `resume`, `abandon`, `show` and `list`. It calls models
+and writes to your checkout's repository (a branch and a worktree), and never
+pushes or merges. See [docs/develop.md](docs/develop.md).
 
 ### OpenRouter
 

@@ -211,9 +211,14 @@ func Load(j journal.Journal, runID string) (Report, error) {
 	return loaded(runID, s), nil
 }
 
+// Runs lists the IDs of the runs recorded in j, whether or not Load can read
+// them.
+func Runs(j journal.Journal) ([]string, error) { return j.List(recordKind) }
+
 // loaded is the report of a recorded state.
 func loaded(runID string, s runState) Report {
 	d := s.restore()
+	d.describe()
 	r := d.report
 	r.RunID, r.Outcome, r.Reason = runID, s.Outcome, s.Reason
 	if s.Outcome == "" {

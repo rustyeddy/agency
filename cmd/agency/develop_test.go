@@ -1,0 +1,389 @@
+//go:build unix
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rustyeddy/agency/internal/develop"
+	"github.com/rustyeddy/agency/internal/journal"
+	"github.com/rustyeddy/agency/internal/llm"
+)
+
+// devRig is a checkout of acme/tiny, a fake GitHub, a plan and fake models.
+type devRig struct {
+	t                             *testing.T
+	checkout, state, gh, plan, mp string
+	coder                         func(context.Context, string) error
+	approve                       string // The digest a refusal case approves.
+}
+
+func newDevRig(t *testing.T) *devRig {
+	t.Helper()
+	r := &devRig{t: t, checkout: tinyRepo(t), state: filepath.Join(t.TempDir(), "state"), gh: t.TempDir()}
+	bin := t.TempDir()
+	r.plan, r.mp = filepath.Join(t.TempDir(), "plan.md"), filepath.Join(t.TempDir(), "repos.json")
+	r.git("remote", "set-url", "origin", "https://github.com/acme/tiny.git")
+	r.write(r.plan, "Add a summary.\n")
+	r.repoMap(`,"trust_host_checks":true`)
+	r.issue("")
+	r.write(filepath.Join(r.gh, "repo"), `{"default_branch":"main"}`)
+	r.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["true"]}`)
+	script := `#!/bin/sh
+case "$4" in
+*/issues/*) exec cat '` + r.gh + `/issue' ;;
+*/git/ref/*) exec cat '` + r.gh + `/ref' ;;
+*) exec cat '` + r.gh + `/repo' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AGENCY_REPOS", r.mp)
+	t.Setenv("XDG_STATE_HOME", r.state)
+
+	r.coder = func(_ context.Context, dir string) error {
+		return os.WriteFile(filepath.Join(dir, "summary.txt"), []byte("one\n"), 0o644)
+	}
+	old := newAgents
+	t.Cleanup(func() { newAgents = old })
+	newAgents = func(string, string) (develop.Coder, develop.Reviewer) {
+		return develop.FakeCoder{Func: func(ctx context.Context, dir string, _ develop.Task) (develop.Result, error) {
+				return develop.Result{Summary: "done \u009b2J\u202e", Billing: llm.BillingPlan}, r.coder(ctx, dir)
+			}}, develop.FakeReviewer{Func: func(_ context.Context, in develop.ReviewInput) (develop.ReviewResult, error) {
+				return develop.ReviewResult{Billing: llm.BillingPlan,
+					Answer: `{"verdict":"APPROVE","commit":"` + in.Commit + `","findings":[]}`}, nil
+			}}
+	}
+	return r
+}
+
+func (r *devRig) write(path, text string) {
+	r.t.Helper()
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *devRig) git(args ...string) string {
+	r.t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = r.checkout
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		r.t.Fatalf("%v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// commit adds a file to main, here and on the fake GitHub.
+func (r *devRig) commit(name, text string) string {
+	r.t.Helper()
+	r.write(filepath.Join(r.checkout, name), text)
+	r.git("add", "-A")
+	r.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", name)
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	sha := r.git("rev-parse", "HEAD")
+	r.remote(sha)
+	return sha
+}
+
+func (r *devRig) remote(sha string) {
+	r.write(filepath.Join(r.gh, "ref"), `{"ref":"refs/heads/main","object":{"sha":"`+sha+`"}}`)
+}
+
+// issue sets what GitHub says of number 7; extra is more of the record.
+func (r *devRig) issue(extra string) {
+	path := "issues"
+	if strings.Contains(extra, "pull_request") {
+		path = "pull"
+	}
+	r.write(filepath.Join(r.gh, "issue"), `{"number":7,"state":"open","title":"Sum\u202eup","html_url":"https://github.com/acme/tiny/`+path+`/7"`+extra+`}`)
+}
+
+func (r *devRig) repoMap(extra string) {
+	r.write(r.mp, `{"version":1,"repos":[{"shortcut":"tiny","github":"acme/tiny","checkout":"`+r.checkout+`"`+extra+`}]}`)
+}
+
+func (r *devRig) start(args ...string) (string, error) {
+	r.t.Helper()
+	return runCLI(r.t, append([]string{"develop", "start", "tiny", "7", "--plan", r.plan}, args...)...)
+}
+
+// digest previews the plan with host checks and returns what to approve.
+func (r *devRig) digest() string {
+	r.t.Helper()
+	out, err := r.start("--host-checks")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	_, d, ok := strings.Cut(out, "--approve ")
+	if !ok {
+		r.t.Fatalf("no digest:\n%s", out)
+	}
+	return strings.TrimSpace(d)
+}
+
+func (r *devRig) nothingWritten() {
+	r.t.Helper()
+	if _, err := os.Lstat(r.state); !errors.Is(err, os.ErrNotExist) {
+		r.t.Errorf("the state directory exists: %v", err)
+	}
+	if got := r.git("for-each-ref", "--format=%(refname)", "refs/heads"); got != "refs/heads/main" {
+		r.t.Errorf("branches: %s", got)
+	}
+}
+
+type devReport struct {
+	RunID      string `json:"run_id"`
+	Outcome    string
+	Plan       develop.Plan
+	HostChecks bool `json:"host_checks"`
+	Worktree   develop.Worktree
+	Sessions   []develop.Session
+}
+
+func decodeReport(t *testing.T, out string) devReport {
+	t.Helper()
+	var r devReport
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return r
+}
+
+func TestDevelopPreviewAndStart(t *testing.T) {
+	r := newDevRig(t)
+	r.write(r.plan, "Add a summary.\n----- end of plan -----\n")
+	out, err := r.start("--host-checks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := r.git("rev-parse", "HEAD")
+	for _, want := range []string{"Repository: acme/tiny", `#7 "Sum\u202eup"`, "https://github.com/acme/tiny/issues/7",
+		"main at " + base, `"true"`, "NO isolation", "6 model calls, 2h0m0s",
+		"| Add a summary.\n| ----- end of plan -----\n----- end of plan -----\n", "--approve "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the preview lacks %q:\n%s", want, out)
+		}
+	}
+	r.nothingWritten()
+
+	digest := r.digest()
+	var stdout, stderr bytes.Buffer
+	err = execute(context.Background(), []string{"develop", "start", "tiny 7", "--plan", r.plan, "--host-checks", "--approve", digest}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, stdout.String())
+	}
+	got := decodeReport(t, stdout.String())
+	if got.Outcome != "approved" || !got.HostChecks || got.Plan.Base != base || got.Plan.Issue != 7 {
+		t.Fatalf("%s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), got.Worktree.Path) || !strings.Contains(stderr.String(), "agency develop list") {
+		t.Errorf("stderr: %s", stderr.String())
+	}
+	// Nothing a terminal would act on.
+	if strings.ContainsAny(stdout.String(), "\u009b\u202e") || !strings.Contains(stdout.String(), `done \u009b2J\u202e`) ||
+		!strings.Contains(stdout.String(), `"cost_usd": null`) {
+		t.Errorf("%s", stdout.String())
+	}
+	home := filepath.Join(r.state, "agency")
+	if filepath.Dir(got.Worktree.Path) != filepath.Join(home, "worktrees") || !strings.HasPrefix(filepath.Base(got.Worktree.Path), "tiny-7-") {
+		t.Errorf("worktree %s", got.Worktree.Path)
+	}
+	for _, dir := range []string{home, filepath.Join(home, "journal"), filepath.Join(home, "worktrees")} {
+		if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Errorf("%s: %v %v", dir, fi, err)
+		}
+	}
+
+	out, err = runCLI(t, "develop", "show", got.RunID)
+	if err != nil || decodeReport(t, out).Outcome != "approved" {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+	// A broken record does not hide the others.
+	j, err := journal.Open(filepath.Join(home, "journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Append(journal.Record{ID: "broken", Kind: "delivery", Revision: 1, RevisionID: "broken@1",
+		SchemaVersion: journal.SchemaVersion, CreatedAt: time.Now(), Payload: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, "develop", "list")
+	var runs []map[string]any
+	if err != nil || json.Unmarshal([]byte(out), &runs) != nil || len(runs) != 2 {
+		t.Fatalf("list: %v\n%s", err, out)
+	}
+	if runs[0]["run_id"] != "broken" || runs[0]["error"] == nil || runs[1]["run_id"] != got.RunID ||
+		runs[1]["outcome"] != "approved" || runs[1]["repo"] != "acme/tiny" || runs[1]["worktree"] != got.Worktree.Path || runs[1]["worktree_exists"] != true {
+		t.Errorf("list: %s", out)
+	}
+	for _, args := range [][]string{{"show", "nope"}, {"resume", "nope"}, {"abandon", "nope"}} {
+		if out, err := runCLI(t, append([]string{"develop"}, args...)...); err == nil || !strings.Contains(err.Error(), "nope") || out != "" {
+			t.Errorf("%v: %v %s", args, err, out)
+		}
+	}
+	for _, args := range [][]string{{"resume", got.RunID}, {"abandon", got.RunID}} {
+		if out, err := runCLI(t, append([]string{"develop"}, args...)...); err == nil || !strings.Contains(err.Error(), "final") || out != "" {
+			t.Errorf("%v: %v %s", args, err, out)
+		}
+	}
+}
+
+func TestDevelopStartRefuses(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup func(r *devRig)
+		args  []string
+		want  string
+	}{
+		"changed plan": {func(r *devRig) {
+			d := r.digest()
+			r.write(r.plan, "Add something else.\n")
+			r.approve = d
+		}, []string{"--host-checks"}, "review it again without --approve"},
+		"moved base": {func(r *devRig) {
+			d := r.digest()
+			r.commit("other.txt", "x")
+			r.approve = d
+		}, []string{"--host-checks"}, "review it again without --approve"},
+		"stale origin": {func(r *devRig) { r.remote(strings.Repeat("a", 40)) }, []string{"--host-checks"}, "git fetch origin"},
+		"pull request": {func(r *devRig) { r.issue(`,"pull_request":{}`) }, []string{"--host-checks"}, "pull request"},
+		"no trust":     {func(r *devRig) { r.repoMap("") }, []string{"--host-checks"}, "trust_host_checks"},
+		"trust alone":  {func(*devRig) {}, nil, "--check-image IMAGE"},
+		"both places":  {func(*devRig) {}, []string{"--host-checks", "--check-image", "x"}, "exclusive"},
+		"negative":     {func(*devRig) {}, []string{"--host-checks", "--max-calls", "-1"}, "negative"},
+		"hidden character": {func(r *devRig) { r.write(r.plan, "ok\nsee\u200bthis\n") },
+			[]string{"--host-checks"}, "line 2 holds the hidden character U+200B"},
+		"control character": {func(r *devRig) { r.write(r.plan, "ok\r\n") }, []string{"--host-checks"}, "U+000D"},
+		"blank plan":        {func(r *devRig) { r.write(r.plan, " \n") }, []string{"--host-checks"}, "blank"},
+		"large plan":        {func(r *devRig) { r.write(r.plan, strings.Repeat("a", maxPlanBytes+1)) }, []string{"--host-checks"}, "larger"},
+		"not UTF-8":         {func(r *devRig) { r.write(r.plan, "\xff") }, []string{"--host-checks"}, "UTF-8"},
+		"plan is a dir":     {func(r *devRig) { r.plan = r.gh }, []string{"--host-checks"}, "regular file"},
+		"shell check": {func(r *devRig) {
+			r.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["make a && make b"]}`)
+		}, []string{"--host-checks"}, "needs a shell"},
+		"no checks": {func(r *devRig) {
+			r.commit(".agency.json", `{"version":1,"default_branch":"main"}`)
+			// The working tree does not count.
+			r.write(filepath.Join(r.checkout, "Makefile"), "check:\n")
+		}, []string{"--host-checks"}, "names no checks"},
+		"journal inside": {func(r *devRig) {
+			r.approve = r.digest()
+		}, []string{"--host-checks", "--journal", "INSIDE"}, "inside the target repository"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newDevRig(t)
+			c.setup(r)
+			args := slices.Clone(c.args)
+			if i := slices.Index(args, "INSIDE"); i >= 0 {
+				args[i] = filepath.Join(r.checkout, "journal")
+			}
+			if r.approve != "" {
+				args = append(args, "--approve", r.approve)
+			}
+			out, err := r.start(args...)
+			if err == nil || !strings.Contains(err.Error(), c.want) || out != "" {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			r.nothingWritten()
+			if _, err := os.Lstat(filepath.Join(r.checkout, "journal")); err == nil {
+				t.Error("a journal was made in the checkout")
+			}
+		})
+	}
+}
+
+func TestDevelopMakefileCheck(t *testing.T) {
+	r := newDevRig(t)
+	r.commit(".agency.json", `{"version":1,"default_branch":"main"}`)
+	r.commit("Makefile", "check: test\ntest:\n\ttrue\n")
+	out, err := r.start("--check-image", "localhost/checks")
+	if err != nil || !strings.Contains(out, "from Makefile") || !strings.Contains(out, `"make check"`) || !strings.Contains(out, `"localhost/checks"`) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	r.repoMap(`,"container":"localhost/mapped"`)
+	if out, err := r.start(); err != nil || !strings.Contains(out, `"localhost/mapped"`) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	r.nothingWritten()
+}
+
+func TestDevelopResumeAndAbandon(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	interrupted := func() devReport {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		work := r.coder
+		defer func() { r.coder = work }()
+		r.coder = func(context.Context, string) error { cancel(); return context.Canceled }
+		var stdout, stderr bytes.Buffer
+		err := execute(ctx, []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest}, &stdout, &stderr)
+		got := decodeReport(t, stdout.String())
+		if !errors.Is(err, context.Canceled) || got.Outcome != "interrupted" {
+			t.Fatalf("%v\n%s", err, stdout.String())
+		}
+		return got
+	}
+	first := interrupted()
+
+	r.repoMap("")
+	if _, err := runCLI(t, "develop", "resume", first.RunID); err == nil || !strings.Contains(err.Error(), "trust_host_checks") {
+		t.Fatalf("resume without trust: %v", err)
+	}
+	r.repoMap(`,"trust_host_checks":true`)
+	out, err := runCLI(t, "develop", "resume", first.RunID)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := decodeReport(t, out); got.Outcome != "approved" || len(got.Sessions) != 2 || got.Worktree.Path == first.Worktree.Path {
+		t.Fatalf("%s", out)
+	}
+
+	// The same plan has the same branch, so take another one.
+	r.write(r.plan, "Add another summary.\n")
+	digest = r.digest()
+	second := interrupted()
+	out, err = runCLI(t, "develop", "abandon", second.RunID)
+	if err != nil || decodeReport(t, out).Outcome != "abandoned" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := os.Stat(second.Worktree.Path); err != nil {
+		t.Errorf("abandon deleted the worktree: %v", err)
+	}
+}
+
+func TestDevelopWithoutAJournal(t *testing.T) {
+	r := newDevRig(t)
+	if out, err := runCLI(t, "develop", "list"); err != nil || out != "[]\n" {
+		t.Fatalf("%q %v", out, err)
+	}
+	missing := filepath.Join(t.TempDir(), "none")
+	for _, args := range [][]string{{"list"}, {"show", "x"}, {"resume", "x"}, {"abandon", "x"}} {
+		for _, dir := range [][]string{nil, {"--journal", missing}} {
+			if dir == nil && args[0] == "list" {
+				continue
+			}
+			if _, err := runCLI(t, append(append([]string{"develop"}, args...), dir...)...); err == nil {
+				t.Errorf("%v %v: accepted", args, dir)
+			}
+		}
+	}
+	r.nothingWritten()
+	if _, err := os.Lstat(missing); err == nil {
+		t.Error("a journal was made")
+	}
+}

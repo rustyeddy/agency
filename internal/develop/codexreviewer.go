@@ -70,19 +70,37 @@ func (c CodexReviewer) Review(ctx context.Context, in ReviewInput) (ReviewResult
 	return out, nil
 }
 
+// reviewedCheck is a CheckResult as the reviewer is sent it: with the field
+// names of the Go type, whatever the tags of CheckResult say.
+type reviewedCheck struct {
+	Argv       []string
+	ExitCode   int
+	Commit     string
+	StdoutTail string
+	StderrTail string
+	Err        string
+}
+
 // reviewRequest is what the CLI reads on standard input. The diff comes last,
 // and everything else that is data is JSON on one line, so that none of it can
 // start a line of its own.
 func reviewRequest(in ReviewInput) (llm.Request, error) {
+	var checks []reviewedCheck
+	if in.Checks != nil {
+		checks = []reviewedCheck{}
+	}
+	for _, c := range in.Checks {
+		checks = append(checks, reviewedCheck(c))
+	}
 	data, err := json.Marshal(struct {
 		Repo             string
 		Issue            int
 		Plan             string
 		Base             string
 		Commit           string
-		Checks           []CheckResult
+		Checks           []reviewedCheck
 		PreviousFindings []Finding
-	}{in.Plan.Repo, in.Plan.Issue, in.Plan.Body, in.Base, in.Commit, in.Checks, in.Previous})
+	}{in.Plan.Repo, in.Plan.Issue, in.Plan.Body, in.Base, in.Commit, checks, in.Previous})
 	if err != nil {
 		return llm.Request{}, fmt.Errorf("encode the review input: %w", err)
 	}

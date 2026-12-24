@@ -17,9 +17,10 @@ import (
 const (
 	// maxFixRounds is how many times failed checks or blocking findings, taken
 	// together, go back to the coder.
-	maxFixRounds    = 2
-	defaultMaxCalls = 6 // Coder and reviewer calls of every round.
-	defaultRunTime  = 2 * time.Hour
+	maxFixRounds = 2
+	// DefaultMaxCalls and DefaultTimeout are the limits of a run that names none.
+	DefaultMaxCalls = 6             // Coder and reviewer calls of every round.
+	DefaultTimeout  = 2 * time.Hour // Of the whole run.
 )
 
 // Outcome is how a delivery ended.
@@ -63,29 +64,29 @@ type DeliverOptions struct {
 
 // Call is one model call that was made.
 type Call struct {
-	Role    string // "coder" or "reviewer".
-	Billing string // llm.BillingPlan, or anything else for metered or unconfirmed.
-	CostUSD *float64
+	Role    string   `json:"role"`    // "coder" or "reviewer".
+	Billing string   `json:"billing"` // llm.BillingPlan, or anything else for metered or unconfirmed.
+	CostUSD *float64 `json:"cost_usd"`
 }
 
 // Round is what one round of a delivery did. Fields of steps it did not reach
 // are empty.
 type Round struct {
-	Summary string // The coder's.
-	Commit  string
-	Checks  []CheckResult
-	Verdict *Verdict
+	Summary string        `json:"summary"` // The coder's.
+	Commit  string        `json:"commit"`
+	Checks  []CheckResult `json:"checks"`
+	Verdict *Verdict      `json:"verdict"`
 }
 
 // Session is one worktree of a run: Deliver makes the first, each Resume one
 // more.
 type Session struct {
-	Path   string
-	Branch string
-	Start  string // The commit it was checked out at.
+	Path   string `json:"path"`
+	Branch string `json:"branch"`
+	Start  string `json:"start"` // The commit it was checked out at.
 	// Exists is whether something is at Path now. Only Load and Abandon fill it
 	// in. A session's worktree may never have been made.
-	Exists bool
+	Exists bool `json:"exists"`
 }
 
 // Report is what a delivery did, whether or not it succeeded.
@@ -93,20 +94,35 @@ type Report struct {
 	// RunID names the run that was attempted; empty if it was refused before it
 	// was named. If the first record could not be written, the journal may not
 	// have it.
-	RunID      string
-	Sessions   []Session
-	Outcome    Outcome
-	Reason     string // Empty when approved.
-	Worktree   Worktree
-	PlanDigest string
+	RunID string `json:"run_id"`
+	// Plan is what was approved.
+	Plan Plan `json:"plan"`
+	// HostChecks is whether the checks run on the host; otherwise they run in
+	// CheckImage.
+	HostChecks bool      `json:"host_checks"`
+	CheckImage string    `json:"check_image"`
+	Sessions   []Session `json:"sessions"`
+	Outcome    Outcome   `json:"outcome"`
+	Reason     string    `json:"reason"` // Empty when approved.
+	Worktree   Worktree  `json:"worktree"`
+	PlanDigest string    `json:"plan_digest"`
 	// Commit is set only when approved: the commit that passed the checks and was
 	// reviewed, and HEAD of the worktree when Deliver returned.
-	Commit string
-	Rounds []Round
-	Calls  []Call
+	Commit string  `json:"commit"`
+	Rounds []Round `json:"rounds"`
+	Calls  []Call  `json:"calls"`
 	// MeteredUSD is the total reported cost of the metered calls. Nil means it is
 	// unknown, because one of them reported none; it is not zero.
-	MeteredUSD *float64
+	MeteredUSD *float64 `json:"metered_usd"`
+}
+
+// describe fills in what the run was asked to do.
+func (d *delivery) describe() {
+	o := d.opts.CheckOptions
+	d.report.Plan, d.report.HostChecks, d.report.CheckImage = d.plan, o.Host, o.Image
+	if o.Host {
+		d.report.CheckImage = "" // Not used.
+	}
 }
 
 var (
@@ -160,10 +176,10 @@ var (
 func Deliver(ctx context.Context, checkout string, plan Plan, approval Approval, coder Coder, reviewer Reviewer, opts DeliverOptions) (Report, error) {
 	d := &delivery{plan: plan, approval: approval, coder: coder, reviewer: reviewer, opts: opts, began: time.Now()}
 	if d.opts.Timeout == 0 {
-		d.opts.Timeout = defaultRunTime
+		d.opts.Timeout = DefaultTimeout
 	}
 	if d.opts.MaxCalls == 0 {
-		d.opts.MaxCalls = defaultMaxCalls
+		d.opts.MaxCalls = DefaultMaxCalls
 	}
 	return d.drive(ctx, "deliver", checkout, func(ctx context.Context) error {
 		return d.begin(ctx, checkout)
@@ -192,6 +208,10 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 		}
 	}
 	r := &d.report
+	// A run that was refused before it was named has nothing to describe.
+	if r.RunID != "" {
+		d.describe()
+	}
 	r.MeteredUSD = metered(r.Calls)
 	for _, s := range d.sessions {
 		r.Sessions = append(r.Sessions, Session{Path: s.Path, Branch: s.Branch, Start: s.Start})
