@@ -148,6 +148,66 @@ func TestDecodeSettingsIsStrict(t *testing.T) {
 	}
 }
 
+func TestDecodeSettingsRefusesWhatCouldBeReadTwoWays(t *testing.T) {
+	// with is a valid file but for the extra members.
+	with := func(members string) string {
+		return `{"version":1,"default_branch":"main",` + members + `}`
+	}
+	for name, c := range map[string]struct {
+		in   string
+		want string // A part of the error, beside the file name.
+	}{
+		"version twice":             {with(`"version":1`), "twice"},
+		"default_branch twice":      {with(`"default_branch":"main"`), "twice"},
+		"instructions twice":        {with(`"instructions":[],"instructions":[]`), "twice"},
+		"checks twice":              {with(`"checks":[],"checks":[]`), "twice"},
+		"format twice":              {with(`"format":[],"format":[]`), "twice"},
+		"version in two cases":      {with(`"Version":1`), "twice"},
+		"branch in two cases":       {with(`"Default_Branch":"main"`), "twice"},
+		"instructions in two cases": {with(`"instructions":[],"Instructions":[]`), "twice"},
+		"checks in two cases":       {with(`"checks":[],"CHECKS":[]`), "twice"},
+		"format in two cases":       {with(`"format":[],"Format":[]`), "twice"},
+		"Version":                   {`{"Version":1,"default_branch":"main"}`, `"Version"`},
+		"Default_branch":            {`{"version":1,"Default_branch":"main"}`, `"Default_branch"`},
+		"Instructions":              {with(`"Instructions":[]`), `"Instructions"`},
+		"Checks":                    {with(`"Checks":[]`), `"Checks"`},
+		"Format":                    {with(`"Format":[]`), `"Format"`},
+		"null instructions":         {with(`"instructions":null`), "instructions"},
+		"null checks":               {with(`"checks": null `), "checks"},
+		"null format":               {with(`"format":null`), "format"},
+		"bytes in default_branch":   {"{\"version\":1,\"default_branch\":\"ma\xffin\"}", "UTF-8"},
+		"bytes in instructions":     {with("\"instructions\":[\"a\xff\"]"), "UTF-8"},
+		"bytes in checks":           {with("\"checks\":[\"a\xff\"]"), "UTF-8"},
+		"bytes in format":           {with("\"format\":[\"a\xff\"]"), "UTF-8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeSettings([]byte(c.in))
+			if err == nil || !strings.HasPrefix(err.Error(), SettingsFile+": ") || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestDecodeSettingsAccepts(t *testing.T) {
+	root, err := os.ReadFile("../../.agency.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, in := range map[string]string{
+		"every field":     `{"version":1,"default_branch":"main","instructions":["a.md"],"checks":["make test"],"format":["make fmt"]}`,
+		"required only":   `{"version":1,"default_branch":"main"}`,
+		"empty lists":     `{"version":1,"default_branch":"main","instructions":[],"checks":[],"format":[]}`,
+		"repository root": string(root),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := DecodeSettings([]byte(in)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSettingsAndInstructionsComeFromTheBaseCommitNotTheWorkingTree(t *testing.T) {
 	for _, lang := range []string{"go", "python"} {
 		t.Run(lang, func(t *testing.T) {

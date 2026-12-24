@@ -62,6 +62,20 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(LaunchError, 'format'):
                 d.decode_settings(settings(format=value))
 
+    def test_command_limit_is_in_bytes(self):
+        for field in ('checks', 'format'):
+            with self.subTest(field=field):
+                self.assertEqual(d.decode_settings(settings(**{field: ['x' * 256]}))[field], ['x' * 256])
+                with self.assertRaisesRegex(LaunchError, f'{field}: .*too long'):
+                    d.decode_settings(settings(**{field: ['é' * 129]}))  # 129 characters, 258 bytes.
+
+    def test_a_lone_surrogate_raises_nothing_but_launch_error(self):
+        for field in ('checks', 'format'):
+            with self.subTest(field=field):
+                d.decode_settings(settings(**{field: ['\ud800']}))  # Short enough: must not raise.
+                with self.assertRaisesRegex(LaunchError, 'too long'):
+                    d.decode_settings(settings(**{field: ['\ud800' * 86]}))  # 258 bytes.
+
 
 class CheckDiscoveryTests(unittest.TestCase):
     def setUp(self):
@@ -98,6 +112,14 @@ class CheckDiscoveryTests(unittest.TestCase):
             with self.subTest(files=sorted(files)):
                 with self.assertRaisesRegex(LaunchError, r'names no checks.*"checks" list.*No worktree created'):
                     self.checks(files)
+
+    def test_settings_that_are_not_utf8_are_refused_by_name(self):
+        repo, _ = repo_with(self.root / 'repo', {'README.md': 'x\n'})
+        (repo / '.agency.json').write_bytes(b'{"version":1,"default_branch":"main","checks":["a\xff"]}')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-q', '-m', 'bytes')
+        with self.assertRaisesRegex(LaunchError, r'\.agency\.json.*not valid UTF-8'):
+            d.repository_checks(['git', '-C', str(repo)], git(repo, 'rev-parse', 'HEAD'))
 
     def test_symlinked_settings_are_never_followed(self):
         repo, _ = repo_with(self.root / 'repo', {'real.json': settings(checks=['true'])})
