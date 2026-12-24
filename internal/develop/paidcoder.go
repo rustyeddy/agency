@@ -66,6 +66,9 @@ func (c *OpenRouterCoder) prepare(ctx context.Context) (paidBox, error) {
 	if b.getenv == nil {
 		b.getenv = os.Getenv
 	}
+	if err := CheckKey(b.getenv(c.KeyEnv)); err != nil {
+		return b, err
+	}
 	name := c.Path
 	if name == "" {
 		name = "claude"

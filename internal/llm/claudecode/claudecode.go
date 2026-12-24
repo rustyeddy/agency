@@ -830,7 +830,7 @@ func (a *Agent) charge(ev events) *float64 {
 		// empty modelUsage and the HTTP status. A timeout or a server's error does
 		// not show that nothing was charged.
 		refused := ev.apiStatus >= 400 && ev.apiStatus < 500 && ev.apiStatus != 408
-		if ev.isError && *total == 0 && models != nil && refused {
+		if ev.saysError && *total == 0 && models != nil && refused {
 			return total
 		}
 		return nil
@@ -928,7 +928,8 @@ type events struct {
 	// These are the result event's; only the paid mode reads them.
 	subtype    string
 	modelUsage json.RawMessage
-	apiStatus  int // The HTTP status of an API error; 0 if there is none.
+	saysError  bool // is_error itself; isError is also set by the subtype.
+	apiStatus  int  // The HTTP status of an API error; 0 if there is none.
 }
 
 // rateLimitInfo is a rate_limit_event's rate_limit_info, as observed on a real
@@ -1101,7 +1102,7 @@ func parseStream(r io.Reader) events {
 				ev.badResult = err
 			}
 			ev.resultSeen, ev.isError = true, e.IsError || e.Subtype != "success"
-			ev.subtype, ev.modelUsage, ev.apiStatus = e.Subtype, e.ModelUsage, 0
+			ev.subtype, ev.modelUsage, ev.saysError, ev.apiStatus = e.Subtype, e.ModelUsage, e.IsError, 0
 			if json.Unmarshal(e.APIStatus, &ev.apiStatus) != nil {
 				ev.apiStatus = 0
 			}

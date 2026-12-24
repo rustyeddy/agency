@@ -160,3 +160,18 @@ func TestReviewNotServedCostsNothing(t *testing.T) {
 	report, err = f.resume(t, context.Background(), report.RunID, ResumeOptions{MaxCalls: 20})
 	want(t, report, err, OutcomeApproved, "")
 }
+
+// A key that cannot be sent is refused before anything is, at no cost.
+func TestOpenRouterKeyThatCannotBeSent(t *testing.T) {
+	for _, key := range []string{"or-key\nmore", "or-key\r", " or-key", "or key", "or-k\u00e9y"} {
+		r := reviewerAt(t, func(http.ResponseWriter, *http.Request) { t.Errorf("%q: sent", key) })
+		r.Getenv = func(string) string { return key }
+		got, err := r.ReviewPaid(context.Background(), ReviewInput{}, Room{Left: 1, Ceiling: 1.1})
+		if err == nil || strings.Contains(err.Error(), key) || got.CostUSD == nil || *got.CostUSD != 0 {
+			t.Errorf("%q: %+v %v", key, got, err)
+		}
+		if _, err := r.QuoteReview(context.Background(), ReviewInput{}); err == nil {
+			t.Errorf("%q: quoted", key)
+		}
+	}
+}

@@ -123,6 +123,8 @@ func TestPaidCostAndErrors(t *testing.T) {
 			-1, nil, true},
 		"server error": {initOnly + result("success", true, `,"result":"API Error: 502","total_cost_usd":0,"modelUsage":{},"api_error_status":502`), "1",
 			-1, nil, true},
+		"not said to be an error": {initOnly + result("error_max_budget_usd", false, `,"total_cost_usd":0,"modelUsage":{},"api_error_status":402`), "1",
+			-1, nil, true},
 		"another error at zero": {initOnly + result("success", true, `,"result":"API Error: 402","total_cost_usd":0,"modelUsage":{}`), "1",
 			-1, nil, true},
 		"limit wording": {initOnly + rejectedEvent(99999999999) + result("success", true, `,"result":"You hit your limit, key `+paidKey+`","total_cost_usd":0.1`+usedModel), "1",

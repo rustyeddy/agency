@@ -231,6 +231,9 @@ func (f *developFlags) checkPaid(recorded float64) (float64, error) {
 	if f.keyEnv == "" || os.Getenv(f.keyEnv) == "" {
 		return 0, errors.New("--paid-fallback: the variable named by --openrouter-key-env is empty or not set")
 	}
+	if err := develop.CheckKey(os.Getenv(f.keyEnv)); err != nil {
+		return 0, fmt.Errorf("--paid-fallback: %w", err)
+	}
 	return limit, nil
 }
 

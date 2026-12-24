@@ -71,8 +71,9 @@ func (r OpenRouterReviewer) prepare(ctx context.Context, in ReviewInput) (req ll
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	if key = getenv(r.KeyEnv); key == "" {
-		return req, q, "", errors.New("the variable named for the OpenRouter key is empty or not set")
+	key = getenv(r.KeyEnv)
+	if err := CheckKey(key); err != nil {
+		return req, q, "", err
 	}
 	if r.Prices == nil {
 		return req, q, "", errors.New("no prices")

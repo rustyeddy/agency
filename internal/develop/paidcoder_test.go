@@ -134,6 +134,7 @@ func TestOpenRouterCoderNotStartedCostsNothing(t *testing.T) {
 	for name, change := range map[string]func(*OpenRouterCoder){
 		"no podman": func(c *OpenRouterCoder) { c.PodmanPath = filepath.Join(t.TempDir(), "gone") },
 		"no claude": func(c *OpenRouterCoder) { c.Path = filepath.Join(t.TempDir(), "gone") },
+		"cut key":   func(c *OpenRouterCoder) { c.Getenv = func(string) string { return "key\nvalue" } },
 		"no key":    func(c *OpenRouterCoder) { c.Getenv = func(string) string { return "" } },
 	} {
 		c := &OpenRouterCoder{Path: claude, PodmanPath: podman, KeyEnv: "K", Prices: sonnetPrice,

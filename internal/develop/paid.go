@@ -5,6 +5,7 @@ package develop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 )
@@ -33,6 +34,20 @@ type Quote struct {
 type Room struct {
 	Left    float64 // What is left of the cap.
 	Ceiling float64 // The hard maximum: 110% of the cap less what was spent.
+}
+
+// CheckKey fails if key is empty or cannot be sent as a bearer token, because a
+// line break came along when it was copied, say. The error does not quote it.
+func CheckKey(key string) error {
+	if key == "" {
+		return errors.New("the variable named for the OpenRouter key is empty or not set")
+	}
+	for _, c := range []byte(key) {
+		if c <= ' ' || c > '~' {
+			return errors.New("the OpenRouter key holds a space, a line break or another character that no key has")
+		}
+	}
+	return nil
 }
 
 // PaidCoder is a Coder billed per use. Deliver calls it only when the plan of

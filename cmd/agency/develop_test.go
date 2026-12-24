@@ -441,6 +441,7 @@ func TestDevelopPaidFlags(t *testing.T) {
 	r.paid(&made, &calls, &key)
 	t.Setenv("OPENROUTER_API_KEY", "")
 	t.Setenv("MY_KEY", "or-secret-value")
+	t.Setenv("CUT_KEY", "or-secret\nvalue")
 	digest := r.digest()
 	for _, c := range []struct {
 		args []string
@@ -456,6 +457,7 @@ func TestDevelopPaidFlags(t *testing.T) {
 		{[]string{"--paid-fallback", "--max-usd", "+Inf"}, "positive"},
 		{[]string{"--paid-fallback", "--max-usd", "5"}, "empty or not set"},
 		{[]string{"--paid-fallback", "--max-usd", "5", "--openrouter-key-env", "or-pasted-key"}, "empty or not set"},
+		{[]string{"--paid-fallback", "--max-usd", "5", "--openrouter-key-env", "CUT_KEY"}, "a line break"},
 	} {
 		out, err := r.start(append([]string{"--host-checks", "--approve", digest}, c.args...)...)
 		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "or-pasted-key") || out != "" {
