@@ -86,7 +86,7 @@ func (s secret) quota(q *llm.Quota) *llm.Quota {
 }
 
 // sentinels are the errors a callError can still be matched against.
-var sentinels = []error{ErrAPIBilling, ErrExtraUsage, ErrToolPolicy, llm.ErrQuota, llm.ErrRefused, llm.ErrMayPass, llm.ErrQuotaUnknown,
+var sentinels = []error{ErrAPIBilling, ErrExtraUsage, ErrToolPolicy, ErrBudget, ErrPaidUnverified, llm.ErrQuota, llm.ErrRefused, llm.ErrMayPass, llm.ErrQuotaUnknown,
 	proc.ErrTimeout, context.Canceled, context.DeadlineExceeded, fs.ErrNotExist, fs.ErrPermission}
 
 // callError is an error of a call that used a token. It holds the redacted text

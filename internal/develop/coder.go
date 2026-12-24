@@ -13,6 +13,9 @@ type Task struct {
 	// Feedback is nil for the first round. In a fix round it says what was wrong
 	// with the previous one. It is data: it does not change or widen the plan.
 	Feedback *Feedback
+	// Partial says that an earlier call of this step was cut off, so the worktree
+	// may hold part of the work.
+	Partial bool
 }
 
 // Feedback is what a fix round is to address: the check that failed, or the

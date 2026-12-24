@@ -230,7 +230,7 @@ field, or a state this code could not have written is refused.
 | `limits` | `max_calls`, `max_usd` (0 is no cap), `timeout_ns`. |
 | `sessions` | One per worktree: `path`, `branch`, `start` commit, random `token`. |
 | `rounds` | `stage`, `summary`, `commit`, `checks` (`argv`, `exit_code`, `commit`, `stdout_tail`, `stderr_tail`, `error`) and `verdict`. |
-| `calls` | `role`, `billing`, `cost_usd`. |
+| `calls` | `role`, `billing` (`plan`, `metered`, or empty or other for unconfirmed), `cost_usd`. |
 | `step` | What was about to start: `worktree`, `coder`, `checks`, `review` or empty. |
 | `active_ns` | Running time of all sessions up to this record. |
 | `outcome`, `reason` | Empty until the run ends. |
@@ -246,7 +246,10 @@ final record and still reported an error, the run is recorded as approved
 though the caller was given no approval; `Load` shows it.
 
 A call is recorded as made when it is started. One that was cut off stays with
-an empty `billing` and a null `cost_usd`: unknown, never zero.
+an empty `billing` and a null `cost_usd`: unknown, never zero. A paid call of the
+[paid fallback](develop.md#paid-fallback) starts that way too and has `billing:
+"metered"` once it returned. That the fallback was asked for is not recorded.
+`metered` is a new value of an old field, so the payload version is still 1.
 
 **Fencing.** `writer` differs between processes, so two of them can never write
 the same revision as one idempotent delivery: the second gets a journal
@@ -273,7 +276,8 @@ checkout did not make it as committed (with `core.symlinks=false`, say), the run
 stops before any check or review. A committed round without a result is
 checked and reviewed again; a round that was not committed is done again.
 Calls, cost and running time carry over. `MaxCalls`, `MaxUSD` and `Timeout` may
-be raised, never lowered; the two fix rounds are fixed. Time while a run was
+be raised, never lowered (a run without a dollar cap may be given one if every
+recorded call is `plan`); the two fix rounds are fixed. Time while a run was
 stopped does not count, and neither does the time between the last record and a
 crash. The time it takes to check a run before going on counts; if it uses up
 what is left, nothing is written. If the `agency` process is killed, a model

@@ -34,7 +34,8 @@ agency develop start example 72 --plan plan.md --check-image localhost/checks --
 The digest covers the repository, the issue number, the base commit and the
 plan. If the plan or the base changed since you read it, the run is refused:
 review it again. The digest does **not** cover the checks' image, `--host-checks`,
-the limits or the issue's title and text; check those on the command you run.
+the limits, the [paid fallback](#paid-fallback) or the issue's title and text;
+check those on the command you run.
 `--approver` names who approves (default: your user name).
 
 The target is written as for `agency resolve`. It must be an open issue.
@@ -66,6 +67,7 @@ select the host.
 | Checks | In Podman, no network | The worktree and the repository's git directory (read-only). |
 | Checks with `--host-checks` | On the host, **no isolation** | Everything you can: files, network, stored credentials. They run code no one has reviewed. |
 | Reviewer (Codex) | On the host, tools off | The plan and the diff are sent to OpenAI. |
+| [Paid fallback](#paid-fallback) | Coder in Podman, reviewer an HTTPS request | OpenRouter gets the plan, the code and the diff. |
 
 The details and limits of each are in the Go documentation of
 [`internal/develop`](../internal/develop) (`go doc ./internal/develop
@@ -78,15 +80,86 @@ writable. `--coder-image` names another image for the coder.
 ## Limits
 
 `--max-calls` (default 6, coder and reviewer together) and `--timeout` (default
-2h) are of the whole run, resumed sessions included. There is no dollar cap and
-no paid fallback yet: a plan that reaches its quota ends the run as `limit`.
+2h) are of the whole run, resumed sessions included. A plan that reaches its
+quota ends the run as `limit`, unless you turned the paid fallback on.
+
+## Paid fallback
+
+Off unless you ask, each time:
+
+```sh
+export OPENROUTER_API_KEY=...
+agency develop start example 72 --plan plan.md --approve DIGEST --paid-fallback --max-usd 3
+agency develop resume RUN_ID --paid-fallback --max-usd 5
+```
+
+`--paid-fallback` turns it on for this command only: the run does not remember
+it, so give it again on every `resume`, or that session makes no paid call. It
+needs a dollar cap: `--max-usd`, or on `resume` the cap already recorded.
+`--openrouter-key-env NAME` names the variable that holds your OpenRouter key
+(default `OPENROUTER_API_KEY`); it must be set. `--max-usd` and
+`--openrouter-key-env` without `--paid-fallback` are errors.
+
+**What it does.** The plans are used first. When a plan call fails because the
+plan's usage limit is reached, the same step is done once by the same model on
+OpenRouter, billed to your key: `anthropic/claude-sonnet-5.6` for the coder,
+`openai/gpt-6.2-sol` for the reviewer. That role stays on OpenRouter for the rest
+of the session; the other keeps its plan. Each call, the plan's and the paid one,
+counts toward `--max-calls`. Nothing else moves a role: a call refused over
+billing or tool policy, or any other error, never does. A paid call that fails is
+not retried and does not go back to the plan. A coder that hit its quota may
+have left partial edits: the worktree is checked as after any coder call, and the
+paid coder is told to continue on them.
+
+**Your plan and code go to OpenRouter** and to the providers it routes to. The
+paid coder runs in the same kind of container as the plan coder, with no Claude
+login and no setup token. The key is in its environment, so the model can
+possibly read it.
+
+**What it may cost.** The cap covers the metered calls of the whole run. A call
+is started only if its expected cost fits under what is left of the cap, and its
+hard maximum fits under 110% of the cap less what was spent. A call that fits may
+cost more than expected, but the total stays within 110% of the cap. A refused
+call ends the run as `limit` and is not recorded. Once what was spent reaches
+the cap no paid call starts, but plan calls go on, so paid code can still be
+reviewed on your plan. For more paid calls, `resume --paid-fallback --max-usd`
+with a higher cap.
+
+- **Coder.** The CLI's `--max-budget-usd` is checked only *after* each request,
+  so a call can pass it by one whole request (seen: a $0.02 budget ended at
+  $0.0278). The worst request is taken to be 200,000 input tokens and 8,000
+  output tokens at the highest listed rates, and the budget given is the smaller
+  of what is left of the cap and what is left under the ceiling less that worst
+  request. Below $0.10 the coder is not started. With current prices a cap below
+  about $0.90 never starts a paid coder, and a $5 cap gives it a first budget of
+  about $4.60.
+- **Reviewer.** One request. Its hard maximum counts every byte of the request as
+  an input token, and 16,000 output tokens; it is expected to cost a third of
+  those input tokens and 4,000 output tokens.
+
+The 110% rests on two things `agency` does not enforce. One is the CLI's behavior
+as measured with Claude Code 2.1.358: its budget check, its output and context
+limits, and its `total_cost_usd` matching OpenRouter's charge. A request that
+breaks off midway and is sent again may be charged without the CLI counting it.
+The other is that the listed prices are what is charged. For a limit that does
+not depend on either, set a credit limit on the OpenRouter key itself. Prices are read from
+`https://openrouter.ai/api/v1/models` (public; no key is sent) when a paid call
+is about to be made, using the highest rate that applies, cache writes and
+long-prompt overrides included. A missing or unusable price refuses paid use.
+
+**Unknown costs.** If a paid call is cut off (Ctrl-C and `--timeout` included) or
+does not report its cost, the cap can no longer be kept: the run ends, and it
+cannot be resumed. A request that OpenRouter refused, for lack of credit say,
+cost nothing, and the run can be resumed. So does a
+plan call that hit its quota without confirming that the plan paid: no paid call
+follows it.
 
 ## Runs
 
 ```sh
 agency develop list
 agency develop show RUN_ID
-agency develop resume RUN_ID [--max-calls N] [--timeout D]
+agency develop resume RUN_ID [--max-calls N] [--timeout D] [--paid-fallback --max-usd N]
 agency develop abandon RUN_ID
 ```
 
@@ -94,6 +167,8 @@ agency develop abandon RUN_ID
 whether or not it succeeded, and exit with an error unless it was approved. A
 `cost_usd` or `metered_usd` of `null` means unknown, not zero. For a call with
 `"billing": "plan"`, `cost_usd` is only the CLI's estimate; nothing was charged.
+`"billing": "metered"` is a finished paid call. `max_usd` is the run's cap, 0 for
+none.
 
 | Outcome | Meaning | Can be resumed or abandoned |
 | --- | --- | --- |
@@ -103,7 +178,7 @@ whether or not it succeeded, and exit with an error unless it was approved. A
 | `abandoned` | You gave the run up. | No |
 | `stopped` | Any other error, which may be temporary. | Yes |
 | `interrupted` | You stopped it (Ctrl-C included). | Yes |
-| `limit` | Time, model calls or a plan's quota ran out. | Yes, with a higher limit if one of yours ran out |
+| `limit` | Time, model calls, dollars or a plan's quota ran out. | Yes, with a higher limit if one of yours ran out |
 | none | The process died, or the journal could not be written. | Yes |
 
 `failed` is, for example: the coder or a check moved `HEAD` or the branch or
@@ -115,12 +190,17 @@ could not be run, a model CLI crashed, the login was not confirmed before the
 call, the review answer could not be read, or the coder changed nothing. When
 there is doubt, a run is `stopped`. A refused login still counts as a model call.
 
+A run with a dollar cap and a call of unknown cost cannot be resumed, whatever its
+outcome (see [Paid fallback](#paid-fallback)).
+
 After a run you can resume, `start` and `resume` print the command on stderr.
 `resume` uses the recorded plan, checks and check image in a **new**
 worktree, on the run's branch with `-r2`, `-r3` and so on added; edits that were
 not committed stay in the old one. The issue must still be open, and a run with
-host checks still trusted. Limits may be raised, never lowered. `--coder-image`
-and `--claude-token-env` are not recorded: give them again. `abandon` marks a run
+host checks still trusted. Limits may be raised, never lowered. A run without a
+dollar cap can be given one if every recorded call was billed to a plan.
+`--coder-image`, `--claude-token-env` and the paid fallback are not recorded:
+give them again. `abandon` marks a run
 given up, for good. [Journal](journal.md#delivery-runs) has the rules.
 
 The same plan on the same base has the same branch name, so it cannot be started

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/journal"
+	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
 	"github.com/rustyeddy/agency/internal/target"
 )
@@ -35,6 +37,15 @@ var newAgents = func(image, tokenEnv string) (develop.Coder, develop.Reviewer) {
 	return &develop.ClaudeCoder{Image: image, TokenEnv: tokenEnv}, develop.CodexReviewer{}
 }
 
+// newPaidAgents builds the paid fallback of a run. A variable for tests.
+var newPaidAgents = func(image, keyEnv string) (develop.PaidCoder, develop.PaidReviewer) {
+	prices := &develop.Prices{}
+	return &develop.OpenRouterCoder{Image: image, KeyEnv: keyEnv, Prices: prices},
+		develop.OpenRouterReviewer{KeyEnv: keyEnv, Prices: prices}
+}
+
+const defaultKeyEnv = "OPENROUTER_API_KEY"
+
 // developFlags are the flags of the develop commands; each command has only
 // those that apply to it.
 type developFlags struct {
@@ -43,6 +54,11 @@ type developFlags struct {
 	hostChecks                                    bool
 	maxCalls                                      int
 	timeout                                       time.Duration
+	paidFallback                                  bool
+	maxUSD                                        float64
+	keyEnv                                        string
+	// Whether the flags of the same names were given.
+	maxUSDSet, keyEnvSet bool
 }
 
 // newDevelopCommand groups the commands of internal/develop.
@@ -66,6 +82,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Example: "  agency develop start example 72 --plan plan.md\n  agency develop start example 72 --plan plan.md --approve DIGEST",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			f.given(cmd)
 			return f.start(cmd.Context(), strings.Join(args, " "), cmd.Flags().Changed("approve"), stdout, stderr)
 		},
 	}
@@ -81,6 +98,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Short: "Go on with a run that was interrupted, hit a limit or stopped",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			f.given(cmd)
 			return f.resume(cmd.Context(), args[0], stdout, stderr)
 		},
 	}
@@ -89,6 +107,9 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		c.Flags().DurationVar(&f.timeout, "timeout", 0, fmt.Sprintf("running time of the whole run (start: %s if not set; resume: as recorded)", develop.DefaultTimeout))
 		c.Flags().StringVar(&f.coderImage, "coder-image", "", "local container image for the coder")
 		c.Flags().StringVar(&f.tokenEnv, "claude-token-env", "", "name of the variable holding a 'claude setup-token' token")
+		c.Flags().BoolVar(&f.paidFallback, "paid-fallback", false, "when a plan's quota is reached, go on with paid calls on OpenRouter; needs a dollar cap")
+		c.Flags().Float64Var(&f.maxUSD, "max-usd", 0, "dollar cap of the whole run's metered calls, with --paid-fallback")
+		c.Flags().StringVar(&f.keyEnv, "openrouter-key-env", defaultKeyEnv, "name of the variable holding the OpenRouter key, with --paid-fallback")
 		c.Flags().StringVar(&f.worktreeDir, "worktree", "", "where to make the worktree (default: under agency/worktrees in the state directory)")
 	}
 
@@ -181,6 +202,51 @@ func (f *developFlags) checkLimits() error {
 	return nil
 }
 
+// given notes which of the flags whose presence matters were given.
+func (f *developFlags) given(cmd *cobra.Command) {
+	f.maxUSDSet, f.keyEnvSet = cmd.Flags().Changed("max-usd"), cmd.Flags().Changed("openrouter-key-env")
+}
+
+// checkPaid checks the paid fallback's flags; recorded is the cap a resumed run
+// already has. It returns the run's cap, or zero without the fallback, in which
+// case no key is read.
+func (f *developFlags) checkPaid(recorded float64) (float64, error) {
+	if !f.paidFallback {
+		if f.maxUSDSet || f.keyEnvSet {
+			return 0, errors.New("--max-usd and --openrouter-key-env need --paid-fallback")
+		}
+		return 0, nil
+	}
+	limit := recorded
+	if f.maxUSDSet {
+		if !(f.maxUSD > 0) || math.IsInf(f.maxUSD, 0) {
+			return 0, errors.New("--max-usd must be a positive number")
+		}
+		limit = f.maxUSD
+	}
+	if limit <= 0 {
+		return 0, errors.New("--paid-fallback needs --max-usd")
+	}
+	// The name is not echoed: a key given in its place must not be printed.
+	if f.keyEnv == "" || os.Getenv(f.keyEnv) == "" {
+		return 0, errors.New("--paid-fallback: the variable named by --openrouter-key-env is empty or not set")
+	}
+	if err := develop.CheckKey(os.Getenv(f.keyEnv)); err != nil {
+		return 0, fmt.Errorf("--paid-fallback: %w", err)
+	}
+	return limit, nil
+}
+
+// paidNote says what the paid fallback of a run is; limit is zero without one.
+func paidNote(limit float64) string {
+	if limit == 0 {
+		return "off (a plan's quota ends the run)"
+	}
+	return fmt.Sprintf("ON: when a plan's quota is reached, %s (coder) and %s (reviewer) on OpenRouter; "+
+		"cap $%g of metered calls, never over $%g (110%%)", develop.PaidCoderModel, develop.PaidReviewerModel,
+		limit, math.Round(limit*110*1e4)/1e6)
+}
+
 // newWorktreeDir is --worktree, or a new name in the state directory, whose
 // parent is made.
 func (f *developFlags) newWorktreeDir(shortcut string, issue int) (string, error) {
@@ -202,6 +268,10 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	}
 	if f.hostChecks && f.checkImage != "" {
 		return errors.New("--check-image and --host-checks are exclusive")
+	}
+	limit, err := f.checkPaid(0)
+	if err != nil {
+		return err
 	}
 	m, err := target.LoadMap()
 	if err != nil {
@@ -251,7 +321,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	}
 
 	if !approved {
-		return preview(stdout, t, plan, branch, commands, source, options, calls, timeout)
+		return preview(stdout, t, plan, branch, commands, source, options, calls, timeout, limit)
 	}
 
 	approver := f.approver
@@ -287,12 +357,17 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 		checks[i] = develop.Check{Argv: argv}
 	}
 	coder, reviewer := newAgents(f.coderImage, f.tokenEnv)
-	announce(stderr, worktree, dir)
-	report, err := develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, develop.DeliverOptions{
+	opts := develop.DeliverOptions{
 		Dir: worktree, Checks: checks, CheckOptions: options, Journal: j, MaxCalls: f.maxCalls, Timeout: f.timeout,
-	})
+		MaxUSD: limit,
+	}
+	if f.paidFallback {
+		opts.PaidCoder, opts.PaidReviewer = newPaidAgents(f.coderImage, f.keyEnv)
+	}
+	announce(stderr, worktree, dir, limit)
+	report, err := develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, opts)
 	err = printReport(stdout, report, err)
-	f.hintResume(stderr, report)
+	f.hintResume(stderr, report, err)
 	return err
 }
 
@@ -305,6 +380,10 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 		return err
 	}
 	run, err := develop.Load(ro, runID)
+	if err != nil {
+		return err
+	}
+	limit, err := f.checkPaid(run.MaxUSD)
 	if err != nil {
 		return err
 	}
@@ -341,18 +420,26 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 		return err
 	}
 	coder, reviewer := newAgents(f.coderImage, f.tokenEnv)
-	announce(stderr, worktree, dir)
-	report, err := develop.Resume(ctx, t.Checkout, runID, coder, reviewer, develop.ResumeOptions{
-		Dir: worktree, Journal: j, MaxCalls: f.maxCalls, Timeout: f.timeout,
-	})
+	opts := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: f.maxCalls, Timeout: f.timeout}
+	if f.paidFallback {
+		opts.MaxUSD = f.maxUSD // Zero, if not given, keeps the recorded cap.
+		opts.PaidCoder, opts.PaidReviewer = newPaidAgents(f.coderImage, f.keyEnv)
+	}
+	announce(stderr, worktree, dir, limit)
+	report, err := develop.Resume(ctx, t.Checkout, runID, coder, reviewer, opts)
 	err = printReport(stdout, report, err)
-	f.hintResume(stderr, report)
+	f.hintResume(stderr, report, err)
 	return err
 }
 
-// hintResume says how to go on with a run that can be resumed.
-func (f *developFlags) hintResume(stderr io.Writer, report develop.Report) {
+// hintResume says how to go on with a run that can be resumed; err is how it
+// ended.
+func (f *developFlags) hintResume(stderr io.Writer, report develop.Report, err error) {
 	if report.RunID == "" || !report.Outcome.Resumable() {
+		return
+	}
+	if report.MaxUSD > 0 && report.MeteredUSD == nil {
+		fmt.Fprintln(stderr, "this run cannot be resumed: a metered call is of unknown cost, so its dollar cap cannot be kept")
 		return
 	}
 	command := "agency develop resume " + report.RunID
@@ -366,12 +453,18 @@ func (f *developFlags) hintResume(stderr io.Writer, report develop.Report) {
 	note := ""
 	if report.Outcome == develop.OutcomeLimit {
 		note = " (raise --max-calls or --timeout if that limit was reached)"
+		if errors.Is(err, llm.ErrQuota) {
+			note = " (when the plan's quota has reset; or, to pay for what the plan cannot serve, add --paid-fallback --max-usd N)"
+		}
 	}
 	fmt.Fprintf(stderr, "to go on with this run: %s%s\n", command, note)
 }
 
-func announce(stderr io.Writer, worktree, journalDir string) {
+func announce(stderr io.Writer, worktree, journalDir string, limit float64) {
 	fmt.Fprintf(stderr, "worktree %s, journal %s; `agency develop list` shows runs\n", worktree, journalDir)
+	if limit != 0 {
+		fmt.Fprintf(stderr, "paid fallback %s\n", paidNote(limit))
+	}
 }
 
 // listed is one run of `develop list`.
@@ -520,7 +613,7 @@ func readPlan(path string) (string, error) {
 // preview prints what an approval would be of. The plan is prefixed line by
 // line, so that nothing in it can pass for the text around it.
 func preview(w io.Writer, t target.Target, plan develop.Plan, branch string, checks [][]string, source string,
-	options develop.CheckOptions, calls int, timeout time.Duration) error {
+	options develop.CheckOptions, calls int, timeout time.Duration, limit float64) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %s\nIssue:      #%d %q\n            %s\n", plan.Repo, plan.Issue, t.Title, t.URL)
 	fmt.Fprintf(&b, "Base:       %s at %s\n", branch, plan.Base)
@@ -533,7 +626,8 @@ func preview(w io.Writer, t target.Target, plan develop.Plan, branch string, che
 	} else {
 		fmt.Fprintf(&b, "Checks run: in Podman, image %q, no network\n", options.Image)
 	}
-	fmt.Fprintf(&b, "Limits:     %d model calls, %s\n\n----- plan -----\n", calls, timeout)
+	fmt.Fprintf(&b, "Limits:     %d model calls, %s\n", calls, timeout)
+	fmt.Fprintf(&b, "Paid:       %s\n\n----- plan -----\n", paidNote(limit))
 	for _, line := range strings.Split(strings.TrimSuffix(plan.Body, "\n"), "\n") {
 		fmt.Fprintf(&b, "| %s\n", line)
 	}

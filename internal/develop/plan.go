@@ -9,7 +9,9 @@
 //
 // Deliver is the whole loop from an approved plan to a reviewed commit: coder,
 // commit, checks and a Reviewer, such as CodexReviewer, with at most two fix
-// rounds and limits on time, model calls and metered cost. The commits it makes
+// rounds and limits on time, model calls and metered cost. A role whose plan is
+// out can be served by a PaidCoder or PaidReviewer, only if one is given. The
+// commits it makes
 // on the new branch are the only ones this package makes. Nothing here pushes,
 // merges or deletes anything: a failure reports what was left in place, or may
 // have been, for the operator to check and decide about.

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/journal"
+	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
 )
 
@@ -18,11 +20,17 @@ type ResumeOptions struct {
 	Journal journal.Journal // Required: the one that holds the run.
 
 	// Limits of the whole run, the sessions before this one included. Zero
-	// means as recorded. They may be raised, never lowered; a run without a
-	// dollar cap cannot be given one.
+	// means as recorded. They may be raised, never lowered. A run without a
+	// dollar cap may be given one if every recorded call is known to have been
+	// billed to a plan.
 	MaxCalls int
 	MaxUSD   float64
 	Timeout  time.Duration
+
+	// PaidCoder and PaidReviewer are as in DeliverOptions. They are not
+	// recorded: without them here, a resumed run makes no paid call.
+	PaidCoder    PaidCoder
+	PaidReviewer PaidReviewer
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
@@ -46,7 +54,8 @@ type ResumeOptions struct {
 //
 // A model call that was cut off is made again. The lost one counts toward
 // MaxCalls, and what it cost is unknown: under a dollar cap the run cannot be
-// resumed.
+// resumed. A round done again starts with the plan's coder and reviewer, whether
+// or not a paid route had taken over before.
 //
 // Nothing is written, and the report is empty, if the run is refused: its
 // record is unusable or final, a limit is used up (the time may run out while
@@ -96,6 +105,10 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 			err = errors.Join(fmt.Errorf("%w: the run's time ran out while it was being checked; raise Timeout", errLimit), err)
 		}
 	}()
+	if (opts.PaidCoder != nil || opts.PaidReviewer != nil) && d.opts.MaxUSD == 0 {
+		return nil, errors.New("a paid fallback needs a dollar cap")
+	}
+	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal = opts.Dir, opts.Journal
 	if err := recordable(d.plan, d.approval, d.opts); err != nil {
 		return nil, err
@@ -156,8 +169,10 @@ func (d *delivery) raise(opts ResumeOptions) error {
 		return fmt.Errorf("MaxCalls %d is lower than the run's %d", opts.MaxCalls, o.MaxCalls)
 	case opts.Timeout != 0 && opts.Timeout < o.Timeout:
 		return fmt.Errorf("Timeout %s is lower than the run's %s", opts.Timeout, o.Timeout)
-	case opts.MaxUSD != 0 && (o.MaxUSD == 0 || opts.MaxUSD < o.MaxUSD):
-		return fmt.Errorf("MaxUSD %g is lower than the run's cap %g (0 is no cap)", opts.MaxUSD, o.MaxUSD)
+	case opts.MaxUSD != 0 && o.MaxUSD != 0 && opts.MaxUSD < o.MaxUSD:
+		return fmt.Errorf("MaxUSD %g is lower than the run's cap %g", opts.MaxUSD, o.MaxUSD)
+	case opts.MaxUSD != 0 && o.MaxUSD == 0 && slices.ContainsFunc(d.report.Calls, func(c Call) bool { return c.Billing != llm.BillingPlan }):
+		return errors.New("MaxUSD cannot be given to a run with a call not known to be billed to a plan")
 	}
 	o.MaxCalls, o.Timeout, o.MaxUSD = max(o.MaxCalls, opts.MaxCalls), max(o.Timeout, opts.Timeout), max(o.MaxUSD, opts.MaxUSD)
 	switch {
@@ -167,7 +182,7 @@ func (d *delivery) raise(opts ResumeOptions) error {
 		return fmt.Errorf("%w: the run has taken %s of %s; raise Timeout", errLimit, d.prior, o.Timeout)
 	case o.MaxUSD > 0 && metered(d.report.Calls) == nil:
 		return fmt.Errorf("%w: a metered call, perhaps one that was cut off, is of unknown cost, so the dollar cap cannot be kept", errLimit)
-	case o.MaxUSD > 0 && d.spent >= o.MaxUSD:
+	case d.capBlocks():
 		return fmt.Errorf("%w: metered calls cost $%.4f of a $%.4f cap; raise MaxUSD", errLimit, d.spent, o.MaxUSD)
 	}
 	return nil

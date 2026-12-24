@@ -12,6 +12,11 @@ import (
 // it has no per-token charge, so it never counts against a dollar limit.
 const BillingPlan = "plan"
 
+// BillingMetered marks, in a journal, a call that is known to have been billed
+// per use. A Response leaves its Billing empty for such a call; only a caller
+// that chose a metered route writes this.
+const BillingMetered = "metered"
+
 // ErrQuota is wrapped by the error of a call that failed because the plan's
 // usage limit is reached. It is never retried against the same plan.
 var ErrQuota = errors.New("plan usage limit reached")
