@@ -74,6 +74,11 @@ func TestPush(t *testing.T) {
 	if got := ref("agency/new"); got != head {
 		t.Errorf("agency/new is at %s, not %s", got, head)
 	}
+	// A branch already at the commit is not made by this push, which fails.
+	if err := r.Push(ctx, bare, head, "agency/new"); err == nil || !strings.Contains(err.Error(), "may already exist") {
+		t.Errorf("a branch at the commit: %v", err)
+	}
+	clean()
 	// An existing branch, here at an ancestor, does not move.
 	if err := r.Push(ctx, bare, head, "agency/old"); err == nil || !strings.Contains(err.Error(), "the push failed: \"") {
 		t.Errorf("an existing branch: %v", err)

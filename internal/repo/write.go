@@ -98,7 +98,15 @@ func (r *Repo) Push(ctx context.Context, remote, sha, branch string) error {
 		}
 		return fmt.Errorf("the push failed: %q", msg[:min(len(msg), maxPushMessage)])
 	}
-	return nil
+	// git succeeds, whatever the lease says, if the branch is already at sha. Only
+	// the flag "*" of --porcelain says that this push made it.
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "*\t") && strings.Contains(line, ":refs/heads/"+branch+"\t") {
+			return nil
+		}
+	}
+	msg := strings.TrimSpace(out.String() + errb.String())
+	return fmt.Errorf("the push failed: it did not make the branch, which may already exist: %q", msg[:min(len(msg), maxPushMessage)])
 }
 
 // CreateDraft opens a draft pull request of branch into base in the repository

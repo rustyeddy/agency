@@ -141,11 +141,14 @@ func (f *developFlags) publish(ctx context.Context, runID string, approved bool,
 		return fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, proposal.BaseBranch)
 	}
 	pr, opened, err := send(wctx, local, t.GitHub, proposal, remote)
+	if err == nil {
+		err = printPublished(stdout, proposal, pr, !remote.branch, opened)
+	}
 	if err != nil {
 		return fmt.Errorf("%w\nGitHub may now have branch %s, and perhaps a pull request for it. Nothing was removed. The same command can be run again: it goes on from what is there",
 			err, proposal.Branch)
 	}
-	return printPublished(stdout, proposal, pr, !remote.branch, opened)
+	return nil
 }
 
 // baseStill returns the name of the default branch of the repository, and fails
@@ -215,7 +218,7 @@ func send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal
 	if err := readGitHub(ctx, local, fmt.Sprintf("repos/%s/pulls/%d", name, number), &pr); err != nil {
 		return nil, false, fmt.Errorf("check pull request %s: %w", url, err)
 	}
-	if pr == nil || pr.Number != number || pr.URL != url {
+	if pr == nil || pr.Number != number || !isPullURL(pr.URL, name, number) {
 		return nil, false, fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", url)
 	}
 	if err := usable(pr, p); err != nil {
@@ -413,10 +416,19 @@ func readPull(ctx context.Context, local *repo.Repo, name, branch string) (*pull
 	if p == nil || p.Number <= 0 || p.State == "" {
 		return nil, errUnexpectedReply
 	}
-	if want := fmt.Sprintf("https://github.com/%s/pull/%d", name, p.Number); p.URL != want {
-		return nil, fmt.Errorf("GitHub's pull request for branch %s has the URL %q, not %q", branch, p.URL, want)
+	if !isPullURL(p.URL, name, p.Number) {
+		return nil, fmt.Errorf("GitHub's pull request for branch %s has the URL %q, not that of #%d in %s", branch, p.URL, p.Number, name)
 	}
 	return p, nil
+}
+
+// isPullURL reports whether url is that of pull request number of the repository
+// name. GitHub has its own capitalization of the owner and the repository, so
+// their case is ignored; that of the rest is not.
+func isPullURL(url, name string, number int) bool {
+	rest, hasHost := strings.CutPrefix(url, "https://github.com/")
+	got, hasNumber := strings.CutSuffix(rest, fmt.Sprintf("/pull/%d", number))
+	return hasHost && hasNumber && strings.EqualFold(got, name)
 }
 
 // printPublished says what publishing p did and left on GitHub.

@@ -174,6 +174,42 @@ func TestDevelopPublishWithTheBranchThere(t *testing.T) {
 	}
 }
 
+// GitHub answers with its own capitalization of the repository.
+func TestDevelopPublishCanonicalCase(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	canonical := strings.Replace(p.pull(), pullURL, "https://github.com/Acme/Tiny/pull/3", 1)
+	p.makes(canonical)
+	out, err := p.publish(digest)
+	if err != nil || !strings.Contains(out, "(opened; a draft)") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	p.has(canonical)
+	out, err = p.publish(digest)
+	if err != nil || !strings.Contains(out, "(reused; a draft)") || len(p.posts()) != 1 {
+		t.Fatalf("again: %v, %d posts\n%s", err, len(p.posts()), out)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stdout is closed") }
+
+func TestDevelopPublishOutputFails(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	var errOut strings.Builder
+	err := execute(context.Background(), []string{"develop", "publish", p.run.RunID, "--approve", digest}, failingWriter{}, &errOut)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	for _, want := range []string{"stdout is closed", "may now have branch " + p.branch, "Nothing was removed", "run again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error lacks %q: %v", want, err)
+		}
+	}
+}
+
 func TestDevelopPublishWrongDigest(t *testing.T) {
 	p := newPublishRig(t)
 	_, earlier, _ := p.preview()
