@@ -230,8 +230,13 @@ func loaded(runID string, s runState) Report {
 	last := s.Sessions[len(s.Sessions)-1]
 	r.Worktree = Worktree{Path: last.Path, Branch: last.Branch, Base: last.Start}
 	for _, ses := range s.Sessions {
-		_, err := os.Lstat(ses.Path)
-		r.Sessions = append(r.Sessions, Session{Path: ses.Path, Branch: ses.Branch, Start: ses.Start, Exists: err == nil})
+		r.Sessions = append(r.Sessions, ses.report())
 	}
 	return r
+}
+
+// report is s for a Report, with whether its worktree is there now.
+func (s storedSession) report() Session {
+	_, err := os.Lstat(s.Path)
+	return Session{Path: s.Path, Branch: s.Branch, Start: s.Start, Exists: err == nil}
 }

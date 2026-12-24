@@ -92,7 +92,8 @@ agency develop abandon RUN_ID
 
 `start` and `resume` print the run's report as JSON once the run has a name,
 whether or not it succeeded, and exit with an error unless it was approved. A
-`cost_usd` or `metered_usd` of `null` means unknown, not zero.
+`cost_usd` or `metered_usd` of `null` means unknown, not zero. For a call with
+`"billing": "plan"`, `cost_usd` is only the CLI's estimate; nothing was charged.
 
 | Outcome | Meaning | Can be resumed or abandoned |
 | --- | --- | --- |

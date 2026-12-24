@@ -97,8 +97,8 @@ type Session struct {
 	Path   string `json:"path"`
 	Branch string `json:"branch"`
 	Start  string `json:"start"` // The commit it was checked out at.
-	// Exists is whether something is at Path now. Only Load and Abandon fill it
-	// in. A session's worktree may never have been made.
+	// Exists is whether something was at Path when the report was made. A
+	// session's worktree may never have been made.
 	Exists bool `json:"exists"`
 }
 
@@ -229,7 +229,7 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 	}
 	r.MeteredUSD = metered(r.Calls)
 	for _, s := range d.sessions {
-		r.Sessions = append(r.Sessions, Session{Path: s.Path, Branch: s.Branch, Start: s.Start})
+		r.Sessions = append(r.Sessions, s.report())
 	}
 	switch {
 	case err == nil:

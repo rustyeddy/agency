@@ -291,3 +291,12 @@ func TestUnusableReviewAndChangedWorktreeIsFinal(t *testing.T) {
 		t.Errorf("reason = %q", report.Reason)
 	}
 }
+
+func TestReportSaysWhichWorktreesExist(t *testing.T) {
+	r := newRig(t)
+	report, err := r.deliver(t, context.Background())
+	want(t, report, err, OutcomeApproved, "")
+	if len(report.Sessions) != 1 || !report.Sessions[0].Exists {
+		t.Errorf("sessions = %+v", report.Sessions)
+	}
+}
