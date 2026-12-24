@@ -372,9 +372,10 @@ more); the digest covers them all.
 
 **It removes**, for each session, the worktree (`git worktree remove`, never
 with `--force`) and then the branch, only if it is still at the same commit. A
-worktree whose branch is already gone is removed only if its index is that of
-the pull request's head; for this the branch is put back and then deleted.
-Parent directories and the journal's record stay.
+worktree whose branch is already gone is removed only if its index holds what
+the pull request's head, or an ancestor of it, holds. For this the worktree's own
+`HEAD` is first detached at that commit; no branch is made, and if the removal
+fails, `HEAD` is put back. Parent directories and the journal's record stay.
 
 **It refuses, removing nothing,** if any session has:
 

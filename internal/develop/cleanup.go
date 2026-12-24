@@ -41,6 +41,10 @@ type CleanupItem struct {
 	Worktree string   // The worktree to remove, as git lists it; empty if gone.
 	Ignored  []string // Its ignored paths, which are deleted with it.
 	Commit   string   // The branch's commit; empty if the branch is gone.
+
+	// at is set for a worktree whose branch is gone: a commit of the pull
+	// request whose tree its index holds.
+	at string
 }
 
 // Empty reports whether nothing is left to remove.
@@ -117,8 +121,10 @@ func (c Cleanup) remove(ctx context.Context, item CleanupItem, removed *[]string
 		defer cancel()
 		return do(sctx)
 	}
+	var at string
 	err := step(func(ctx context.Context) error {
 		now, err := c.look(ctx, item.Path, item.Branch)
+		at = now.at
 		if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || !slices.Equal(now.Ignored, item.Ignored)) {
 			err = fmt.Errorf("worktree %q or branch %s changed since the plan", item.Path, item.Branch)
 		}
@@ -136,16 +142,26 @@ func (c Cleanup) remove(ctx context.Context, item CleanupItem, removed *[]string
 				return err
 			}
 			off = append(off, [2]string{"status.showUntrackedFiles", "all"})
-			if commit == "" {
+			if at != "" {
 				// On a branch that is gone, every file counts as new, and git
-				// would refuse: put the branch back for step 3 to delete.
-				commit = c.Head
-				if _, err := runGit(ctx, c.checkout, off, "update-ref", "--no-deref", ref, commit, strings.Repeat("0", len(commit))); err != nil {
-					return fmt.Errorf("put branch %s back to remove its worktree: %w", item.Branch, err)
+				// would refuse: point this worktree's HEAD, which goes with it,
+				// at the commit. No branch is made.
+				if _, err := runGit(ctx, item.Worktree, off, "update-ref", "--no-deref", "HEAD", at); err != nil {
+					return fmt.Errorf("detach worktree %q to remove it: %w", item.Worktree, err)
 				}
 			}
 			if _, err := runGit(ctx, c.checkout, off, "worktree", "remove", item.Worktree); err != nil {
-				return fmt.Errorf("remove worktree %q: %w", item.Worktree, err)
+				err = fmt.Errorf("remove worktree %q: %w", item.Worktree, err)
+				if at == "" {
+					return err
+				}
+				// Put HEAD back, so that the cleanup can be run again.
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+				defer cancel()
+				if _, rerr := runGit(rctx, item.Worktree, off, "symbolic-ref", "HEAD", ref); rerr != nil {
+					err = fmt.Errorf("%w; its HEAD may be left detached at %s: run `git -C %q symbolic-ref HEAD %s`: %w", err, at, item.Worktree, ref, rerr)
+				}
+				return err
 			}
 			*removed = append(*removed, fmt.Sprintf("worktree %q", item.Worktree))
 			list, err := listWorktrees(ctx, c.checkout)
@@ -262,7 +278,7 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 		return item, fmt.Errorf("worktree %q holds the current directory: leave it first", path)
 	}
 	item.Worktree = real
-	item.Ignored, err = c.unchanged(ctx, real, item.Commit == "")
+	item.Ignored, item.at, err = c.unchanged(ctx, real, item.Commit == "")
 	return item, err
 }
 
@@ -280,18 +296,19 @@ func (c Cleanup) merged(ctx context.Context, commit, branch string) error {
 
 // unchanged returns the ignored paths of the worktree at dir, and fails if it
 // holds anything else that its removal would lose. gone says that its branch is
-// gone: then its index must be that of the merged head.
-func (c Cleanup) unchanged(ctx context.Context, dir string, gone bool) ([]string, error) {
+// gone: then its index must hold what a commit of the pull request holds, and
+// that commit is returned too.
+func (c Cleanup) unchanged(ctx context.Context, dir string, gone bool) ([]string, string, error) {
 	off, err := overrides(ctx, dir)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// git shows no edit of a marked file, and does not look into a gitlink:
 	// removal would delete both. These come first, so that status does not run
 	// git in a submodule.
 	out, err := wholeOutput(ctx, dir, off, "ls-files", "-v", "--stage", "-z")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	for _, line := range strings.Split(out, "\x00") {
 		if line == "" {
@@ -301,39 +318,66 @@ func (c Cleanup) unchanged(ctx context.Context, dir string, gone bool) ([]string
 		meta, name, ok := strings.Cut(line, "\t")
 		f := strings.Fields(meta)
 		if !ok || len(f) != 4 {
-			return nil, errors.New("git ls-files: cannot read its output")
+			return nil, "", errors.New("git ls-files: cannot read its output")
 		}
 		if f[0] == "S" || f[0] != strings.ToUpper(f[0]) {
-			return nil, fmt.Errorf("worktree %q: %q is marked assume-unchanged or skip-worktree", dir, name)
+			return nil, "", fmt.Errorf("worktree %q: %q is marked assume-unchanged or skip-worktree", dir, name)
 		}
 		if f[1] == gitlinkMode {
 			files, err := os.ReadDir(filepath.Join(dir, name))
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, err
+				return nil, "", err
 			}
 			if len(files) > 0 {
-				return nil, fmt.Errorf("worktree %q: the directory of gitlink %q is not empty", dir, name)
+				return nil, "", fmt.Errorf("worktree %q: the directory of gitlink %q is not empty", dir, name)
 			}
 		}
 	}
 	out, err = wholeOutput(ctx, dir, off, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=traditional", "--ignore-submodules=none")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var ignored []string
 	for _, entry := range strings.Split(out, "\x00") {
 		if name, ok := strings.CutPrefix(entry, "!! "); ok {
 			ignored = append(ignored, name)
 		} else if entry != "" && !(gone && strings.HasPrefix(entry, "A  ")) {
-			return nil, fmt.Errorf("worktree %q has changes or untracked files: %q", dir, entry)
+			return nil, "", fmt.Errorf("worktree %q has changes or untracked files: %q", dir, entry)
 		}
 	}
-	if gone {
-		if _, err := runGit(ctx, dir, off, "diff-index", "--cached", "--quiet", c.Head, "--"); err != nil {
-			return nil, fmt.Errorf("worktree %q: its branch is gone, and its index cannot be shown to hold the pull request's head commit %s (`git fetch origin` if the checkout lacks it): %w", dir, c.Head, err)
+	if !gone {
+		return ignored, "", nil
+	}
+	at, err := c.holding(ctx, dir, off)
+	if err != nil {
+		return nil, "", fmt.Errorf("worktree %q: its branch is gone, and its index cannot be shown to hold a commit of the pull request, whose head is %s (`git fetch origin` if the checkout lacks it): %w", dir, c.Head, err)
+	}
+	return ignored, at, nil
+}
+
+// historyLimit bounds the list of the commits of a pull request's history.
+const historyLimit = 64 << 20
+
+// holding is the newest commit, of the merged head and its ancestors, whose tree
+// is that of the index of the worktree at dir.
+func (c Cleanup) holding(ctx context.Context, dir string, off [][2]string) (string, error) {
+	// This writes no new object if there is such a commit.
+	tree, err := wholeOutput(ctx, dir, off, "write-tree")
+	if err != nil {
+		return "", err
+	}
+	tree = strings.TrimSpace(tree)
+	// A signature is not shown, as that runs a program of the configuration.
+	res, err := runGitLimit(ctx, dir, off, historyLimit, "log", "--no-show-signature", "--no-decorate", "--format=%T %H", c.Head, "--")
+	if err := complete(res, err); err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(res.Stdout), "\n") {
+		if t, commit, ok := strings.Cut(line, " "); ok && t == tree {
+			return commit, nil
 		}
 	}
-	return ignored, nil
+	return "", errors.New("no commit has what the index holds")
 }
 
 // branchAt is the commit of the local branch, or empty if there is none.

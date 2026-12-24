@@ -68,6 +68,35 @@ func TestCleanupStopsAtAChange(t *testing.T) {
 	}
 }
 
+func TestCleanupBranchGoneAtAnAncestor(t *testing.T) {
+	checkout, r, _ := cleanupFixture(t)
+	two := r.Sessions[1].Path
+	write(t, filepath.Join(two, "doc.txt"), "two\n", 0o644)
+	gitT(t, two, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-a", "-m", "more")
+	head := gitT(t, two, "rev-parse", "HEAD")
+	gitT(t, checkout, "update-ref", "-d", "refs/heads/agency/one")
+
+	c, err := PlanCleanup(context.Background(), checkout, r, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The preview makes no branch and leaves the worktree's HEAD alone.
+	if got := gitT(t, r.Sessions[0].Path, "symbolic-ref", "HEAD"); got != "refs/heads/agency/one" {
+		t.Errorf("HEAD: %s", got)
+	}
+	if err := c.Remove(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range r.Sessions {
+		if _, err := os.Stat(s.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: %v", s.Path, err)
+		}
+	}
+	if got := gitT(t, checkout, "for-each-ref", "--format=%(refname)", "refs/heads/agency"); got != "" {
+		t.Errorf("branches: %s", got)
+	}
+}
+
 func TestCleanupCancelled(t *testing.T) {
 	checkout, r, head := cleanupFixture(t)
 	c, err := PlanCleanup(context.Background(), checkout, r, "main", head)
