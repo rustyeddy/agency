@@ -10,6 +10,18 @@ This `agency` repository holds shared workflow definitions. When running a workf
 
 Repository shortcuts (shortcut, GitHub repository, local checkout) live in the operator's `~/.config/agency/repos.json`, not in this repository; see [launcher/README.md](launcher/README.md). `internal/target` and the Python launcher both read that file: keep them in step.
 
+## Development workflow
+
+The main agent coordinates code changes and delegates the coding and the review:
+
+1. **Brief:** the coordinator reads the issue and code, settles open design choices with the operator, and writes a precise brief. Subagents start with no context, so the brief must stand alone.
+2. **Code:** a Claude Sonnet subagent writes the code and tests. It does not commit, push, open pull requests or touch credentials.
+3. **Verify:** the coordinator reads the diff and runs the checks below before asking for a review.
+4. **Review:** a GPT Sol subagent, always a new one and never the coder, reviews the diff against the requirements. It is read-only and ends with `APPROVE` or `BLOCKED`, marking each finding as blocking or non-blocking.
+5. **Fix:** if the review is blocked, the coordinator confirms each blocking finding, Sonnet fixes the valid ones, the checks run again, and Sol reviews again. Allow at most two of these fix rounds. If the second one is still blocked, stop and show the operator the open findings.
+
+Use the newest Sonnet and Sol models available, on the routes under "Model routing" below. Never substitute another model or use paid billing without the operator's approval. Always show the operator the review result, and ask before pushing, opening a pull request or merging.
+
 ## Go module
 
 `github.com/rustyeddy/agency` (Go 1.25.1) is the workflow engine and the `agency` command. See [README.md](README.md) and [docs/](docs/).

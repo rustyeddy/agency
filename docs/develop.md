@@ -206,6 +206,40 @@ given up, for good. [Journal](journal.md#delivery-runs) has the rules.
 The same plan on the same base has the same branch name, so it cannot be started
 twice in one checkout.
 
+## Publish (preview)
+
+```sh
+agency develop publish RUN_ID
+```
+
+Shows what a later version would publish as a draft pull request for an
+approved run. **It sends nothing**, writes nothing, and this version cannot
+publish. Give `--journal` if the run is in another one.
+
+It prints the repository, the issue, the base branch and commit, the run's
+branch, its commits and changed files, whether GitHub already has the branch or
+a pull request for it, the title, the body and a digest of the proposal. The
+title and body hold no text from the issue, the plan or a model; commit
+subjects and paths are shown to you only. The body says which checks passed and
+where they ran, that a model reviewed the commit, and that no person has. It
+shows each check command as the base commit has it, including any path in it:
+GitHub already has those files. The title and body hold no other file names.
+
+It refuses:
+
+- a run that is not approved, or whose issue is no longer open;
+- a default branch that has moved from the run's base: the change was checked
+  and reviewed on an older base, so develop it again on the new one;
+- a last round that did not pass exactly the checks the base names, or lacks an
+  approving review of the commit;
+- a local branch that is not at the approved commit, or commits from the base
+  that are not one line of at most 10, or that change no file;
+- on GitHub, the branch at another commit, more than one pull request for it, or
+  any answer that cannot be read.
+
+The worktree need not exist. As for `start`, your `origin/<branch>` must be at
+GitHub's tip of the default branch.
+
 ## Where things are kept
 
 Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
