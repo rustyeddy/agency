@@ -24,6 +24,8 @@ func TestChecksAt(t *testing.T) {
 		"no checks named":    {map[string]string{SettingsFile: bare, "makefile": "a:\ncheck:\n"}, "make check", "makefile"},
 		"first makefile":     {map[string]string{"GNUmakefile": "all:\n", "Makefile": "check:\n"}, "names no checks", ""},
 		"an assignment":      {map[string]string{"Makefile": "check := x\n"}, "names no checks", ""},
+		"a POSIX assignment": {map[string]string{"Makefile": "check ::= x\ncheck :::= x\n"}, "names no checks", ""},
+		"a double colon":     {map[string]string{"Makefile": "check:: vet\n"}, "make check", "Makefile"},
 		"nothing":            {nil, `add a "checks" list`, ""},
 		"other branch":       {map[string]string{SettingsFile: `{"version":1,"default_branch":"dev"}`, "Makefile": "check:\n"}, `default branch is "dev"`, ""},
 		"quotes":             {map[string]string{SettingsFile: settings(`"go test -run 'A B'"`)}, "needs a shell", ""},

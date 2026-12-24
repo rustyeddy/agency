@@ -495,6 +495,16 @@ func (d *delivery) allow(ctx context.Context) error {
 	return nil
 }
 
+// saveResult records a step that ended with err, and returns err. If err is
+// final the record already says so, so that a process that dies next does not
+// leave a run that can be resumed.
+func (d *delivery) saveResult(err error) error {
+	if isFinal(err) {
+		d.report.Outcome, d.report.Reason = OutcomeFailed, err.Error()
+	}
+	return errors.Join(d.save(stepNone), err)
+}
+
 // startCall records that a call is about to be made. Until account replaces it,
 // it is a call of unknown billing and cost.
 func (d *delivery) startCall(step, role string) error {
@@ -544,11 +554,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 	}
 	res, cerr := d.coder.Code(ctx, t.wt.Path, Task{Plan: d.plan, Feedback: feedback})
 	r.Summary = res.Summary
-	err = d.account("coder", res.Billing, res.CostUSD, cerr)
-	if serr := d.save(stepNone); serr != nil {
-		return errors.Join(serr, err)
-	}
-	if err != nil {
+	if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, cerr)); err != nil {
 		return err
 	}
 	if err := t.onBranch(ctx, head); err != nil {
@@ -592,10 +598,10 @@ func (d *delivery) check(ctx context.Context, i int, head string, r *Round) (boo
 	if failed {
 		d.stages[i] = stageCheckFailed
 	}
-	if serr := d.save(stepNone); serr != nil {
-		return false, errors.Join(serr, err)
+	if err := d.saveResult(err); err != nil {
+		return false, err
 	}
-	return failed, err
+	return failed, nil
 }
 
 func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, error) {
@@ -660,22 +666,23 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 	if blocked {
 		d.stages[i] = stageBlocked
 	}
-	if serr := d.save(stepNone); serr != nil {
-		return false, errors.Join(serr, err)
+	if err := d.saveResult(err); err != nil {
+		return false, err
 	}
-	return blocked, err
+	return blocked, nil
 }
 
 // verdict reads the reviewer's answer about head into r.
 func (d *delivery) verdict(ctx context.Context, head, answer string, r *Round) error {
 	v, err := parseVerdict(answer, head)
 	if err != nil {
-		return fmt.Errorf("the review is unusable: %w", err)
+		err = fmt.Errorf("the review is unusable: %w", err)
+	} else {
+		r.Verdict = &v
 	}
-	r.Verdict = &v
-	// Also the last look before an approval is returned.
-	if err := d.tree.intact(ctx, head); err != nil {
-		return fmt.Errorf("after the review: %w", err)
+	// Whatever the answer; also the last look before an approval is returned.
+	if ierr := d.tree.intact(ctx, head); ierr != nil {
+		err = errors.Join(err, fmt.Errorf("after the review: %w", ierr))
 	}
-	return nil
+	return err
 }

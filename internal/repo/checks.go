@@ -8,10 +8,10 @@ import (
 	"strings"
 )
 
-// checkTargetLine finds a "check" target in a Makefile; "check :=" is an
-// assignment, not a target. The same rule as has_make_check in
-// launcher/sdlc_develop.py.
-var checkTargetLine = regexp.MustCompile(`(?m)^check\s*:($|[^=])`)
+// checkTargetLine finds a "check" target in a Makefile, "check:" or "check::".
+// "check :=", "::=" and ":::=" are assignments, not targets; has_make_check in
+// launcher/sdlc_develop.py takes the last two for targets.
+var checkTargetLine = regexp.MustCompile(`(?m)^check\s*::?($|[^:=])`)
 
 // shellSyntax is what a shell would read as more than an ordinary character.
 const shellSyntax = "\"'\\$`|&;<>()*?[]{}~#!"

@@ -245,3 +245,49 @@ func TestFailingToLookIsNotFinal(t *testing.T) {
 		t.Errorf("parentIs: %v", err)
 	}
 }
+
+// The first record after final evidence already says failed: a process that dies
+// right after it leaves nothing to resume.
+func TestFinalEvidenceIsRecordedAtOnce(t *testing.T) {
+	moves := []Check{check("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x")}
+	for name, tt := range map[string]struct {
+		spoil    func(r *rig)
+		revision int // The one after the step.
+	}{
+		"coder refused":    {func(r *rig) { r.coder = FakeCoder{Err: claudecode.ErrExtraUsage} }, 4},
+		"check moves HEAD": {func(r *rig) { r.opts.Checks = moves }, 6},
+		"reviewer refused": {func(r *rig) { r.reviewer = FakeReviewer{Err: codex.ErrToolUse} }, 8},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			tt.spoil(r)
+			report, err := r.deliver(t, context.Background())
+			want(t, report, err, OutcomeFailed, "")
+			rec, err := r.opts.Journal.Get(recordKind, report.RunID, tt.revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var s runState
+			if err := decodeState(rec.Payload, &s); err != nil {
+				t.Fatal(err)
+			}
+			if s.Outcome != OutcomeFailed || s.Reason == "" {
+				t.Errorf("revision %d has outcome %q, reason %q", tt.revision, s.Outcome, s.Reason)
+			}
+		})
+	}
+}
+
+// An unusable answer does not hide what happened to the worktree meanwhile.
+func TestUnusableReviewAndChangedWorktreeIsFinal(t *testing.T) {
+	r := newRig(t)
+	r.reviews = []func(ReviewInput) string{func(ReviewInput) string {
+		writes("summary.txt", "changed\n")(t, r.dir)
+		return "APPROVE"
+	}}
+	report, err := r.deliver(t, context.Background())
+	want(t, report, err, OutcomeFailed, "files differ")
+	if !strings.Contains(report.Reason, "unusable") {
+		t.Errorf("reason = %q", report.Reason)
+	}
+}
