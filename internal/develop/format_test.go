@@ -185,6 +185,7 @@ func TestRefusesImpossibleFormatResults(t *testing.T) {
 		}, "more format results than commands"},
 		"other command":   {func(r m) { result(r, 0, 1)["argv"] = []any{"false"} }, "not of the recorded command"},
 		"after a failure": {func(r m) { result(r, 0, 0)["error"] = "no" }, "went on after"},
+		"after an exit":   {func(r m) { result(r, 0, 0)["exit_code"] = 1 }, "went on after"},
 		"own commit":      {func(r m) { result(r, 0, 0)["commit"] = round(r, 0)["commit"] }, "of another commit"},
 		"the base, later": {func(r m) { result(r, 1, 0)["commit"] = f.base }, "of another commit"},
 	} {

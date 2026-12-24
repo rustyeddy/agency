@@ -339,7 +339,7 @@ func (s *runState) validateFormat(r storedRound, start string) error {
 			return errors.New("a format result is of another commit")
 		case !slices.Equal(f.Argv, s.Format[i].Argv):
 			return errors.New("a format result is not of the recorded command")
-		case f.Err != "" && i != len(r.Format)-1:
+		case (f.ExitCode != 0 || f.Err != "") && i != len(r.Format)-1:
 			return errors.New("format commands went on after a failed one")
 		}
 	}
