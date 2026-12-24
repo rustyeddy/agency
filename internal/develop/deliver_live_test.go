@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/internal/journal"
+	"github.com/rustyeddy/agency/internal/llm"
 )
 
 // A live run of the whole loop: it calls Claude Code once and Codex twice, on
@@ -67,6 +68,53 @@ func TestLiveDeliver(t *testing.T) {
 	}
 	if err := liveSequence(report, 2); err != nil {
 		t.Errorf("%v; report = %+v", err, report)
+	}
+}
+
+// A live run of the paid fallback, billed to an OpenRouter key: both plans are
+// scripted to be out of quota, so the real paid coder and reviewer do the work.
+// AGENCY_LIVE_PAID names the variable that holds the key.
+func TestLivePaid(t *testing.T) {
+	keyEnv := os.Getenv("AGENCY_LIVE_PAID")
+	if keyEnv == "" {
+		t.Skip("set AGENCY_LIVE_PAID to the name of a variable holding an OpenRouter key to make paid calls")
+	}
+	checkout, _ := newCheckout(t)
+	write(t, filepath.Join(checkout, "go.mod"), "module example.invalid/greet\n\ngo 1.25\n", 0o644)
+	write(t, filepath.Join(checkout, "greet.go"), "// Package greet makes greetings.\npackage greet\n", 0o644)
+	gitT(t, checkout, "add", "go.mod", "greet.go")
+	gitT(t, checkout, "commit", "-q", "-m", "greet: start")
+	plan := planFor(gitT(t, checkout, "rev-parse", "HEAD"))
+	plan.Body = "Add `func Greet(name string) string` to greet.go. It returns \"Hello, NAME!\". Change nothing else."
+	j, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = 0.92
+	prices := &Prices{}
+	report, err := Deliver(context.Background(), checkout, plan, Approval{PlanDigest: plan.Digest(), Approver: "tester"},
+		FakeCoder{Err: llm.ErrQuota, Result: Result{Billing: llm.BillingPlan}},
+		FakeReviewer{Err: llm.ErrQuota, Result: ReviewResult{Billing: llm.BillingPlan}},
+		DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, Timeout: 10 * time.Minute, MaxUSD: limit, MaxCalls: 4,
+			PaidCoder:    &OpenRouterCoder{KeyEnv: keyEnv, Prices: prices, Timeout: 5 * time.Minute},
+			PaidReviewer: OpenRouterReviewer{KeyEnv: keyEnv, Prices: prices},
+			CheckOptions: CheckOptions{Image: "docker.io/library/golang:1.25.1-bookworm"},
+			Checks:       []Check{check("go", "vet", "./...")}})
+	for i, r := range report.Rounds {
+		t.Log(describeRound(i, r))
+	}
+	for _, c := range report.Calls {
+		if c.CostUSD != nil {
+			t.Logf("%s, %s: $%.6f", c.Role, c.Billing, *c.CostUSD)
+		} else {
+			t.Logf("%s, %s: cost unknown", c.Role, c.Billing)
+		}
+	}
+	if err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if len(report.Calls) != 4 || report.MeteredUSD == nil || !(*report.MeteredUSD > 0 && *report.MeteredUSD <= capCeiling*limit) {
+		t.Errorf("report = %+v", report)
 	}
 }
 

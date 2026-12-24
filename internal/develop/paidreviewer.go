@@ -108,10 +108,11 @@ func (r OpenRouterReviewer) QuoteReview(ctx context.Context, in ReviewInput) (Qu
 func (r OpenRouterReviewer) ReviewPaid(ctx context.Context, in ReviewInput, room Room) (ReviewResult, error) {
 	out := ReviewResult{Billing: llm.BillingMetered}
 	req, q, key, err := r.prepare(ctx, in)
-	if err == nil && !(q.Least <= room.Ceiling+moneySlack) {
-		err = fmt.Errorf("%w: the call may cost $%.4f", errLimit, q.Least)
+	if err == nil && !(q.Expected <= room.Left+moneySlack && q.Least <= room.Ceiling+moneySlack) {
+		err = fmt.Errorf("%w: the call is expected to cost $%.4f and may cost $%.4f", errLimit, q.Expected, q.Least)
 	}
 	if err != nil {
+		out.CostUSD = new(float64) // Nothing was sent.
 		return out, fmt.Errorf("openrouter reviewer: %w", err)
 	}
 	agent := claude.NewOpenRouter(key, PaidReviewerModel)
@@ -122,16 +123,23 @@ func (r OpenRouterReviewer) ReviewPaid(ctx context.Context, in ReviewInput, room
 	} else if err != nil && notServed(err) {
 		out.CostUSD = new(float64)
 	}
+	other := res.Served.Model != "" && !sameModel(res.Served.Model, PaidReviewerModel)
 	switch {
-	case res.Served.Model != "" && !sameModel(res.Served.Model, PaidReviewerModel):
+	case other:
 		err = fmt.Errorf("another model answered: %q", res.Served.Model)
 	case err != nil:
 		err = fmt.Errorf("the review is unusable: %w", err)
+	case res.Served.Model == "":
+		err = errors.New("the answer has no model, so nothing says which one gave it")
 	default:
 		out.Answer = res.Text
 		return out, nil
 	}
 	// A provider's error text may repeat what it was sent. A new error, so that
 	// nothing of the original can be reached through it.
-	return out, errors.New("openrouter reviewer: " + llm.Redact(strings.ReplaceAll(err.Error(), key, "[redacted]")))
+	err = errors.New("openrouter reviewer: " + llm.Redact(strings.ReplaceAll(err.Error(), key, "[redacted]")))
+	if other {
+		err = final(err)
+	}
+	return out, err
 }

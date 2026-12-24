@@ -177,7 +177,10 @@ func TestPaidStopsAndLimits(t *testing.T) {
 		{"its own quota", call(Result{CostUSD: usd(0.3)}, llm.ErrQuota), OutcomeLimit, "coder", 2, true},
 		{"unknown plan cost", func(p *paidRig) {
 			p.coder = FakeCoder{Err: llm.ErrQuota}
-		}, OutcomeLimit, "unknown cost", 1, true},
+		}, OutcomeLimit, "not confirmed", 1, true},
+		{"unconfirmed plan, costed", func(p *paidRig) {
+			p.coder = FakeCoder{Err: llm.ErrQuota, Result: Result{CostUSD: usd(0.01)}}
+		}, OutcomeLimit, "not confirmed", 1, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newPaidRig(t)
@@ -390,5 +393,15 @@ func TestPlanCallsGoOnAtTheCap(t *testing.T) {
 	}
 	if got := billings(report); got[len(got)-1] == "coder:metered" || !slices.Contains(got, "reviewer:plan") {
 		t.Errorf("calls %v, %v", got, err)
+	}
+}
+
+func TestNoPaidReviewAfterAnUnconfirmedQuota(t *testing.T) {
+	p := newPaidRig(t)
+	p.reviewer = FakeReviewer{Err: llm.ErrQuota, Result: ReviewResult{CostUSD: usd(0.01)}}
+	report, err := p.deliver(t, context.Background())
+	want(t, report, err, OutcomeLimit, "not confirmed")
+	if p.paid != 0 {
+		t.Errorf("%d paid reviews", p.paid)
 	}
 }

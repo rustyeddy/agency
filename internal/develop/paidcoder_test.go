@@ -5,6 +5,7 @@ package develop
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -121,5 +122,35 @@ func TestOpenRouterCoderBudgetReachedIsALimit(t *testing.T) {
 	if !errors.Is(err, errLimit) || !errors.Is(err, claudecode.ErrBudget) || errors.Is(err, llm.ErrQuota) ||
 		got.CostUSD == nil || *got.CostUSD != 0.6 {
 		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+// What fails before a container is started is known to be free, so the run can
+// go on later.
+func TestOpenRouterCoderNotStartedCostsNothing(t *testing.T) {
+	_, dir := fakeWorktree(t)
+	_, claude, _ := fakeLogin(t)
+	podman, seen := fakePodman(t, paidEvents(paidResult))
+	for name, change := range map[string]func(*OpenRouterCoder){
+		"no podman": func(c *OpenRouterCoder) { c.PodmanPath = filepath.Join(t.TempDir(), "gone") },
+		"no claude": func(c *OpenRouterCoder) { c.Path = filepath.Join(t.TempDir(), "gone") },
+		"no key":    func(c *OpenRouterCoder) { c.Getenv = func(string) string { return "" } },
+	} {
+		c := &OpenRouterCoder{Path: claude, PodmanPath: podman, KeyEnv: "K", Prices: sonnetPrice,
+			Getenv: func(string) string { return "key-value" }}
+		change(c)
+		got, err := c.CodePaid(context.Background(), dir, Task{}, Room{Left: 1, Ceiling: 1.1})
+		if err == nil || got.CostUSD == nil || *got.CostUSD != 0 {
+			t.Errorf("%s: %+v %v", name, got, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(seen, "run")); err == nil {
+		t.Error("a container was started")
+	}
+	broken, _ := fakePodman(t, "exit 1")
+	c := &OpenRouterCoder{Path: claude, PodmanPath: broken, KeyEnv: "K", Prices: sonnetPrice,
+		Getenv: func(string) string { return "key-value" }}
+	if got, err := c.CodePaid(context.Background(), dir, Task{}, Room{Left: 1, Ceiling: 1.1}); err == nil || got.CostUSD != nil {
+		t.Errorf("started, no output: %+v %v", got, err)
 	}
 }

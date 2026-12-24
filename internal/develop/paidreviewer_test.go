@@ -86,6 +86,7 @@ func TestOpenRouterReviewerRefuses(t *testing.T) {
 		{"another model", "another model", func(w http.ResponseWriter, _ *http.Request) {
 			reply(w, "openai/gpt-6.2-sol-mini", "end_turn", "x")
 		}, usd(0.02)},
+		{"no model named", "no model", func(w http.ResponseWriter, _ *http.Request) { reply(w, "", "end_turn", "x") }, usd(0.02)},
 		{"no credit", "HTTP 402", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "insufficient credits for "+openRouterKey, http.StatusPaymentRequired)
 		}, usd(0)},
@@ -101,7 +102,19 @@ func TestOpenRouterReviewerRefuses(t *testing.T) {
 				errors.Is(err, llm.ErrQuota) || got.Answer != "" || !reflect.DeepEqual(got.CostUSD, tt.cost) {
 				t.Fatalf("%+v %v", got, err)
 			}
+			if isFinal(err) != (tt.name == "another model") {
+				t.Errorf("final: %t", isFinal(err))
+			}
 		})
+	}
+}
+
+// Prices that rose since the quote are held to both bounds.
+func TestOpenRouterReviewerChecksBothBounds(t *testing.T) {
+	r := reviewerAt(t, func(http.ResponseWriter, *http.Request) { t.Error("sent") })
+	got, err := r.ReviewPaid(context.Background(), ReviewInput{}, Room{Left: 0.01, Ceiling: 5})
+	if !errors.Is(err, errLimit) || got.CostUSD == nil || *got.CostUSD != 0 {
+		t.Errorf("%+v %v", got, err)
 	}
 }
 

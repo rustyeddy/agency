@@ -511,3 +511,20 @@ func TestDevelopQuotaHintThenPaidResume(t *testing.T) {
 		t.Errorf("%s\n%s", stdout.String(), stderr.String())
 	}
 }
+
+func TestNoResumeHintWithAnUnknownCost(t *testing.T) {
+	zero := 0.0
+	for _, tt := range []struct {
+		report develop.Report
+		want   string
+	}{
+		{develop.Report{RunID: "x", Outcome: develop.OutcomeLimit, MaxUSD: 1}, "cannot be resumed"},
+		{develop.Report{RunID: "x", Outcome: develop.OutcomeLimit, MaxUSD: 1, MeteredUSD: &zero}, "agency develop resume x"},
+	} {
+		var out bytes.Buffer
+		(&developFlags{}).hintResume(&out, tt.report, nil)
+		if !strings.Contains(out.String(), tt.want) {
+			t.Errorf("%+v: %s", tt.report, out.String())
+		}
+	}
+}

@@ -826,8 +826,11 @@ func (a *Agent) charge(ev events) *float64 {
 		return nil
 	}
 	if len(models) == 0 {
-		// An error before any request, such as a refused key, names none.
-		if ev.isError && *total == 0 {
+		// A session whose only request was refused, for lack of credit say, has an
+		// empty modelUsage and the HTTP status. A timeout or a server's error does
+		// not show that nothing was charged.
+		refused := ev.apiStatus >= 400 && ev.apiStatus < 500 && ev.apiStatus != 408
+		if ev.isError && *total == 0 && models != nil && refused {
 			return total
 		}
 		return nil
@@ -922,10 +925,10 @@ type events struct {
 	unverified error
 	results    int   // Result events.
 	badResult  error // What checkResult found wrong with any of them.
-	// subtype and modelUsage are the result event's; only the paid mode reads
-	// them.
+	// These are the result event's; only the paid mode reads them.
 	subtype    string
 	modelUsage json.RawMessage
+	apiStatus  int // The HTTP status of an API error; 0 if there is none.
 }
 
 // rateLimitInfo is a rate_limit_event's rate_limit_info, as observed on a real
@@ -1044,8 +1047,10 @@ func parseStream(r io.Reader) events {
 			// Raw, so that a bad value makes only the cost unknown.
 			TotalCost  json.RawMessage `json:"total_cost_usd"`
 			ModelUsage json.RawMessage `json:"modelUsage"`
-			Info       *rateLimitInfo  `json:"rate_limit_info"`
-			Usage      *struct {
+			// Raw for the same reason.
+			APIStatus json.RawMessage `json:"api_error_status"`
+			Info      *rateLimitInfo  `json:"rate_limit_info"`
+			Usage     *struct {
 				// Pointers: an absent count is unknown, never 0.
 				Input      *int `json:"input_tokens"`
 				Output     *int `json:"output_tokens"`
@@ -1096,7 +1101,10 @@ func parseStream(r io.Reader) events {
 				ev.badResult = err
 			}
 			ev.resultSeen, ev.isError = true, e.IsError || e.Subtype != "success"
-			ev.subtype, ev.modelUsage = e.Subtype, e.ModelUsage
+			ev.subtype, ev.modelUsage, ev.apiStatus = e.Subtype, e.ModelUsage, 0
+			if json.Unmarshal(e.APIStatus, &ev.apiStatus) != nil {
+				ev.apiStatus = 0
+			}
 			ev.text = e.Result
 			if ev.isError {
 				ev.errText = e.Result

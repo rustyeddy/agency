@@ -435,6 +435,10 @@ func (f *developFlags) hintResume(stderr io.Writer, report develop.Report, err e
 	if report.RunID == "" || !report.Outcome.Resumable() {
 		return
 	}
+	if report.MaxUSD > 0 && report.MeteredUSD == nil {
+		fmt.Fprintln(stderr, "this run cannot be resumed: a metered call is of unknown cost, so its dollar cap cannot be kept")
+		return
+	}
 	command := "agency develop resume " + report.RunID
 	if f.journalDir != "" {
 		dir, err := f.journalPath()

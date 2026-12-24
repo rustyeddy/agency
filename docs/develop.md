@@ -190,6 +190,9 @@ could not be run, a model CLI crashed, the login was not confirmed before the
 call, the review answer could not be read, or the coder changed nothing. When
 there is doubt, a run is `stopped`. A refused login still counts as a model call.
 
+A run with a dollar cap and a call of unknown cost cannot be resumed, whatever its
+outcome (see [Paid fallback](#paid-fallback)).
+
 After a run you can resume, `start` and `resume` print the command on stderr.
 `resume` uses the recorded plan, checks and check image in a **new**
 worktree, on the run's branch with `-r2`, `-r3` and so on added; edits that were

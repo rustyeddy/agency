@@ -109,7 +109,10 @@ func (c *OpenRouterCoder) QuoteCode(ctx context.Context, _ Task) (Quote, error) 
 
 // CodePaid implements PaidCoder; dir is as for ClaudeCoder.Code.
 func (c *OpenRouterCoder) CodePaid(ctx context.Context, dir string, task Task, room Room) (Result, error) {
-	fail := func(err error) (Result, error) { return Result{}, fmt.Errorf("claude coder: %w", err) }
+	// Until a container is about to be started, a failure is known to be free.
+	fail := func(err error) (Result, error) {
+		return Result{Billing: llm.BillingMetered, CostUSD: new(float64)}, fmt.Errorf("claude coder: %w", err)
+	}
 	if err := requireWorktree(ctx, dir); err != nil {
 		return fail(err)
 	}
@@ -141,8 +144,16 @@ func (c *OpenRouterCoder) CodePaid(ctx context.Context, dir string, task Task, r
 	agent.Tools, agent.PermissionMode = claudeTools, claudePermissionMode
 	agent.Timeout, agent.Strict = timeout, true
 	agent.OpenRouter = &claudecode.OpenRouter{KeyEnv: c.KeyEnv}
+	launch, launched := c.launch(box.podman, box.exe, timeout), false
 	res, err := agent.RunIn(ctx, dir, req, claudecode.WithMaxBudget(budget),
-		claudecode.WithLaunch(c.launch(box.podman, box.exe, timeout)))
+		claudecode.WithLaunch(func(dir string, args, env []string) (claudecode.Command, error) {
+			cmd, err := launch(dir, args, env)
+			launched = launched || err == nil
+			return cmd, err
+		}))
+	if err != nil && !launched {
+		return fail(err)
+	}
 	out := Result{Summary: res.Text, Billing: llm.BillingMetered}
 	if usd, ok := res.Usage.TrustedCost(); ok {
 		out.CostUSD = &usd

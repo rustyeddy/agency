@@ -558,7 +558,11 @@ func (d *delivery) account(role, billing string, cost *float64, callErr error) e
 		d.spent += *cost
 	}
 	if callErr != nil {
-		return fmt.Errorf("%s: %w", role, callErr)
+		note := ""
+		if d.opts.MaxUSD > 0 && billing != llm.BillingPlan && billing != llm.BillingMetered && errors.Is(callErr, llm.ErrQuota) {
+			note = " (that the plan was billed is not confirmed, so no paid call follows)"
+		}
+		return fmt.Errorf("%s: %w%s", role, callErr, note)
 	}
 	if d.opts.MaxUSD > 0 && billing != llm.BillingPlan && cost == nil {
 		return fmt.Errorf("%w: the %s's call is metered and of unknown cost, so the dollar cap cannot be kept", errLimit, role)
@@ -566,11 +570,12 @@ func (d *delivery) account(role, billing string, cost *float64, callErr error) e
 	return nil
 }
 
-// fallsBack reports whether err, of a call of role's plan, moves the role to
-// its paid route: only a quota, never a refusal, whatever else it matches.
+// fallsBack reports whether err, of the last call, one of role's plan, moves the
+// role to its paid route: only a quota, never a refusal, whatever else it
+// matches, and only of a call confirmed to be the plan's.
 func (d *delivery) fallsBack(role string, err error) bool {
 	has := role == "coder" && d.opts.PaidCoder != nil || role == "reviewer" && d.opts.PaidReviewer != nil
-	if !has || !errors.Is(err, llm.ErrQuota) || errors.Is(err, llm.ErrRefused) || isFinal(err) || d.log.broken != nil {
+	if !has || d.report.Calls[len(d.report.Calls)-1].Billing != llm.BillingPlan || !errors.Is(err, llm.ErrQuota) || errors.Is(err, llm.ErrRefused) || isFinal(err) || d.log.broken != nil {
 		return false
 	}
 	if d.planOut == nil {
