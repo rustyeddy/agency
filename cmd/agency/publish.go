@@ -96,20 +96,11 @@ func (f *developFlags) publish(ctx context.Context, runID string, stdout io.Writ
 	for i, c := range changed {
 		files[i] = publish.File(c)
 	}
-	// The body names no file of the repository, as it was or as it would be.
-	var tracked []string
-	for _, sha := range []string{run.Plan.Base, run.Commit} {
-		names, err := local.TrackedFiles(rctx, sha)
-		if err != nil {
-			return err
-		}
-		tracked = append(tracked, names...)
-	}
 	remote, err := readRemote(rctx, local, t.GitHub, branch, run.Commit)
 	if err != nil {
 		return err
 	}
-	return printProposal(stdout, t, publish.New(run, baseBranch, commits, files, tracked), remote)
+	return printProposal(stdout, t, publish.New(run, baseBranch, commits, files), remote)
 }
 
 // pullRequest is one that GitHub already has for the branch.

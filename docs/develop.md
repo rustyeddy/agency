@@ -219,13 +219,11 @@ publish. Give `--journal` if the run is in another one.
 It prints the repository, the issue, the base branch and commit, the run's
 branch, its commits and changed files, whether GitHub already has the branch or
 a pull request for it, the title, the body and a digest of the proposal. The
-title and body hold no text from the issue, the plan or a model, and no file
-names; commit subjects and paths are shown to you only. The body says which
-checks passed and where they ran, that a model reviewed the commit, and that no
-person has. In the body's checks, `<path>` stands for an argument that may name
-a file or a path: one that names a file of the repository at the base or the
-commit, or looks like a path or a file name. Go's `./...` and the test patterns
-of `go test` (`-run`, `-bench`, `-skip`, `-fuzz`) are shown.
+title and body hold no text from the issue, the plan or a model; commit
+subjects and paths are shown to you only. The body says which checks passed and
+where they ran, that a model reviewed the commit, and that no person has. It
+shows each check command as the base commit has it, including any path in it:
+GitHub already has those files. The title and body hold no other file names.
 
 It refuses:
 

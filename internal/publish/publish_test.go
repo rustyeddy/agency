@@ -65,7 +65,7 @@ func TestEvidence(t *testing.T) {
 }
 
 func proposal() Proposal {
-	return New(approved(), "main", []Commit{{SHA: head, Subject: "one"}}, []File{{Status: "A", Path: "a.txt"}}, nil)
+	return New(approved(), "main", []Commit{{SHA: head, Subject: "one"}}, []File{{Status: "A", Path: "a.txt"}})
 }
 
 func TestDigest(t *testing.T) {
@@ -111,38 +111,39 @@ func TestDigest(t *testing.T) {
 }
 
 func TestCommand(t *testing.T) {
+	seen := map[string][]string{}
 	for _, c := range []struct {
-		argv    []string
-		want    string
-		omitted bool
+		argv []string
+		want string
 	}{
-		{[]string{"make", "check"}, "`make check`", false},
-		{[]string{"go", "test", "./..."}, "`go test ./...`", false},
-		{[]string{"go", "test", "./internal/foo"}, "`go test <path>`", true},
-		{[]string{"python3", "/home/operator/check.py"}, "`python3 <path>`", true},
-		{[]string{"./check", "check.py", "~", ".env", "--config=a.yml", "Makefile"}, "`<path> <path> <path> <path> <path> <path>`", true},
-		{[]string{"echo", "a b"}, "`echo \"a b\"`", false},
-		{[]string{"echo", "a", "b"}, "`echo a b`", false},
-		{[]string{"echo", "", "<path>", "a\nb"}, "`echo \"\" \"<path>\" \"a\\nb\"`", false},
-		{[]string{"echo", "a`b"}, "``echo a`b``", false},
-		{[]string{"echo", "``**x**`"}, "``` echo ``**x**` ```", false},
-		// Files of the repository, with nothing in their names to tell.
-		{[]string{"python3", "check"}, "`python3 <path>`", true},
-		{[]string{"cat", "README", ".env", "--from=check"}, "`cat <path> <path> <path>`", true},
-		{[]string{"check", "test"}, "`check test`", false},
-		// Test patterns are not file names.
-		{[]string{"go", "test", "-run", "TestA.Subtest", "./..."}, "`go test -run TestA.Subtest ./...`", false},
-		{[]string{"go", "test", "-run", "TestB.Subtest", "./..."}, "`go test -run TestB.Subtest ./...`", false},
-		{[]string{"go", "test", "-run=TestA/sub", "-bench", "B/x", "-v"}, "`go test -run=TestA/sub -bench B/x -v`", false},
+		{[]string{"make", "check"}, "`make check`"},
+		{[]string{"go", "test", "./..."}, "`go test ./...`"},
+		{[]string{"python3", "/home/operator/check.py", "--config=a.yml"}, "`python3 /home/operator/check.py --config=a.yml`"},
+		{[]string{"echo", "a b"}, "`echo \"a b\"`"},
+		{[]string{"echo", "a", "b"}, "`echo a b`"},
+		{[]string{"echo", `"a b"`}, "`echo \"\\\"a b\\\"\"`"},
+		{[]string{"echo", ""}, "`echo \"\"`"},
+		{[]string{"echo", `""`}, "`echo \"\\\"\\\"\"`"},
+		{[]string{"echo", "a\nb"}, "`echo \"a\\nb\"`"},
+		{[]string{"echo", `a\nb`}, "`echo a\\nb`"},
+		{[]string{"echo", `"a\nb"`}, "`echo \"\\\"a\\\\nb\\\"\"`"},
+		{[]string{"echo", "\xff"}, "`echo \"\\xff\"`"},
+		{[]string{"echo", "<b>"}, "`echo <b>`"},
+		{[]string{"echo", "a`b"}, "``echo a`b``"},
+		{[]string{"echo", "``**x**`"}, "``` echo ``**x**` ```"},
 	} {
-		names := fileNames([]string{"check", "docs/README"})
-		if got, omitted := command(c.argv, names); got != c.want || omitted != c.omitted {
-			t.Errorf("%q: %s %v, want %s %v", c.argv, got, omitted, c.want, c.omitted)
+		got := command(c.argv)
+		if got != c.want {
+			t.Errorf("%q: %s, want %s", c.argv, got, c.want)
 		}
+		if other, ok := seen[got]; ok {
+			t.Errorf("%q and %q give the same span %s", other, c.argv, got)
+		}
+		seen[got] = c.argv
 	}
 	r := approved()
 	r.Rounds[0].Checks[0].Argv = []string{"python3", "/home/operator/check.py"}
-	if body := New(r, "main", nil, nil, nil).Body; strings.Contains(body, "operator/") || !strings.Contains(body, "stands for an argument") {
+	if body := New(r, "main", nil, nil).Body; !strings.Contains(body, "- `python3 /home/operator/check.py`: passed (exit 0)\n") {
 		t.Errorf("body:\n%s", body)
 	}
 }
@@ -160,7 +161,7 @@ func TestBodyHoldsNoPrivateText(t *testing.T) {
 	r.Rounds[0].Summary = mark + "-summary"
 	r.Rounds[0].Checks[0].StdoutTail, r.Rounds[0].Checks[0].StderrTail = mark+"-out", mark+"-err"
 	r.Rounds[0].Verdict.Findings = []develop.Finding{{Path: mark + "-path", Problem: mark + "-problem"}}
-	p := New(r, "main", []Commit{{SHA: head, Subject: mark + "-subject"}}, []File{{Status: "A", Path: mark + "-file"}}, []string{mark + "-file"})
+	p := New(r, "main", []Commit{{SHA: head, Subject: mark + "-subject"}}, []File{{Status: "A", Path: mark + "-file"}})
 	for _, text := range []string{p.Title, p.Body} {
 		if strings.Contains(text, mark) || strings.Contains(text, "98765") {
 			t.Errorf("private text:\n%s", text)
@@ -177,7 +178,7 @@ func TestBodyHoldsNoPrivateText(t *testing.T) {
 		}
 	}
 	r.HostChecks = true
-	if body := New(r, "main", nil, nil, nil).Body; !strings.Contains(body, "operator's machine") || strings.Contains(body, "container") {
+	if body := New(r, "main", nil, nil).Body; !strings.Contains(body, "operator's machine") || strings.Contains(body, "container") {
 		t.Errorf("host checks:\n%s", body)
 	}
 }
