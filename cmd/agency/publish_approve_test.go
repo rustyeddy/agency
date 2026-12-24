@@ -210,6 +210,51 @@ func TestDevelopPublishOutputFails(t *testing.T) {
 	}
 }
 
+// The environment of the child of TestDevelopPublishClosedPipe.
+const (
+	pipeRun    = "AGENCY_TEST_PIPE_RUN"
+	pipeDigest = "AGENCY_TEST_PIPE_DIGEST"
+	pipeBare   = "AGENCY_TEST_PIPE_BARE"
+)
+
+// The test binary runs main in a child whose stdout is a pipe nobody reads: only
+// a real one raises SIGPIPE.
+func TestDevelopPublishClosedPipe(t *testing.T) {
+	if id := os.Getenv(pipeRun); id != "" {
+		pushURL = func(string) string { return os.Getenv(pipeBare) }
+		os.Args = []string{"agency", "develop", "publish", id, "--approve", os.Getenv(pipeDigest)}
+		main()
+		os.Exit(0)
+	}
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer write.Close()
+	if err := read.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var errOut strings.Builder
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDevelopPublishClosedPipe$")
+	cmd.Env = append(os.Environ(), pipeRun+"="+p.run.RunID, pipeDigest+"="+digest, pipeBare+"="+p.bare)
+	cmd.Stdout, cmd.Stderr = write, &errOut
+	err = cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("want exit status 1: %v\n%s", err, errOut.String())
+	}
+	for _, want := range []string{"broken pipe", "may now have branch " + p.branch} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errOut.String())
+		}
+	}
+	if len(p.posts()) != 1 {
+		t.Errorf("%d posts", len(p.posts()))
+	}
+}
+
 func TestDevelopPublishWrongDigest(t *testing.T) {
 	p := newPublishRig(t)
 	_, earlier, _ := p.preview()
@@ -321,15 +366,38 @@ func TestDevelopPublishApprovedRefusesTheRun(t *testing.T) {
 }
 
 func TestDevelopPublishPostFails(t *testing.T) {
-	t.Run("after making it", func(t *testing.T) {
-		p := newPublishRig(t)
-		_, digest, _ := p.preview()
-		p.write(filepath.Join(p.gh, "fail-after"), "")
-		out, err := p.publish(digest)
-		if err != nil || !strings.Contains(out, "(opened; a draft)") || len(p.posts()) != 1 {
-			t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
-		}
-	})
+	const found = `Pull request: #3 "` + pullURL + `" (found after the request to open it failed; a draft)`
+	for name, message := range map[string]string{
+		"after making it": "boom after",
+		// GitHub's refusal when another invocation had just made it.
+		"another made it": "A pull request already exists for acme:branch. (HTTP 422)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPublishRig(t)
+			_, digest, _ := p.preview()
+			p.write(filepath.Join(p.gh, "fail-after"), message)
+			out, err := p.publish(digest)
+			if err != nil || !strings.Contains(out, found) || strings.Contains(out, "opened") || len(p.posts()) != 1 {
+				t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+			}
+		})
+	}
+	// One found this way is checked as one this command opened.
+	for name, c := range map[string]struct{ old, new, want string }{
+		"found, not a draft":   {`"draft":true`, `"draft":false`, "open it failed, but is not a draft"},
+		"found, another title": {pullTitle, "Something else", "open it failed, but its title is"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPublishRig(t)
+			_, digest, _ := p.preview()
+			p.makes(strings.Replace(p.pull(), c.old, c.new, 1))
+			p.write(filepath.Join(p.gh, "fail-after"), "boom after")
+			out, err := p.publish(digest)
+			if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), pullURL) || out != "" || len(p.posts()) != 1 {
+				t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+			}
+		})
+	}
 	t.Run("before making it", func(t *testing.T) {
 		p := newPublishRig(t)
 		_, digest, _ := p.preview()

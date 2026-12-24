@@ -64,7 +64,7 @@ case "$4" in
 	[ -f fail-before ] && { echo "boom before" >&2; exit 1; }
 	cp made pull
 	printf '[%s]' "$(cat made)" > pulls
-	[ -f fail-after ] && { echo "boom after" >&2; exit 1; }
+	[ -f fail-after ] && { cat fail-after >&2; exit 1; }
 	exec cat made ;;
 */issues/*) exec cat issue ;;
 */git/ref/*)

@@ -262,6 +262,8 @@ and an open pull request of it with the same base, head and commit, both in this
 repository, whose body starts with `Closes #N`, is reused, whether or not it is
 still a draft. Any other pull request for the branch, a closed one too, is
 refused with its URL.
+If the request to open the pull request fails and one is then there, the output
+says that it was found after that failure, not that this command opened it.
 
 **If it stops halfway**, GitHub may have the branch, and perhaps a pull request.
 Nothing is removed. Run the same command again: it goes on from what is there.
