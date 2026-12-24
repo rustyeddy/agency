@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/rustyeddy/agency/internal/strictjson"
 )
 
 // SettingsFile is the repository's settings file, read from the base commit.
@@ -23,7 +28,7 @@ const (
 )
 
 // Settings is what a repository tells the workflows about itself. Decoding is
-// strict: an unknown field is an error.
+// strict: see DecodeSettings.
 type Settings struct {
 	Version       int      `json:"version"`
 	DefaultBranch string   `json:"default_branch"`
@@ -32,8 +37,13 @@ type Settings struct {
 	Format        []string `json:"format,omitempty"`       // Formatting commands. Recorded only, as Checks are.
 }
 
-// DecodeSettings parses and validates a settings file.
+// DecodeSettings parses and validates a settings file. It is strict: text that
+// is not UTF-8, trailing data, an unknown field, a field given twice or not
+// spelled exactly, and null in place of a list are errors.
 func DecodeSettings(data []byte) (Settings, error) {
+	if !utf8.Valid(data) {
+		return Settings{}, fmt.Errorf("%s: not valid UTF-8", SettingsFile)
+	}
 	var s Settings
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
@@ -43,7 +53,34 @@ func DecodeSettings(data []byte) (Settings, error) {
 	if err := d.Decode(new(any)); err != io.EOF {
 		return Settings{}, fmt.Errorf("%s: expected a single JSON object", SettingsFile)
 	}
+	if err := checkFields(data); err != nil {
+		return Settings{}, fmt.Errorf("%s: %w", SettingsFile, err)
+	}
 	return s, s.validate()
+}
+
+// checkFields fails for what encoding/json lets through: a field given twice, a
+// name that differs in case from a field's, and a null list.
+func checkFields(data []byte) error {
+	if err := strictjson.CheckObject(data); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		switch name {
+		case "version", "default_branch":
+		case "instructions", "checks", "format":
+			if string(fields[name]) == "null" {
+				return fmt.Errorf("%s: null is not a list", name)
+			}
+		default:
+			return fmt.Errorf("unknown field %q", name)
+		}
+	}
+	return nil
 }
 
 func (s Settings) validate() error {

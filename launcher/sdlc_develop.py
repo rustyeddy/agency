@@ -89,7 +89,18 @@ def blob(git, commit, path, max_bytes):
     size = command(git + ['cat-file', '-s', fields[2]]).stdout.strip()
     if not size.isdigit() or int(size) > max_bytes:
         raise LaunchError(f'{path} at {commit[:12]} is larger than {max_bytes} bytes.')
-    return command(git + ['cat-file', 'blob', fields[2]]).stdout
+    # Read as bytes: `command` decodes by the locale and cannot say which file was not UTF-8.
+    try:
+        result = subprocess.run(git + ['cat-file', 'blob', fields[2]], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LaunchError(f'git could not complete ({type(exc).__name__}).') from exc
+    if result.returncode:
+        raise LaunchError(f'git exited with status {result.returncode}.')
+    try:
+        text = result.stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise LaunchError(f'{path} at {commit[:12]} is not valid UTF-8.') from exc
+    return text.replace('\r\n', '\n').replace('\r', '\n')  # Line endings as `command` reads them.
 
 
 def _no_duplicate_keys(pairs):
@@ -102,7 +113,7 @@ def _no_duplicate_keys(pairs):
 def check_commands(field, commands):
     """Refuse an entry of the list `field` that is not a short, one-line command."""
     for entry in commands:
-        if (not isinstance(entry, str) or not entry.strip() or len(entry) > 256
+        if (not isinstance(entry, str) or not entry.strip() or len(entry.encode('utf-8', 'surrogatepass')) > 256
                 or any(unicodedata.category(c) == 'Cc' for c in entry)):
             raise LaunchError(f'{SETTINGS_FILE}: {field}: {entry!r} is empty, too long or has control characters.')
 
