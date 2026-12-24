@@ -52,6 +52,16 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(LaunchError):
                 d.decode_settings(text)
 
+    def test_accepts_format_commands(self):
+        commands = ['gofmt -w cmd internal', 'x' * 256]
+        self.assertEqual(d.decode_settings(settings(format=commands))['format'], commands)
+        self.assertEqual(d.decode_settings(settings())['format'], [])
+
+    def test_refuses_bad_format_commands(self):
+        for value in ('gofmt -w .', None, ['x'] * 17, [' '], ['x' * 257], ['gofmt\t-w'], [1]):
+            with self.subTest(value=value), self.assertRaisesRegex(LaunchError, 'format'):
+                d.decode_settings(settings(format=value))
+
 
 class CheckDiscoveryTests(unittest.TestCase):
     def setUp(self):
@@ -77,7 +87,8 @@ class CheckDiscoveryTests(unittest.TestCase):
 
     def test_falls_back_to_make_check(self):
         for files in ({'Makefile': 'all:\n\ttrue\ncheck: all\n\ttrue\n'},
-                      {'Makefile': 'check:\n\ttrue\n', '.agency.json': settings()}):
+                      {'Makefile': 'check:\n\ttrue\n', '.agency.json': settings()},
+                      {'Makefile': 'check:\n\ttrue\n', '.agency.json': settings(format=['gofmt -w .'])}):
             with self.subTest(files=sorted(files)):
                 _, checks, source = self.checks(files)
                 self.assertEqual((checks, source), (['make check'], 'Makefile'))

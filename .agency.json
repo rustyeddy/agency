@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "default_branch": "main",
+  "checks": ["make check"],
+  "format": ["gofmt -w cmd internal"]
+}

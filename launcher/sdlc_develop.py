@@ -99,13 +99,24 @@ def _no_duplicate_keys(pairs):
     return dict(pairs)
 
 
+def check_commands(field, commands):
+    """Refuse an entry of the list `field` that is not a short, one-line command."""
+    for entry in commands:
+        if (not isinstance(entry, str) or not entry.strip() or len(entry) > 256
+                or any(unicodedata.category(c) == 'Cc' for c in entry)):
+            raise LaunchError(f'{SETTINGS_FILE}: {field}: {entry!r} is empty, too long or has control characters.')
+
+
 def decode_settings(text):
-    """Strict `.agency.json` decoding; the same rules as the Go side (docs/sdlc.md, Settings)."""
+    """Strict `.agency.json` decoding; the same rules as the Go side (docs/sdlc.md, Settings).
+
+    The `format` commands are validated here, but only `agency develop` runs them.
+    """
     try:
         data = json.loads(text, object_pairs_hook=_no_duplicate_keys)
     except ValueError as exc:
         raise LaunchError(f'{SETTINGS_FILE}: invalid JSON ({exc}).') from exc
-    fields = {'version', 'default_branch', 'instructions', 'checks'}
+    fields = {'version', 'default_branch', 'instructions', 'checks', 'format'}
     if not isinstance(data, dict) or set(data) - fields:
         raise LaunchError(f'{SETTINGS_FILE}: unknown field or not a JSON object.')
     if type(data.get('version')) is not int or data['version'] != SETTINGS_VERSION:
@@ -118,11 +129,13 @@ def decode_settings(text):
         raise LaunchError(f'{SETTINGS_FILE}: at most {MAX_LIST} instructions and {MAX_LIST} checks.')
     if any(not clean_path(p) for p in instructions) or len(set(instructions)) != len(instructions):
         raise LaunchError(f'{SETTINGS_FILE}: instructions must be distinct repository-relative paths.')
-    for check in checks:
-        if (not isinstance(check, str) or not check.strip() or len(check) > 256
-                or any(unicodedata.category(c) == 'Cc' for c in check)):
-            raise LaunchError(f'{SETTINGS_FILE}: checks: {check!r} is empty, too long or has control characters.')
-    return {'version': data['version'], 'default_branch': branch, 'instructions': instructions, 'checks': checks}
+    formats = data.get('format', [])
+    if not isinstance(formats, list) or len(formats) > MAX_LIST:
+        raise LaunchError(f'{SETTINGS_FILE}: format: a list of at most {MAX_LIST} commands.')
+    check_commands('checks', checks)
+    check_commands('format', formats)
+    return {'version': data['version'], 'default_branch': branch, 'instructions': instructions, 'checks': checks,
+            'format': formats}
 
 
 def has_make_check(git, base):
