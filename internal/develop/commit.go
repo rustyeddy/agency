@@ -63,7 +63,8 @@ type startFile struct{ committed, checkedOut entry }
 // openTree must be called on a new worktree, before anything can write in it:
 // it records what checkout put there. If wt.Base is not base, as in a resumed
 // run, it first puts the committed bytes in place of those checkout made of the
-// files that differ from base (see restoreBytes).
+// files that differ from base (see restoreBytes), and fails unless every file
+// and symlink that differs is then as committed.
 func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*tree, error) {
 	if author.Name == "" {
 		author.Name = "agency"
@@ -80,8 +81,9 @@ func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*
 	if err != nil {
 		return nil, err
 	}
+	var differs map[string]bool
 	if wt.Base != base {
-		if err := t.restoreBytes(ctx, files); err != nil {
+		if differs, err = t.restoreBytes(ctx, files); err != nil {
 			return nil, err
 		}
 	}
@@ -90,6 +92,13 @@ func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*
 		if f.mode != gitlinkMode {
 			if b.checkedOut, err = t.onDisk(ctx, f.path, len(f.sha)); err != nil {
 				return nil, fmt.Errorf("record the checkout of %q: %w", f.path, err)
+			}
+			// What differs from base is recorded as committed or not at all.
+			if differs[f.path] && b.checkedOut != asCommitted(f.entry) {
+				if f.mode == symlinkMode {
+					return nil, fmt.Errorf("checkout did not make the symlink %q as committed (core.symlinks?)", f.path)
+				}
+				return nil, fmt.Errorf("%q does not hold the committed bytes or mode", f.path)
 			}
 		}
 		t.start[f.path] = b
@@ -101,29 +110,36 @@ func openTree(ctx context.Context, wt Worktree, base string, author Identity) (*
 // tests.
 var maxRestore = 64 << 20
 
-// restoreBytes makes every file of files that differs from the plan's base hold
-// the raw bytes of its blob, as it did for the checks of the session that
-// committed it, whatever checkout converted it to. Symlinks and gitlinks, and
-// files unchanged from the base, are left as checked out. No symlink is
-// followed.
-func (t *tree) restoreBytes(ctx context.Context, files []file) error {
+// restoreBytes makes every regular file of files that differs from the plan's
+// base hold the raw bytes of its blob, as it did for the checks of the session
+// that committed it, whatever checkout converted it to. It returns the paths
+// that differ, gitlinks apart: symlinks among them too, which it does not make
+// or change, so the caller must see that checkout made them. Gitlinks, and
+// files and symlinks unchanged from the base, are left as checked out. No
+// symlink is followed.
+func (t *tree) restoreBytes(ctx context.Context, files []file) (map[string]bool, error) {
 	list, err := t.files(ctx, t.base)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	base := map[string]entry{}
 	for _, f := range list {
 		base[f.path] = f.entry
 	}
+	differs := map[string]bool{}
 	for _, f := range files {
-		if f.mode == gitlinkMode || f.mode == symlinkMode || base[f.path] == f.entry {
+		if f.mode == gitlinkMode || base[f.path] == f.entry {
+			continue
+		}
+		differs[f.path] = true
+		if f.mode == symlinkMode {
 			continue
 		}
 		if err := t.restoreFile(ctx, f); err != nil {
-			return fmt.Errorf("put the committed bytes of %q in place: %w", f.path, err)
+			return nil, fmt.Errorf("put the committed bytes of %q in place: %w", f.path, err)
 		}
 	}
-	return nil
+	return differs, nil
 }
 
 func (t *tree) restoreFile(ctx context.Context, f file) error {
@@ -284,8 +300,8 @@ func (t *tree) intact(ctx context.Context, head string) error {
 // A file whose mode and blob are those of the commit checked out must be as
 // checkout left it; if an earlier commit changed it, it may also be exactly as
 // committed. What checkout left may legitimately be a conversion of the blob
-// only for a file unchanged from the plan's base: openTree put the committed
-// bytes in place of the others. Every other file must be exactly as committed,
+// only for a file unchanged from the plan's base: openTree saw that the others
+// were as committed. Every other file must be exactly as committed,
 // and there must be none where the checkout had one that commit does not.
 // Gitlinks are left to emptyGitlinks.
 func (t *tree) sameBytes(ctx context.Context, commit string) error {

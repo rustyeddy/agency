@@ -264,7 +264,9 @@ an old worktree or branch: it makes a new worktree on `<branch>-r2`, `-r3` and
 so on, at the last committed round. There, every file that differs from the
 plan's base is given its committed bytes, whatever checkout converted it to, so
 that checks see what was committed; files unchanged from the base stay as
-checked out. A committed round without a result is
+checked out. A symlink that differs from the base is not made by `agency`: if
+checkout did not make it as committed (with `core.symlinks=false`, say), the run
+fails before any check or review. A committed round without a result is
 checked and reviewed again; a round that was not committed is done again.
 Calls, cost and running time carry over. `MaxCalls`, `MaxUSD` and `Timeout` may
 be raised, never lowered; the two fix rounds are fixed. Time while a run was

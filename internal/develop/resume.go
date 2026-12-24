@@ -35,7 +35,9 @@ type ResumeOptions struct {
 // at opts.Dir, on the branch of the run with -r2, -r3 and so on added, at the
 // commit of the last round that was committed, or the plan's base. Files that
 // differ from the plan's base are given their committed bytes there, so that
-// checkout's conversions do not change what is checked. Edits that
+// checkout's conversions do not change what is checked. A symlink that differs
+// and that checkout did not make as committed (with core.symlinks=false, say)
+// ends the run as failed. Edits that
 // were not committed stay in the old worktree and are not used. A round with a
 // commit and no result has all its checks run again and is reviewed; a round
 // whose failed check or blocking findings were recorded is followed by the next

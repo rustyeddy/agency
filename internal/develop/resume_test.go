@@ -951,6 +951,77 @@ grep -q "$cr" untouched.txt && ./run.sh && grep -q -e two -e three summary.txt`)
 	}
 }
 
+// A resumed session does not check or review a tree in which a symlink that
+// differs from the plan's base is not the symlink that was committed.
+func TestResumeSymlinks(t *testing.T) {
+	link := func(t *testing.T, dir, target, name string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, tt := range map[string]struct {
+		link, target string // What round 1 commits, if anything.
+		noSymlinks   bool
+		refused      bool
+	}{
+		"added, no symlinks":      {link: "new-link", target: "doc.txt", noSymlinks: true, refused: true},
+		"retargeted, no symlinks": {link: "base-link", target: "kept.txt", noSymlinks: true, refused: true},
+		"added":                   {link: "new-link", target: "doc.txt"},
+		"retargeted":              {link: "base-link", target: "kept.txt"},
+		"unchanged, no symlinks":  {noSymlinks: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			commitBase(t, r, func(t *testing.T, dir string) { link(t, dir, "doc.txt", "base-link") })
+			f := flowOf(t, r.checkout, r.base)
+			code := f.coder.Func
+			f.coder.Func = func(c context.Context, dir string, task Task) (Result, error) {
+				if task.Feedback == nil && tt.link != "" {
+					link(t, dir, tt.target, tt.link)
+				}
+				return code(c, dir, task)
+			}
+			checked := filepath.Join(t.TempDir(), "checked")
+			opts := f.options(t, &crash{Journal: f.journal, at: 5, after: true}) // Round 1 is committed, not checked.
+			opts.Checks = []Check{check("sh", "-c", "touch '"+checked+"'; grep -q -e two -e three summary.txt")}
+			report, _, _ := f.deliver(t, context.Background(), opts)
+			if _, err := os.Stat(checked); !errors.Is(err, fs.ErrNotExist) || len(f.reviewed) != 0 {
+				t.Fatalf("checked or reviewed before the crash: %v, %d reviews", err, len(f.reviewed))
+			}
+			if tt.noSymlinks {
+				gitT(t, f.checkout, "config", "core.symlinks", "false")
+			}
+			report, err := f.resume(t, context.Background(), report.RunID, ResumeOptions{})
+			if tt.refused {
+				want(t, report, err, OutcomeFailed, fmt.Sprintf("checkout did not make the symlink %q as committed (core.symlinks?)", tt.link))
+				if _, err := os.Stat(checked); !errors.Is(err, fs.ErrNotExist) || len(f.reviewed) != 0 {
+					t.Errorf("checked or reviewed: %v, %d reviews", err, len(f.reviewed))
+				}
+				return
+			}
+			want(t, report, err, OutcomeApproved, "")
+			links := map[string]string{"base-link": "doc.txt"}
+			if tt.link != "" {
+				links[tt.link] = tt.target
+			}
+			for name, target := range links {
+				path := filepath.Join(report.Worktree.Path, name)
+				if tt.noSymlinks {
+					if got := read(t, path); got != target {
+						t.Errorf("%s holds %q, want %q", name, got, target)
+					}
+				} else if got, err := os.Readlink(path); err != nil || got != target {
+					t.Errorf("%s: link to %q, %v; want %q", name, got, err, target)
+				}
+			}
+		})
+	}
+}
+
 // A file too large to put back is an error, not written cut short.
 func TestResumeRestoreTooLarge(t *testing.T) {
 	r := newRig(t)
