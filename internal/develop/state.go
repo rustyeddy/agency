@@ -50,6 +50,7 @@ type runState struct {
 	Plan         storedPlan         `json:"plan"`
 	Approval     storedApproval     `json:"approval"`
 	Checks       []storedCheck      `json:"checks"`
+	Format       []storedCheck      `json:"format,omitempty"`
 	CheckOptions storedCheckOptions `json:"check_options"`
 	Author       storedIdentity     `json:"author"`
 	Limits       storedLimits       `json:"limits"`
@@ -113,6 +114,7 @@ type storedSession struct {
 type storedRound struct {
 	Stage   string         `json:"stage"`
 	Summary string         `json:"summary"`
+	Format  []storedResult `json:"format,omitempty"`
 	Commit  string         `json:"commit"`
 	Checks  []storedResult `json:"checks"`
 	Verdict *Verdict       `json:"verdict"`
@@ -292,6 +294,11 @@ func (s *runState) validate() error {
 		if r.Verdict != nil {
 			verdicts++
 		}
+		// Every round before this one is committed, so commits[i] is what it
+		// started from.
+		if err := s.validateFormat(r, commits[i]); err != nil {
+			return fmt.Errorf("round %d: %w", i+1, err)
+		}
 		if err := s.validateResults(r); err != nil {
 			return fmt.Errorf("round %d: %w", i+1, err)
 		}
@@ -315,6 +322,25 @@ func (s *runState) validate() error {
 		}
 		if !s.passed(s.Rounds[n-1]) {
 			return errors.New("approved without every check passing")
+		}
+	}
+	return nil
+}
+
+// validateFormat fails unless the format results of r could be those of a round
+// that started from the commit start.
+func (s *runState) validateFormat(r storedRound, start string) error {
+	if len(r.Format) > len(s.Format) {
+		return errors.New("more format results than commands")
+	}
+	for i, f := range r.Format {
+		switch {
+		case f.Commit != start:
+			return errors.New("a format result is of another commit")
+		case !slices.Equal(f.Argv, s.Format[i].Argv):
+			return errors.New("a format result is not of the recorded command")
+		case f.Err != "" && i != len(r.Format)-1:
+			return errors.New("format commands went on after a failed one")
 		}
 	}
 	return nil
@@ -378,8 +404,14 @@ func (d *delivery) state(step string) runState {
 	for _, c := range o.Checks {
 		s.Checks = append(s.Checks, storedCheck(c))
 	}
+	for _, c := range o.Format {
+		s.Format = append(s.Format, storedCheck(c))
+	}
 	for i, r := range d.report.Rounds {
 		sr := storedRound{Stage: d.stages[i], Summary: r.Summary, Commit: r.Commit, Verdict: r.Verdict}
+		for _, f := range r.Format {
+			sr.Format = append(sr.Format, storedResult(f))
+		}
 		for _, c := range r.Checks {
 			sr.Checks = append(sr.Checks, storedResult(c))
 		}
@@ -409,8 +441,14 @@ func (s runState) restore() *delivery {
 	for _, c := range s.Checks {
 		d.opts.Checks = append(d.opts.Checks, Check(c))
 	}
+	for _, c := range s.Format {
+		d.opts.Format = append(d.opts.Format, Check(c))
+	}
 	for _, r := range s.Rounds {
 		round := Round{Summary: r.Summary, Commit: r.Commit, Verdict: r.Verdict}
+		for _, f := range r.Format {
+			round.Format = append(round.Format, CheckResult(f))
+		}
 		for _, c := range r.Checks {
 			round.Checks = append(round.Checks, CheckResult(c))
 		}

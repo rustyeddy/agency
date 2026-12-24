@@ -226,6 +226,7 @@ field, or a state this code could not have written is refused.
 | `writer` | Random token of the process that wrote this revision. |
 | `plan`, `approval` | `repo`, `issue`, `base`, `body`; `plan_digest`, `approver`, `approved_at`. |
 | `checks`, `check_options` | `argv` and `timeout_ns` of each; `image`, `timeout_ns`, `host`, `podman_path`, `go_cache`. |
+| `format` | The format commands, as `checks`. Omitted if there are none. |
 | `author` | `name` and `email` of the commits. |
 | `limits` | `max_calls`, `max_usd` (0 is no cap), `timeout_ns`. |
 | `sessions` | One per worktree: `path`, `branch`, `start` commit, random `token`. |
@@ -237,6 +238,12 @@ field, or a state this code could not have written is refused.
 
 A round's `stage` is empty (not committed), `committed` (no result yet),
 `check_failed` or `blocked`.
+
+A round's `format` holds what its format commands did, shaped as its `checks`;
+the `commit` of each is the one the round started from. It and the top-level
+`format` are omitted when empty, so a run without format commands is recorded as
+before and the payload version is still 1. A build without these fields refuses
+a record that has them.
 
 **Write-ahead.** A revision is appended before a worktree is made, before each
 model call and before the checks, and after each of them. If an append fails,

@@ -309,6 +309,32 @@ func TestDevelopStartRefuses(t *testing.T) {
 	}
 }
 
+func TestDevelopFormat(t *testing.T) {
+	r := newDevRig(t)
+	const heading = "Format (from .agency.json at the base, before each commit):\n"
+	out, err := r.start("--host-checks")
+	if err != nil || strings.Contains(out, "Format") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	r.commit("format.sh", "printf 'ONE\\n' > summary.txt\n")
+	r.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["true"],"format":["sh format.sh"]}`)
+	out, err = r.start("--host-checks")
+	if err != nil || !strings.Contains(out, "  \"true\"\n"+heading+"  \"sh format.sh\"\n") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	out, err = r.start("--host-checks", "--approve", r.digest())
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	got := decodeReport(t, out)
+	if got.Outcome != "approved" {
+		t.Fatalf("%s", out)
+	}
+	if text := r.git("cat-file", "blob", got.Worktree.Branch+":summary.txt"); text != "ONE" {
+		t.Errorf("committed %q", text)
+	}
+}
+
 func TestDevelopMakefileCheck(t *testing.T) {
 	r := newDevRig(t)
 	r.commit(".agency.json", `{"version":1,"default_branch":"main"}`)

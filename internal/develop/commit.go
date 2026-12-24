@@ -591,12 +591,9 @@ func (t *tree) changes(ctx context.Context, from, to string) ([]change, error) {
 
 var errNoChange = errors.New("the coder made no change")
 
-// commit commits every change in the worktree on top of prev, which HEAD must
-// still be and the index must have been reset to. No hook, filter, fsmonitor,
-// signing or editor of the repository runs: the commit is made by plumbing
-// commands. ignored is the list of ignored files before the coder ran; none of
-// them may enter the commit.
-func (t *tree) commit(ctx context.Context, prev, message string, ignored map[string]bool) (string, error) {
+// writeTree stages every change in the worktree and returns the tree that holds
+// it. Ignored files that are not in the index are left out.
+func (t *tree) writeTree(ctx context.Context) (string, error) {
 	if _, err := t.git(ctx, nil, listLimit, "add", "--all"); err != nil {
 		return "", err
 	}
@@ -604,7 +601,19 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 	if err != nil {
 		return "", err
 	}
-	next := strings.TrimSpace(out)
+	return strings.TrimSpace(out), nil
+}
+
+// commit commits every change in the worktree on top of prev, which HEAD must
+// still be and the index must have been reset to. No hook, filter, fsmonitor,
+// signing or editor of the repository runs: the commit is made by plumbing
+// commands. ignored is the list of ignored files before the coder ran; none of
+// them may enter the commit.
+func (t *tree) commit(ctx context.Context, prev, message string, ignored map[string]bool) (string, error) {
+	next, err := t.writeTree(ctx)
+	if err != nil {
+		return "", err
+	}
 	diff, err := t.changes(ctx, prev, next)
 	if err != nil {
 		return "", err
@@ -641,7 +650,7 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 		who = append(who, [2]string{role + ".name", t.author.Name}, [2]string{role + ".email", t.author.Email})
 	}
 	who = append(who, [2]string{"commit.gpgSign", "false"}, [2]string{"i18n.commitEncoding", "UTF-8"})
-	out, err = t.git(ctx, who, listLimit, "commit-tree", next, "-p", prev, "-m", message)
+	out, err := t.git(ctx, who, listLimit, "commit-tree", next, "-p", prev, "-m", message)
 	if err != nil {
 		return "", err
 	}

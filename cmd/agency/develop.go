@@ -312,6 +312,10 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	if err != nil {
 		return err
 	}
+	formats, err := local.FormatAt(rctx, base, branch)
+	if err != nil {
+		return err
+	}
 	plan := develop.Plan{Repo: t.GitHub, Issue: t.Number, Base: base, Body: body}
 	calls, timeout := f.maxCalls, f.timeout
 	if calls == 0 {
@@ -322,7 +326,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	}
 
 	if !approved {
-		return preview(stdout, t, plan, branch, commands, source, options, calls, timeout, limit)
+		return preview(stdout, t, plan, branch, commands, source, formats, options, calls, timeout, limit)
 	}
 
 	approver := f.approver
@@ -353,14 +357,10 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	if err != nil {
 		return err
 	}
-	checks := make([]develop.Check, len(commands))
-	for i, argv := range commands {
-		checks[i] = develop.Check{Argv: argv}
-	}
 	coder, reviewer := newAgents(f.coderImage, f.tokenEnv)
 	opts := develop.DeliverOptions{
-		Dir: worktree, Checks: checks, CheckOptions: options, Journal: j, MaxCalls: f.maxCalls, Timeout: f.timeout,
-		MaxUSD: limit,
+		Dir: worktree, Checks: asChecks(commands), Format: asChecks(formats), CheckOptions: options, Journal: j,
+		MaxCalls: f.maxCalls, Timeout: f.timeout, MaxUSD: limit,
 	}
 	if f.paidFallback {
 		opts.PaidCoder, opts.PaidReviewer = newPaidAgents(f.coderImage, f.keyEnv)
@@ -629,16 +629,31 @@ func readPlan(path string) (string, error) {
 	return string(data), nil
 }
 
+// asChecks is the commands as develop runs them; nil if there are none.
+func asChecks(commands [][]string) []develop.Check {
+	var out []develop.Check
+	for _, argv := range commands {
+		out = append(out, develop.Check{Argv: argv})
+	}
+	return out
+}
+
 // preview prints what an approval would be of. The plan is prefixed line by
 // line, so that nothing in it can pass for the text around it.
 func preview(w io.Writer, t target.Target, plan develop.Plan, branch string, checks [][]string, source string,
-	options develop.CheckOptions, calls int, timeout time.Duration, limit float64) error {
+	formats [][]string, options develop.CheckOptions, calls int, timeout time.Duration, limit float64) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %s\nIssue:      #%d %q\n            %s\n", plan.Repo, plan.Issue, t.Title, t.URL)
 	fmt.Fprintf(&b, "Base:       %s at %s\n", branch, plan.Base)
 	fmt.Fprintf(&b, "Checks (from %s at the base):\n", source)
 	for _, argv := range checks {
 		fmt.Fprintf(&b, "  %q\n", strings.Join(argv, " "))
+	}
+	if len(formats) > 0 {
+		fmt.Fprintf(&b, "Format (from %s at the base, before each commit):\n", repo.SettingsFile)
+		for _, argv := range formats {
+			fmt.Fprintf(&b, "  %q\n", strings.Join(argv, " "))
+		}
 	}
 	if options.Host {
 		b.WriteString("Checks run: on this host, with NO isolation\n")

@@ -54,6 +54,19 @@ hidden from you.
 with quotes, variables, pipes, globs or a leading `NAME=value` is refused: put it
 in a script or a make target.
 
+**Format** is optional: `format` in `.agency.json` at the base commit lists
+formatting commands, written as checks are, for example
+`"format": ["gofmt -w cmd internal"]`. There is no Makefile fallback. They run
+after each coder call that changed something, before that round's commit, where
+the checks run, so the commit, the checks and the review see formatted code, and
+a formatting slip costs no model call and no fix round. They may change only
+files the run has already changed (their content or executable bit), so the base
+must already be formatted: any other change, addition or deletion, or a new
+ignored file, ends the run as `failed`. A formatter that keeps a cache in the
+repository must have it turned off. One that fails, times out or cannot be run
+does not end the run: later commands are skipped, its result is in the report,
+and the commit and checks go on.
+
 **Where checks run** is `--check-image`, or else the map's `container`, in
 Podman. `--host-checks` runs them on your machine instead, and needs
 `"trust_host_checks": true` for the repository in the map. Trust alone does not
@@ -183,7 +196,7 @@ none.
 
 `failed` is, for example: the coder or a check moved `HEAD` or the branch or
 changed files it must not; the coder made a nested repository or new ignored
-files; the diff is binary, too large or not text; or a model CLI was refused
+files; a format command changed a file the run had not; the diff is binary, too large or not text; or a model CLI was refused
 because of an API key, extra usage, tools outside its set, or because it
 finished normally without showing that the plan paid. `stopped` is, for example: Podman or an image is missing, a check
 could not be run, a model CLI crashed, the login was not confirmed before the
@@ -194,7 +207,7 @@ A run with a dollar cap and a call of unknown cost cannot be resumed, whatever i
 outcome (see [Paid fallback](#paid-fallback)).
 
 After a run you can resume, `start` and `resume` print the command on stderr.
-`resume` uses the recorded plan, checks and check image in a **new**
+`resume` uses the recorded plan, checks, format commands and check image in a **new**
 worktree, on the run's branch with `-r2`, `-r3` and so on added; edits that were
 not committed stay in the old one. The issue must still be open, and a run with
 host checks still trusted. Limits may be raised, never lowered. A run without a

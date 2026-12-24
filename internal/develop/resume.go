@@ -35,8 +35,8 @@ type ResumeOptions struct {
 
 // Resume goes on with a run of Deliver that did not finish: one with no
 // recorded outcome, whose process died, or one that ended "interrupted",
-// "limit" or "stopped". Every other outcome is final. The plan, approval, checks, author and
-// limits are the recorded ones; the coder and reviewer are not recorded and are
+// "limit" or "stopped". Every other outcome is final. The plan, approval, checks, format
+// commands, author and limits are the recorded ones; the coder and reviewer are not recorded and are
 // given again.
 //
 // No old worktree or branch is used, changed or deleted: a new worktree is made

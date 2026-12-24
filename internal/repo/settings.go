@@ -29,6 +29,7 @@ type Settings struct {
 	DefaultBranch string   `json:"default_branch"`
 	Instructions  []string `json:"instructions,omitempty"` // Files given to the agents, relative to the root.
 	Checks        []string `json:"checks,omitempty"`       // Commands the repository runs. Recorded only: nothing here runs them.
+	Format        []string `json:"format,omitempty"`       // Formatting commands. Recorded only, as Checks are.
 }
 
 // DecodeSettings parses and validates a settings file.
@@ -53,6 +54,8 @@ func (s Settings) validate() error {
 		return fmt.Errorf("%s: default_branch %q is not a branch name", SettingsFile, s.DefaultBranch)
 	case len(s.Instructions) > maxListEntries || len(s.Checks) > maxListEntries:
 		return fmt.Errorf("%s: at most %d instructions and %d checks", SettingsFile, maxListEntries, maxListEntries)
+	case len(s.Format) > maxListEntries:
+		return fmt.Errorf("%s: format: at most %d commands", SettingsFile, maxListEntries)
 	}
 	seen := map[string]bool{}
 	for _, p := range s.Instructions {
@@ -64,9 +67,18 @@ func (s Settings) validate() error {
 		}
 		seen[p] = true
 	}
-	for _, c := range s.Checks {
+	if err := checkCommands("checks", s.Checks); err != nil {
+		return err
+	}
+	return checkCommands("format", s.Format)
+}
+
+// checkCommands fails for a command of the list field that is blank, too long or
+// has control characters.
+func checkCommands(field string, commands []string) error {
+	for _, c := range commands {
 		if strings.TrimSpace(c) == "" || len(c) > 256 || strings.ContainsFunc(c, unicode.IsControl) {
-			return fmt.Errorf("%s: checks: %q is empty, too long or has control characters", SettingsFile, c)
+			return fmt.Errorf("%s: %s: %q is empty, too long or has control characters", SettingsFile, field, c)
 		}
 	}
 	return nil
