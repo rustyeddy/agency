@@ -16,6 +16,10 @@
 // any event stands, whatever later events say. Nor is it accepted unless the
 // whole of the CLI's output could be verified (see Agent).
 // Nothing here reads a credential file.
+//
+// An Agent with OpenRouter set is another, explicit mode: the CLI is billed per
+// use by OpenRouter, and none of the above about the login and the plan applies
+// to it (see OpenRouter).
 package claudecode
 
 import (
@@ -27,10 +31,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -120,6 +126,55 @@ var ErrExtraUsage = fmt.Errorf("claude code call was not confirmed to stay withi
 // outside the configured set. Terminal, like ErrAPIBilling.
 var ErrToolPolicy = fmt.Errorf("claude code offered tools outside the configured set: %w", llm.ErrRefused)
 
+// OpenRouter is the paid mode of an Agent: the CLI talks to OpenRouter with the
+// operator's key and is billed per use. It is never inferred from anything: only
+// an Agent whose OpenRouter field is set is in it, and only that mode gives the
+// CLI the variables of OpenRouterEnvNames.
+//
+// The login is not checked. The init event reports apiKeySource "none" here as
+// for a plan login, and no rate-limit event is reported, so nothing in the
+// output says who pays: the mode does. A call in it is never llm.BillingPlan and
+// never llm.ErrQuota. The other checks stand (the whole output, the tools, one
+// well-formed result), and a failure of them is an error wrapping llm.ErrRefused.
+//
+// Every call needs WithMaxBudget, which becomes --max-budget-usd. The CLI checks
+// that only after each request, so a call can cost more than it by one request.
+//
+// The charge is the CLI's total_cost_usd, returned as Usage.ReportedCost in
+// llm.CostUnitCredits (seen to equal OpenRouter's charge with Claude Code
+// 2.1.358). It is returned only if the result's modelUsage names the asked model
+// alone, with a context window of at most maxPaidContext; else it is unknown.
+type OpenRouter struct {
+	// KeyEnv is the name (not the value) of a host variable holding an
+	// OpenRouter key. The key is removed from what leaves the adapter, as a
+	// TokenEnv token is.
+	KeyEnv string
+}
+
+// The variables of the paid mode.
+const (
+	// AuthTokenVar is where the CLI reads the OpenRouter key.
+	AuthTokenVar = "ANTHROPIC_AUTH_TOKEN"
+	// MaxOutputTokens is the most one request of a paid call may answer with.
+	MaxOutputTokens = 8000
+	// MaxContextTokens is the context window a paid call runs with.
+	MaxContextTokens = 200000
+	openRouterURL    = "https://openrouter.ai/api"
+)
+
+// OpenRouterEnvNames are the variables only the paid mode sets.
+var OpenRouterEnvNames = []string{"ANTHROPIC_BASE_URL", AuthTokenVar, "ANTHROPIC_API_KEY",
+	"CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_1M_CONTEXT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL"}
+
+// ErrBudget is wrapped by the error of a paid call that the CLI ended because it
+// reached --max-budget-usd.
+var ErrBudget = errors.New("claude code: the call reached its --max-budget-usd")
+
+// ErrPaidUnverified is wrapped by the error of a paid call whose output cannot
+// be verified, or that did not run on the key given.
+var ErrPaidUnverified = fmt.Errorf("claude code: the paid call cannot be verified: %w", llm.ErrRefused)
+
 // Agent runs one model through `claude -p`.
 //
 // Billing is confirmed only from output that could be verified as a whole, in
@@ -182,6 +237,9 @@ type Agent struct {
 	// does not unwrap. An encoding of the value that the CLI itself makes
 	// (base64, say) is not recognised.
 	TokenEnv string
+	// OpenRouter, if set, makes every call a paid one; see OpenRouter. TokenEnv
+	// must then be empty.
+	OpenRouter *OpenRouter
 	// Launch, if set, is used by every call that is not given one by
 	// WithLaunch.
 	Launch LaunchFunc
@@ -219,7 +277,16 @@ type LaunchFunc func(dir string, args, env []string) (Command, error)
 // RunOption adjusts one call of RunIn, leaving the Agent as it is.
 type RunOption func(*runConfig)
 
-type runConfig struct{ launch LaunchFunc }
+type runConfig struct {
+	launch LaunchFunc
+	budget float64
+}
+
+// WithMaxBudget gives a paid call its --max-budget-usd. Only an Agent with
+// OpenRouter set takes it, and it needs one.
+func WithMaxBudget(usd float64) RunOption {
+	return func(c *runConfig) { c.budget = usd }
+}
 
 // WithLaunch starts this call's CLI invocations through launch, in place of
 // Agent.Launch.
@@ -318,6 +385,9 @@ func (a *Agent) environ() (env []string, token string, err error) {
 			return nil, "", fmt.Errorf("claude code: Env holds a variable that is not in EnvNames: %w", ErrAPIBilling)
 		}
 	}
+	if a.OpenRouter != nil {
+		return a.paidEnviron(env)
+	}
 	if a.TokenEnv == "" {
 		return env, "", nil
 	}
@@ -332,6 +402,24 @@ func (a *Agent) environ() (env []string, token string, err error) {
 		return nil, "", errUnsetToken
 	}
 	return append(env, TokenVar+"="+token), token, nil
+}
+
+// paidEnviron adds the paid mode's variables to env; token is the key.
+func (a *Agent) paidEnviron(env []string) ([]string, string, error) {
+	if a.TokenEnv != "" {
+		return nil, "", errors.New("claude code: an agent cannot use both a setup token and OpenRouter")
+	}
+	var key string
+	// The name is not echoed: a key given here by mistake must not be printed.
+	if name := a.OpenRouter.KeyEnv; envName.MatchString(name) && a.getenv != nil {
+		key = a.getenv(name)
+	}
+	if key == "" {
+		return nil, "", errors.New("claude code: the variable named for the OpenRouter key is empty or not set")
+	}
+	return append(env, "ANTHROPIC_BASE_URL="+openRouterURL, AuthTokenVar+"="+key, "ANTHROPIC_API_KEY=",
+		"CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(MaxOutputTokens), "CLAUDE_CODE_DISABLE_1M_CONTEXT=1",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "ANTHROPIC_DEFAULT_HAIKU_MODEL="+a.Model), key, nil
 }
 
 // exec runs the CLI, through launch if set. abortErr is a failure to stop a
@@ -494,31 +582,42 @@ func (a *Agent) RunIn(ctx context.Context, dir string, req llm.Request, opts ...
 	if err != nil {
 		return llm.Response{}, err
 	}
+	if paid := a.OpenRouter != nil; paid != (cfg.budget != 0) || cfg.budget < 0 || math.IsNaN(cfg.budget) || math.IsInf(cfg.budget, 0) {
+		return llm.Response{}, errors.New("claude code: a paid call needs a positive budget, and no other call takes one")
+	}
 	env, token, err := a.environ()
 	if err != nil {
 		return llm.Response{}, err
 	}
 	sec := newSecret(token)
-	out, err := a.call(ctx, cfg.launch, dir, req, allowed, mode, env, sec)
+	out, err := a.call(ctx, cfg, dir, req, allowed, mode, env, sec)
 	return sec.response(out, err)
 }
 
 // call is the part of RunIn that runs the CLI. What it returns may still hold
 // the token.
-func (a *Agent) call(ctx context.Context, launch LaunchFunc, dir string, req llm.Request, allowed []string, mode string, env []string, sec secret) (llm.Response, error) {
-	if err := a.checkAuth(ctx, launch, dir, env, sec); err != nil {
-		return llm.Response{}, err
+func (a *Agent) call(ctx context.Context, cfg runConfig, dir string, req llm.Request, allowed []string, mode string, env []string, sec secret) (llm.Response, error) {
+	launch, judge := cfg.launch, a.judge
+	if a.OpenRouter == nil {
+		if err := a.checkAuth(ctx, launch, dir, env, sec); err != nil {
+			return llm.Response{}, err
+		}
+	} else {
+		judge = a.judgePaid
 	}
 	tools := strings.Join(allowed, ",")
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--model", a.Model,
+		"--restricted", "--tools=" + tools, "--allowedTools=" + tools, "--permission-mode", mode,
+		"--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"}
+	if a.OpenRouter != nil {
+		args = append(args, "--max-budget-usd", strconv.FormatFloat(cfg.budget, 'f', -1, 64))
+	}
 	res, runErr, abortErr, lerr := a.exec(ctx, launch, proc.Spec{Dir: dir, Env: env, Limit: outputLimit, Timeout: a.Timeout,
-		Stdin: req.Instructions + "\n\n" + req.Prompt,
-		Args: []string{"-p", "--output-format", "stream-json", "--verbose", "--model", a.Model,
-			"--restricted", "--tools=" + tools, "--allowedTools=" + tools, "--permission-mode", mode,
-			"--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"}}, sec)
+		Stdin: req.Instructions + "\n\n" + req.Prompt, Args: args}, sec)
 	if lerr != nil {
 		return llm.Response{}, lerr
 	}
-	out, err := a.judge(ctx, allowed, sec, res, runErr)
+	out, err := judge(ctx, allowed, sec, res, runErr)
 	err = a.withStderr(err, sec, res.Stderr)
 	if err != nil && abortErr != nil {
 		err = fmt.Errorf("%w; %w", err, abortErr)
@@ -648,6 +747,99 @@ func (a *Agent) judge(ctx context.Context, allowed []string, sec secret, res pro
 	return out, nil
 }
 
+// judgePaid decides what a finished paid call amounts to. Rate-limit events say
+// nothing here: the call is never the plan's, and no error of it is llm.ErrQuota.
+func (a *Agent) judgePaid(ctx context.Context, allowed []string, sec secret, res proc.Result, runErr error) (llm.Response, error) {
+	ev := parse(res.Stdout)
+	shown := ev.redacted(sec)
+	unverified := ev.unverified
+	if res.StdoutTruncated {
+		unverified = errors.New("the output was truncated")
+	}
+	badResult := ev.badResult
+	if ev.results > 1 {
+		badResult = fmt.Errorf("the run had %d result events, want exactly one", ev.results)
+	}
+	usage := ev.usage
+	usage.NotionalCost = nil
+	out := llm.Response{Usage: usage, Served: llm.Served{Model: shown.model}}
+	cut := interrupted(ctx, res, runErr)
+	wrongSource := ev.initSeen && ev.apiKeySource != subscriptionKeySource
+	wrongTools := ev.initSeen && (!subset(ev.tools, allowed) || ev.noTools)
+	if unverified == nil && badResult == nil && ev.results == 1 && !wrongSource {
+		if c := a.charge(ev); c != nil {
+			out.Usage.ReportedCost, out.Usage.CostUnit = c, llm.CostUnitCredits
+		}
+	}
+	// A run that failed may have ended before it could give evidence.
+	unproven := func(err error) error {
+		if (runErr != nil || ev.isError) && !wrongSource && !wrongTools {
+			return llm.MayPass(err)
+		}
+		return err
+	}
+	var err error
+	switch {
+	case unverified != nil:
+		err = unproven(fmt.Errorf("claude code: stream could not be fully verified (%w): %w", unverified, ErrPaidUnverified))
+		if cut {
+			err = fmt.Errorf("%w; %w", err, runErr)
+		}
+	case wrongSource:
+		err = fmt.Errorf("claude code: the session authenticated with apiKeySource %q, not the OpenRouter key: %w",
+			llm.Redact(shown.apiKeySource), ErrPaidUnverified)
+	case wrongTools:
+		err = fmt.Errorf("%w: the session offered %v, not only %v", ErrToolPolicy, llm.Redact(strings.Join(shown.tools, ",")), allowed)
+	case cut:
+		err = fmt.Errorf("claude code: %w", runErr)
+	case !ev.initSeen:
+		err = unproven(fmt.Errorf("claude code: no init message: %w", ErrPaidUnverified))
+	case badResult != nil:
+		err = fmt.Errorf("claude code: %w", badResult)
+	case ev.results == 0 && runErr != nil:
+		err = fmt.Errorf("claude code: the run ended without a result event: %w", runErr)
+	case ev.results == 0:
+		err = errors.New("claude code: the run ended without a result event")
+	case ev.isError && ev.subtype == "error_max_budget_usd":
+		err = fmt.Errorf("%w: %s", ErrBudget, trim(shown.errText))
+	case ev.isError:
+		err = fmt.Errorf("claude code: %s", trim(shown.errText))
+	case runErr != nil:
+		err = fmt.Errorf("claude code: %s", trim(sec.stderrNote(res.Stderr)+" "+runErr.Error()))
+	case ev.text == "":
+		err = errors.New("claude code: response has no text")
+	default:
+		out.Text = shown.text
+	}
+	return out, err
+}
+
+// charge is what a paid call with one good result cost, or nil if that is not
+// known: the result names another model or a larger window than asked for, or no
+// model at all for a figure that is not zero.
+func (a *Agent) charge(ev events) *float64 {
+	total := ev.usage.NotionalCost // total_cost_usd.
+	var models map[string]struct {
+		ContextWindow int `json:"contextWindow"`
+	}
+	if total == nil || len(ev.modelUsage) > 0 && json.Unmarshal(ev.modelUsage, &models) != nil {
+		return nil
+	}
+	if len(models) == 0 {
+		// An error before any request, such as a refused key, names none.
+		if ev.isError && *total == 0 {
+			return total
+		}
+		return nil
+	}
+	for name, m := range models {
+		if name != a.Model || m.ContextWindow <= 0 || m.ContextWindow > MaxContextTokens {
+			return nil
+		}
+	}
+	return total
+}
+
 // remember keeps the windows of a plan call for the next call's quota check.
 func (a *Agent) remember(q *llm.Quota) {
 	if q == nil || len(q.Windows) == 0 {
@@ -730,6 +922,10 @@ type events struct {
 	unverified error
 	results    int   // Result events.
 	badResult  error // What checkResult found wrong with any of them.
+	// subtype and modelUsage are the result event's; only the paid mode reads
+	// them.
+	subtype    string
+	modelUsage json.RawMessage
 }
 
 // rateLimitInfo is a rate_limit_event's rate_limit_info, as observed on a real
@@ -846,9 +1042,10 @@ func parseStream(r io.Reader) events {
 			Result       string   `json:"result"`
 			Errors       []string `json:"errors"`
 			// Raw, so that a bad value makes only the cost unknown.
-			TotalCost json.RawMessage `json:"total_cost_usd"`
-			Info      *rateLimitInfo  `json:"rate_limit_info"`
-			Usage     *struct {
+			TotalCost  json.RawMessage `json:"total_cost_usd"`
+			ModelUsage json.RawMessage `json:"modelUsage"`
+			Info       *rateLimitInfo  `json:"rate_limit_info"`
+			Usage      *struct {
 				// Pointers: an absent count is unknown, never 0.
 				Input      *int `json:"input_tokens"`
 				Output     *int `json:"output_tokens"`
@@ -899,6 +1096,7 @@ func parseStream(r io.Reader) events {
 				ev.badResult = err
 			}
 			ev.resultSeen, ev.isError = true, e.IsError || e.Subtype != "success"
+			ev.subtype, ev.modelUsage = e.Subtype, e.ModelUsage
 			ev.text = e.Result
 			if ev.isError {
 				ev.errText = e.Result

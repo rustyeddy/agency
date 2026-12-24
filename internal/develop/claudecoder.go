@@ -283,36 +283,61 @@ func (c *ClaudeCoder) adapter() (*claudeAdapter, error) {
 
 // launch runs each CLI invocation, `auth status` included, in a new container.
 func (c *ClaudeCoder) launch(podman podmanSetup, exe string, getenv func(string) string, timeout time.Duration) claudecode.LaunchFunc {
+	return launchCoder(podman, timeout, func(run []string, dir string, args, env []string) ([]string, []string, error) {
+		boxArgs, err := c.containerArgs(run, dir, exe, getenv, args)
+		// Of the CLI's host environment only the token goes on: podman copies it
+		// into the container by name.
+		var token []string
+		if c.TokenEnv != "" {
+			for _, v := range env {
+				if strings.HasPrefix(v, claudecode.TokenVar+"=") {
+					token = append(token, v)
+				}
+			}
+		}
+		return boxArgs, token, err
+	})
+}
+
+// launchCoder runs a CLI invocation in a new container. build gives the podman
+// arguments and what to add to the podman client's environment.
+func launchCoder(podman podmanSetup, timeout time.Duration,
+	build func(run []string, dir string, args, env []string) ([]string, []string, error)) claudecode.LaunchFunc {
 	return func(dir string, args, env []string) (claudecode.Command, error) {
 		name, err := containerName("agency-coder-")
 		if err != nil {
 			return claudecode.Command{}, err
 		}
-		boxArgs, err := c.containerArgs(podman.run(name, timeout), dir, exe, getenv, args)
+		boxArgs, extra, err := build(podman.run(name, timeout), dir, args, env)
 		if err != nil {
 			return claudecode.Command{}, err
-		}
-		// Of the CLI's host environment only the token goes on: podman copies it
-		// into the container by name.
-		podmanEnv := slices.Clone(podman.env)
-		if c.TokenEnv != "" {
-			for _, v := range env {
-				if strings.HasPrefix(v, claudecode.TokenVar+"=") {
-					podmanEnv = append(podmanEnv, v)
-				}
-			}
 		}
 		if err := podman.preStart(); err != nil {
 			return claudecode.Command{}, err
 		}
-		return claudecode.Command{Path: podman.path, Args: boxArgs, Env: podmanEnv,
+		return claudecode.Command{Path: podman.path, Args: boxArgs, Env: append(slices.Clone(podman.env), extra...),
 			Abort: func(ctx context.Context) error { return killContainer(ctx, podman, name) }}, nil
 	}
 }
 
 // containerArgs is the podman argument list that runs the claude executable at
-// exe, with args, on the worktree at dir.
+// exe, with args, on the worktree at dir, with the plan's login.
 func (c *ClaudeCoder) containerArgs(run []string, dir, exe string, getenv func(string) string, args []string) ([]string, error) {
+	var login []string // The arguments that give the CLI its login.
+	if c.TokenEnv != "" {
+		login = []string{"--env", claudecode.TokenVar} // The value comes from podman's environment.
+	} else {
+		mount, err := loginMount(getenv)
+		if err != nil {
+			return nil, err
+		}
+		login = []string{"-v", mount}
+	}
+	return c.boxArgs(run, dir, exe, login, args)
+}
+
+// boxArgs is containerArgs with login as what lets the CLI reach a model.
+func (c *ClaudeCoder) boxArgs(run []string, dir, exe string, login, args []string) ([]string, error) {
 	image := c.Image
 	if image == "" {
 		image = defaultCoderImage
@@ -335,16 +360,6 @@ func (c *ClaudeCoder) containerArgs(run []string, dir, exe string, getenv func(s
 	binaryMount, err := volume(binary, boxClaude, "ro")
 	if err != nil {
 		return nil, err
-	}
-	var login []string // The arguments that give the CLI its login.
-	if c.TokenEnv != "" {
-		login = []string{"--env", claudecode.TokenVar} // The value comes from podman's environment.
-	} else {
-		mount, err := loginMount(getenv)
-		if err != nil {
-			return nil, err
-		}
-		login = []string{"-v", mount}
 	}
 	// The tmpfs mounts are owned by root, so they are made writable by all;
 	// only this container's one user can reach them. The second is for the CLI's
@@ -392,6 +407,10 @@ Rules:
 - Do not run git commit or git push.
 - Do not read or change anything outside your working directory.
 - When you finish, report a short summary of what you changed and anything you did not do.`
+	if t.Partial {
+		instructions += `
+- Another session began this step and was cut off: the worktree may hold part of the work. Check what is there and finish it.`
+	}
 	var feedback string
 	if t.Feedback != nil {
 		b, err := json.Marshal(t.Feedback)

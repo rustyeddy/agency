@@ -63,7 +63,9 @@ path in the map must not contain `..`.
 `develop` takes a plan you approved for an issue to a reviewed commit on a new
 local branch: `start`, `resume`, `abandon`, `show` and `list`. It calls models
 and writes to your checkout's repository (a branch and a worktree), and never
-pushes or merges. See [docs/develop.md](docs/develop.md).
+pushes or merges. It uses the `claude` and `codex` subscription plans; a
+[paid fallback](docs/develop.md#paid-fallback) to OpenRouter, under a dollar cap,
+is off unless a command turns it on. See [docs/develop.md](docs/develop.md).
 
 ### OpenRouter
 

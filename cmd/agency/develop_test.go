@@ -418,3 +418,96 @@ func TestDevelopWithoutAJournal(t *testing.T) {
 		t.Error("a journal was made")
 	}
 }
+
+// paid replaces the paid fallback with fakes and counts its use.
+func (r *devRig) paid(made, calls *int, key *string) {
+	old := newPaidAgents
+	r.t.Cleanup(func() { newPaidAgents = old })
+	newPaidAgents = func(_, keyEnv string) (develop.PaidCoder, develop.PaidReviewer) {
+		*made++
+		*key = os.Getenv(keyEnv)
+		quote := develop.Quote{Expected: 0.1, Least: 0.2}
+		return develop.FakePaidCoder{Price: quote, Func: func(ctx context.Context, dir string, _ develop.Task, _ develop.Room) (develop.Result, error) {
+			*calls++
+			cost := 0.5
+			return develop.Result{CostUSD: &cost}, os.WriteFile(filepath.Join(dir, "summary.txt"), []byte("one\n"), 0o644)
+		}}, develop.FakePaidReviewer{Price: quote}
+	}
+}
+
+func TestDevelopPaidFlags(t *testing.T) {
+	r := newDevRig(t)
+	made, calls, key := 0, 0, ""
+	r.paid(&made, &calls, &key)
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("MY_KEY", "or-secret-value")
+	digest := r.digest()
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--max-usd", "5"}, "need --paid-fallback"},
+		{[]string{"--openrouter-key-env", "MY_KEY"}, "need --paid-fallback"},
+		{[]string{"--paid-fallback=false", "--max-usd", "5"}, "need --paid-fallback"},
+		{[]string{"--paid-fallback"}, "needs --max-usd"},
+		{[]string{"--paid-fallback", "--max-usd", "0"}, "positive"},
+		{[]string{"--paid-fallback", "--max-usd", "-1"}, "positive"},
+		{[]string{"--paid-fallback", "--max-usd", "NaN"}, "positive"},
+		{[]string{"--paid-fallback", "--max-usd", "+Inf"}, "positive"},
+		{[]string{"--paid-fallback", "--max-usd", "5"}, "empty or not set"},
+		{[]string{"--paid-fallback", "--max-usd", "5", "--openrouter-key-env", "or-pasted-key"}, "empty or not set"},
+	} {
+		out, err := r.start(append([]string{"--host-checks", "--approve", digest}, c.args...)...)
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "or-pasted-key") || out != "" {
+			t.Errorf("%v: %v\n%s", c.args, err, out)
+		}
+	}
+	r.nothingWritten()
+
+	out, err := r.start("--host-checks")
+	if err != nil || !strings.Contains(out, "Paid:       off") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	out, err = r.start("--host-checks", "--paid-fallback", "--max-usd", "2", "--openrouter-key-env", "MY_KEY")
+	for _, want := range []string{"Paid:       ON", "anthropic/claude-sonnet-5.6", "openai/gpt-6.2-sol", "cap $2 ", "over $2.2 (110%)"} {
+		if err != nil || !strings.Contains(out, want) || strings.Contains(out, "or-secret-value") {
+			t.Errorf("preview lacks %q: %v\n%s", want, err, out)
+		}
+	}
+	if made != 0 {
+		t.Errorf("the paid agents were made %d times", made)
+	}
+	r.nothingWritten()
+}
+
+func TestDevelopQuotaHintThenPaidResume(t *testing.T) {
+	r := newDevRig(t)
+	made, calls, key := 0, 0, ""
+	r.paid(&made, &calls, &key)
+	t.Setenv("OPENROUTER_API_KEY", "or-secret-value")
+	r.coder = func(context.Context, string) error { return llm.ErrQuota }
+	digest := r.digest()
+	var stdout, stderr bytes.Buffer
+	err := execute(context.Background(), []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest}, &stdout, &stderr)
+	got := decodeReport(t, stdout.String())
+	if err == nil || got.Outcome != "limit" || made != 0 || !strings.Contains(stderr.String(), "--paid-fallback --max-usd N") {
+		t.Fatalf("%v, %d made\n%s\n%s", err, made, stdout.String(), stderr.String())
+	}
+	// Each resume has to ask again.
+	if out, err := runCLI(t, "develop", "resume", got.RunID, "--max-usd", "3"); err == nil || !strings.Contains(err.Error(), "--paid-fallback") || out != "" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := runCLI(t, "develop", "resume", got.RunID, "--paid-fallback"); err == nil || !strings.Contains(err.Error(), "needs --max-usd") || out != "" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	err = execute(context.Background(), []string{"develop", "resume", got.RunID, "--paid-fallback", "--max-usd", "3"}, &stdout, &stderr)
+	if err != nil || made != 1 || calls != 1 || key != "or-secret-value" {
+		t.Fatalf("%v, %d made, %d calls\n%s\n%s", err, made, calls, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "paid fallback ON") || strings.Contains(stderr.String()+stdout.String(), "or-secret-value") ||
+		!strings.Contains(stdout.String(), `"billing": "metered"`) || !strings.Contains(stdout.String(), `"max_usd": 3`) {
+		t.Errorf("%s\n%s", stdout.String(), stderr.String())
+	}
+}

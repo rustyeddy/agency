@@ -487,7 +487,6 @@ func TestResumeCallLimit(t *testing.T) {
 	refused(t, f, id, ResumeOptions{MaxCalls: 3}, "raise MaxCalls")
 	refused(t, f, id, ResumeOptions{MaxCalls: 2}, "lower than")
 	refused(t, f, id, ResumeOptions{MaxCalls: 9, Timeout: time.Hour}, "lower than") // Recorded: 2 hours.
-	refused(t, f, id, ResumeOptions{MaxCalls: 9, MaxUSD: 1}, "lower than")          // No cap is the highest.
 	refused(t, f, id, ResumeOptions{MaxCalls: -1}, "negative")
 	report, err = f.resume(t, context.Background(), id, ResumeOptions{MaxCalls: 5})
 	want(t, report, err, OutcomeApproved, "")

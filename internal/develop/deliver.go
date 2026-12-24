@@ -70,15 +70,28 @@ type DeliverOptions struct {
 	MaxCalls int // Model calls, coder's and reviewer's. Zero means 6.
 	// MaxUSD caps what metered calls (those not billed to a plan) may cost
 	// together; zero means no cap. With a cap, a metered call of unknown cost
-	// ends the run. No call is started once the cap is reached, but the call that
-	// reaches it may pass it.
+	// ends the run. Once the cap is reached no paid call is started, and no other
+	// call either if one of those was metered; the plans' calls go on. A paid call
+	// is started only if it is expected to fit under what is left, and is held to
+	// a hard maximum that keeps the total within 110% of the cap. A call of the
+	// plan's route that turns out to have been metered has no such maximum.
 	MaxUSD float64
+
+	// PaidCoder and PaidReviewer are the paid fallback; nil means none, and then
+	// a plan's quota ends the run. Either needs a MaxUSD. When a call of Coder or
+	// Reviewer fails with llm.ErrQuota, and not llm.ErrRefused, the paid route
+	// serves the same step once, as a second call, and has that role for the rest
+	// of the session. llm.ErrRefused never reaches it.
+	PaidCoder    PaidCoder
+	PaidReviewer PaidReviewer
 }
 
 // Call is one model call that was made.
 type Call struct {
-	Role    string   `json:"role"`    // "coder" or "reviewer".
-	Billing string   `json:"billing"` // llm.BillingPlan, or anything else for metered or unconfirmed.
+	Role string `json:"role"` // "coder" or "reviewer".
+	// Billing is llm.BillingPlan, llm.BillingMetered for a paid call that
+	// finished, or anything else for unconfirmed.
+	Billing string   `json:"billing"`
 	CostUSD *float64 `json:"cost_usd"`
 }
 
@@ -124,6 +137,8 @@ type Report struct {
 	Commit string  `json:"commit"`
 	Rounds []Round `json:"rounds"`
 	Calls  []Call  `json:"calls"`
+	// MaxUSD is the run's dollar cap; zero means none.
+	MaxUSD float64 `json:"max_usd"`
 	// MeteredUSD is the total reported cost of the metered calls. Nil means it is
 	// unknown, because one of them reported none; it is not zero.
 	MeteredUSD *float64 `json:"metered_usd"`
@@ -132,6 +147,7 @@ type Report struct {
 // describe fills in what the run was asked to do.
 func (d *delivery) describe() {
 	o := d.opts.CheckOptions
+	d.report.MaxUSD = d.opts.MaxUSD
 	d.report.Plan, d.report.HostChecks, d.report.CheckImage = d.plan, o.Host, o.Image
 	if o.Host {
 		d.report.CheckImage = "" // Not used.
@@ -312,6 +328,9 @@ type delivery struct {
 	began    time.Time       // When this session began.
 	prior    time.Duration   // Running time of the sessions before it.
 	log      runLog
+	// planOut holds, for each role whose plan reached its quota in this session,
+	// the error that said so. The paid route has the role from then on.
+	planOut map[string]error
 }
 
 // validate checks what can be checked before anything is written.
@@ -328,6 +347,8 @@ func (d *delivery) validate() error {
 		return errors.New("a check image is required unless host execution is asked for")
 	case o.Timeout < 0 || o.MaxCalls < 0 || o.MaxUSD < 0 || math.IsNaN(o.MaxUSD) || math.IsInf(o.MaxUSD, 0):
 		return errors.New("a limit is negative or not a number")
+	case (o.PaidCoder != nil || o.PaidReviewer != nil) && o.MaxUSD == 0:
+		return errors.New("a paid fallback needs a dollar cap")
 	}
 	return recordable(d.plan, d.approval, o)
 }
@@ -489,10 +510,20 @@ func (d *delivery) allow(ctx context.Context) error {
 		return ctx.Err()
 	case len(d.report.Calls) >= d.opts.MaxCalls:
 		return fmt.Errorf("%w: %d model calls were made", errLimit, len(d.report.Calls))
-	case d.opts.MaxUSD > 0 && d.spent >= d.opts.MaxUSD:
+	case d.capBlocks():
 		return fmt.Errorf("%w: metered calls cost $%.4f of a $%.4f cap", errLimit, d.spent, d.opts.MaxUSD)
 	}
 	return nil
+}
+
+// capBlocks reports whether the dollar cap is reached and keeps even the plans'
+// routes from another call. What paid calls cost does not: a plan call adds
+// nothing to it, and it may be what makes the paid work of use. But if a call
+// not made as a paid one was not billed to its plan, the next may not be either.
+func (d *delivery) capBlocks() bool {
+	return d.opts.MaxUSD > 0 && d.spent >= d.opts.MaxUSD && slices.ContainsFunc(d.report.Calls, func(c Call) bool {
+		return c.Billing != llm.BillingPlan && c.Billing != llm.BillingMetered
+	})
 }
 
 // saveResult records a step that ended with err, and returns err. If err is
@@ -535,10 +566,37 @@ func (d *delivery) account(role, billing string, cost *float64, callErr error) e
 	return nil
 }
 
+// fallsBack reports whether err, of a call of role's plan, moves the role to
+// its paid route: only a quota, never a refusal, whatever else it matches.
+func (d *delivery) fallsBack(role string, err error) bool {
+	has := role == "coder" && d.opts.PaidCoder != nil || role == "reviewer" && d.opts.PaidReviewer != nil
+	if !has || !errors.Is(err, llm.ErrQuota) || errors.Is(err, llm.ErrRefused) || isFinal(err) || d.log.broken != nil {
+		return false
+	}
+	if d.planOut == nil {
+		d.planOut = map[string]error{}
+	}
+	d.planOut[role] = err
+	return true
+}
+
+// paidStop is err, which kept a paid call from starting after planErr. A limit
+// still says that a quota led to it.
+func paidStop(planErr, err error) error {
+	if errors.Is(err, errLimit) {
+		return fmt.Errorf("%w (after %w)", err, planErr)
+	}
+	// Not wrapped: what stopped the paid route is the error, not the quota.
+	return fmt.Errorf("the paid route cannot be used: %w (after %v)", err, planErr)
+}
+
 // code has the coder work on top of head and commits what it did.
 func (d *delivery) code(ctx context.Context, round int, head string, feedback *Feedback, r *Round) error {
-	if err := d.allow(ctx); err != nil {
-		return err
+	planErr := d.planOut["coder"]
+	if planErr == nil {
+		if err := d.allow(ctx); err != nil {
+			return err
+		}
 	}
 	t := d.tree
 	ignored, err := t.ignored(ctx)
@@ -549,14 +607,67 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 	if err != nil {
 		return err
 	}
+	task := Task{Plan: d.plan, Feedback: feedback}
+	if planErr == nil {
+		if err := d.startCall(stepCoder, "coder"); err != nil {
+			return err
+		}
+		res, cerr := d.coder.Code(ctx, t.wt.Path, task)
+		r.Summary = res.Summary
+		if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, cerr)); err != nil {
+			if !d.fallsBack("coder", err) {
+				return err
+			}
+			planErr, task.Partial = err, true
+			// Before another coder goes on with what this one left.
+			if err := d.inspect(ctx, head, nested, ignored); err != nil {
+				return err
+			}
+		}
+	}
+	if planErr != nil {
+		if err := d.paidCode(ctx, task, planErr, r); err != nil {
+			return err
+		}
+	}
+	if err := d.inspect(ctx, head, nested, ignored); err != nil {
+		return err
+	}
+	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
+	sha, err := t.commit(ctx, head, message, ignored)
+	r.Commit = sha
+	if err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// paidCode is the paid route's call of the coder.
+func (d *delivery) paidCode(ctx context.Context, task Task, planErr error, r *Round) error {
+	if err := d.allow(ctx); err != nil {
+		return paidStop(planErr, err)
+	}
+	quote, err := d.opts.PaidCoder.QuoteCode(ctx, task)
+	if err != nil {
+		return paidStop(planErr, err)
+	}
+	room, err := d.afford("coder", quote)
+	if err != nil {
+		return paidStop(planErr, err)
+	}
 	if err := d.startCall(stepCoder, "coder"); err != nil {
 		return err
 	}
-	res, cerr := d.coder.Code(ctx, t.wt.Path, Task{Plan: d.plan, Feedback: feedback})
+	res, cerr := d.opts.PaidCoder.CodePaid(ctx, d.tree.wt.Path, task, room)
 	r.Summary = res.Summary
-	if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, cerr)); err != nil {
-		return err
-	}
+	return d.saveResult(d.account("coder", llm.BillingMetered, res.CostUSD, cerr))
+}
+
+// inspect looks at what a coder call left: it fails if HEAD, the branch or .git
+// changed, a nested repository or a new ignored file was made. It resets the
+// index to head.
+func (d *delivery) inspect(ctx context.Context, head string, nested, ignored map[string]bool) error {
+	t := d.tree
 	if err := t.onBranch(ctx, head); err != nil {
 		return fmt.Errorf("after the coder: %w", err)
 	}
@@ -577,12 +688,6 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 	}
 	if n := added(ignored, now); len(n) > 0 {
 		return final(fmt.Errorf("the coder left new ignored files, which checks would see but the commit would not hold: %s", names(n)))
-	}
-	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
-	sha, err := t.commit(ctx, head, message, ignored)
-	r.Commit = sha
-	if err != nil {
-		return fmt.Errorf("commit: %w", err)
 	}
 	return nil
 }
@@ -650,15 +755,29 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 	if err != nil {
 		return false, err
 	}
-	if err := d.allow(ctx); err != nil {
-		return false, err
+	in := ReviewInput{Plan: d.plan, Base: d.plan.Base, Commit: head, Diff: diff, Checks: r.Checks, Previous: previous}
+	var res ReviewResult
+	planErr := d.planOut["reviewer"]
+	if planErr == nil {
+		if err := d.allow(ctx); err != nil {
+			return false, err
+		}
+		if err := d.startCall(stepReview, "reviewer"); err != nil {
+			return false, err
+		}
+		var rerr error
+		res, rerr = d.reviewer.Review(ctx, in)
+		err = d.account("reviewer", res.Billing, res.CostUSD, rerr)
+		if d.fallsBack("reviewer", err) {
+			planErr = err
+			if serr := d.saveResult(nil); serr != nil {
+				return false, errors.Join(serr, err)
+			}
+		}
 	}
-	if err := d.startCall(stepReview, "reviewer"); err != nil {
-		return false, err
+	if planErr != nil {
+		res, err = d.paidReview(ctx, in, planErr)
 	}
-	res, rerr := d.reviewer.Review(ctx, ReviewInput{Plan: d.plan, Base: d.plan.Base, Commit: head, Diff: diff,
-		Checks: r.Checks, Previous: previous})
-	err = d.account("reviewer", res.Billing, res.CostUSD, rerr)
 	if err == nil {
 		err = d.verdict(ctx, head, res.Answer, r)
 	}
@@ -670,6 +789,28 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 		return false, err
 	}
 	return blocked, nil
+}
+
+// paidReview is the paid route's call of the reviewer. Its result is not yet
+// recorded.
+func (d *delivery) paidReview(ctx context.Context, in ReviewInput, planErr error) (ReviewResult, error) {
+	var none ReviewResult
+	if err := d.allow(ctx); err != nil {
+		return none, paidStop(planErr, err)
+	}
+	quote, err := d.opts.PaidReviewer.QuoteReview(ctx, in)
+	if err != nil {
+		return none, paidStop(planErr, err)
+	}
+	room, err := d.afford("reviewer", quote)
+	if err != nil {
+		return none, paidStop(planErr, err)
+	}
+	if err := d.startCall(stepReview, "reviewer"); err != nil {
+		return none, err
+	}
+	res, rerr := d.opts.PaidReviewer.ReviewPaid(ctx, in, room)
+	return res, d.account("reviewer", llm.BillingMetered, res.CostUSD, rerr)
 }
 
 // verdict reads the reviewer's answer about head into r.
