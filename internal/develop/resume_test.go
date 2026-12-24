@@ -1118,6 +1118,8 @@ func TestRefusesImpossibleRecords(t *testing.T) {
 	}{
 		"too many calls": {func(r m) { object(r, "limits")["max_calls"] = 4 }, "more calls than the limit"},
 		"missing calls":  {func(r m) { delete(r, "calls") }, "fewer calls"},
+		"bad model":      {func(r m) { element(r, "calls", 0)["model"] = "a b" }, "unusable model name"},
+		"bad served":     {func(r m) { element(r, "calls", 0)["served"] = "`x`" }, "unusable model name"},
 		"missing checks": {func(r m) { delete(r, "checks") }, "no checks"},
 		"too few coder calls": {func(r m) { element(r, "calls", 0)["role"] = "reviewer" },
 			"fewer calls"},

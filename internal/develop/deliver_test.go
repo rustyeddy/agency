@@ -795,7 +795,7 @@ esac`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Answer != "ANSWER" || res.Billing != llm.BillingPlan || res.CostUSD != nil {
+	if res.Answer != "ANSWER" || res.Billing != llm.BillingPlan || res.CostUSD != nil || res.Model != "gpt-6.2-sol" || res.Served != "" {
 		t.Errorf("result = %+v", res)
 	}
 	argv := read(t, filepath.Join(data, "argv"))

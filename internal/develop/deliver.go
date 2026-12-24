@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
 	"time"
 	"unicode/utf8"
@@ -96,6 +97,20 @@ type Call struct {
 	// finished, or anything else for unconfirmed.
 	Billing string   `json:"billing"`
 	CostUSD *float64 `json:"cost_usd"`
+	// Model is the model asked for and Served the one the provider says
+	// answered. Either is empty if not known, as for a call that was cut off.
+	Model  string `json:"model,omitempty"`
+	Served string `json:"served,omitempty"`
+}
+
+var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$`)
+
+// recordedName is name if it can be recorded as a model's, or else empty.
+func recordedName(name string) string {
+	if modelName.MatchString(name) {
+		return name
+	}
+	return ""
 }
 
 // Round is what one round of a delivery did. Fields of steps it did not reach
@@ -557,9 +572,10 @@ func (d *delivery) startCall(step, role string) error {
 	return d.save(step)
 }
 
-// account records what the call that was started did. callErr is the call's own
-// error, which matters more than what the call cost.
-func (d *delivery) account(role, billing string, cost *float64, callErr error) error {
+// account records what the call that was started did. model and served are as in
+// Result. callErr is the call's own error, which matters more than what the call
+// cost.
+func (d *delivery) account(role, billing string, cost *float64, model, served string, callErr error) error {
 	if cost != nil && (*cost < 0 || math.IsNaN(*cost) || math.IsInf(*cost, 0)) {
 		cost = nil
 	}
@@ -567,7 +583,8 @@ func (d *delivery) account(role, billing string, cost *float64, callErr error) e
 		c := *cost
 		cost = &c
 	}
-	d.report.Calls[len(d.report.Calls)-1] = Call{Role: role, Billing: billing, CostUSD: cost}
+	d.report.Calls[len(d.report.Calls)-1] = Call{Role: role, Billing: billing, CostUSD: cost,
+		Model: recordedName(model), Served: recordedName(served)}
 	if billing != llm.BillingPlan && cost != nil {
 		d.spent += *cost
 	}
@@ -633,7 +650,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 		}
 		res, cerr := d.coder.Code(ctx, t.wt.Path, task)
 		r.Summary = res.Summary
-		if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, cerr)); err != nil {
+		if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, res.Model, res.Served, cerr)); err != nil {
 			if !d.fallsBack("coder", err) {
 				return err
 			}
@@ -682,7 +699,7 @@ func (d *delivery) paidCode(ctx context.Context, task Task, planErr error, r *Ro
 	}
 	res, cerr := d.opts.PaidCoder.CodePaid(ctx, d.tree.wt.Path, task, room)
 	r.Summary = res.Summary
-	return d.saveResult(d.account("coder", llm.BillingMetered, res.CostUSD, cerr))
+	return d.saveResult(d.account("coder", llm.BillingMetered, res.CostUSD, res.Model, res.Served, cerr))
 }
 
 // format runs the format commands, if there are any and the coder changed
@@ -853,7 +870,7 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 		}
 		var rerr error
 		res, rerr = d.reviewer.Review(ctx, in)
-		err = d.account("reviewer", res.Billing, res.CostUSD, rerr)
+		err = d.account("reviewer", res.Billing, res.CostUSD, res.Model, res.Served, rerr)
 		if d.fallsBack("reviewer", err) {
 			planErr = err
 			if serr := d.saveResult(nil); serr != nil {
@@ -896,7 +913,7 @@ func (d *delivery) paidReview(ctx context.Context, in ReviewInput, planErr error
 		return none, err
 	}
 	res, rerr := d.opts.PaidReviewer.ReviewPaid(ctx, in, room)
-	return res, d.account("reviewer", llm.BillingMetered, res.CostUSD, rerr)
+	return res, d.account("reviewer", llm.BillingMetered, res.CostUSD, res.Model, res.Served, rerr)
 }
 
 // verdict reads the reviewer's answer about head into r.

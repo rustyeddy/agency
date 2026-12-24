@@ -112,10 +112,12 @@ func Evidence(r develop.Report, required [][]string) error {
 	return nil
 }
 
-// New is the proposal for the run of r, which must have passed Evidence. The
-// title and body hold no text from the issue, the plan or a model, except that
-// the body shows the check commands as they are: they are read from files
-// committed at the base, which GitHub already has.
+// New is the proposal for the run of r, which must have passed Evidence and
+// whose commits Scan must have found no problem in. The title and body hold no
+// text from the issue, the plan or a model, with two exceptions in the body: the
+// check commands as they are, which are read from files committed at the base
+// that GitHub already has, and the names of the models, which develop records
+// only if they are made of a few plain characters.
 func New(r develop.Report, baseBranch string, commits []Commit, files []File) Proposal {
 	return Proposal{
 		Repo: r.Plan.Repo, Issue: r.Plan.Issue, RunID: r.RunID, Base: r.Plan.Base, BaseBranch: baseBranch,
@@ -150,8 +152,51 @@ func body(r develop.Report) string {
 	}
 	fmt.Fprintf(&b, "\n## Review\n\nAn independent model review approved this exact commit, after %d round(s), with %d non-blocking finding(s).\n",
 		len(r.Rounds), findings)
+	var coder, reviewer []develop.Call
+	for _, c := range r.Calls {
+		switch c.Role {
+		case "coder":
+			coder = append(coder, c)
+		case "reviewer":
+			reviewer = []develop.Call{c} // The last one gave the verdict.
+		}
+	}
+	fmt.Fprintf(&b, "\n- Written by: %s\n- Reviewed by: %s\n", models(coder), models(reviewer))
 	b.WriteString("\n## Not checked\n\nNo person has reviewed this change. Nothing here is permission to merge it.\n")
+	b.WriteString("Each commit was searched for well-known secret formats and unexpected files, which does not prove that there are none.\n")
 	return b.String()
+}
+
+// models names each different model of calls once, in the order of their first
+// calls. A name the provider reported for any call is marked as reported.
+func models(calls []develop.Call) string {
+	var names []string // The empty name is of calls with no recorded model.
+	reported := map[string]bool{}
+	for _, c := range calls {
+		name := c.Served
+		if name == "" {
+			name = c.Model
+		} else {
+			reported[name] = true
+		}
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return "not recorded"
+	}
+	for i, name := range names {
+		switch {
+		case name == "":
+			names[i] = "not recorded"
+		case reported[name]:
+			names[i] = "`" + name + "` (reported by the provider)"
+		default:
+			names[i] = "`" + name + "` (as requested; the provider did not say)"
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // command is argv as a Markdown code span. Arguments are separated by spaces;

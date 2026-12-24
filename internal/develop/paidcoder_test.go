@@ -55,6 +55,10 @@ func TestOpenRouterCoder(t *testing.T) {
 	if got.Summary != "did it" || got.Billing != llm.BillingMetered || got.CostUSD == nil || *got.CostUSD != 0.25 {
 		t.Errorf("result = %+v", got)
 	}
+	// The CLI's output names no model that answered.
+	if got.Model != PaidCoderModel || got.Served != "" {
+		t.Errorf("models %q %q", got.Model, got.Served)
+	}
 	if s := read(t, seenKey); s != key+"|" {
 		t.Errorf("podman's environment held %q", s)
 	}

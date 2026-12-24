@@ -49,6 +49,8 @@ type ReviewResult struct {
 	// Billing and CostUSD are as in Result.
 	Billing string
 	CostUSD *float64
+	// Model and Served are as in Result.
+	Model, Served string
 }
 
 // Reviewer reviews one commit. It changes nothing.

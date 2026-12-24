@@ -232,11 +232,51 @@ publish. Give `--journal` if the run is in another one.
 It prints the repository, the issue, the base branch and commit, the run's
 branch, its commits and changed files, whether GitHub already has the branch or
 a pull request for it, the title, the body and a digest of the proposal. The
-title and body hold no text from the issue, the plan or a model; commit
-subjects and paths are shown to you only. The body says which checks passed and
-where they ran, that a model reviewed the commit, and that no person has. It
-shows each check command as the base commit has it, including any path in it:
-GitHub already has those files. The title and body hold no other file names.
+title and body hold no text from the issue, the plan or a model, apart from the
+models' names; commit subjects and paths are shown to you only. The body says
+which checks passed and where they ran, that a model reviewed the commit, which
+models wrote and reviewed the change, that the commits were scanned, and that no
+person has reviewed it. It shows each check command as the base commit has it,
+including any path in it: GitHub already has those files. The title and body hold
+no other file names.
+
+**Models.** `Written by:` names each different model of the run's coder calls
+once, in the order of the calls, and `Reviewed by:` the model of the last review,
+whose verdict it is. A name is marked `(reported by the provider)` when the
+provider said which model answered, and `(as requested; the provider did not
+say)` when it did not: then it is only the model that was asked for. A name is
+listed once: if the provider reported it for any of those calls, it is marked as
+reported. A call with
+no recorded model, one that was cut off or one of a run made before models were
+recorded, is named `not recorded`.
+
+**Scan.** A push sends every commit of the run, those of rounds that failed
+their checks or review too, so each commit is searched against its own parent:
+a secret that a later round removed is still found. The preview is refused, with
+the number of problems and at most the first ten (commit, path, line and kind,
+never the matched text), if a commit cannot be read or holds:
+
+- in an added line, a path or a commit message, a secret of a well-known format:
+  a PEM or PGP private key header, a token of GitHub, GitLab, npm or Slack, an
+  AWS access key ID, or a key of Anthropic, OpenRouter, OpenAI, Google or Stripe,
+  each at its real length;
+- a symlink, a submodule, a binary file or a file over 1 MiB;
+- any change under `.github/workflows/` or `.github/actions/`, deletions
+  included, as GitHub may run a pushed workflow before anyone has read it;
+- a file, unless the commit deletes it, whose name usually holds credentials:
+  `.env` and `.env.*` (but `.env.example`, `.env.sample` and `.env.template` are
+  allowed); `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`;
+  `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`; `.netrc`, `_netrc`, `.npmrc`,
+  `.pypirc`, `.git-credentials`, `.htpasswd`; `credentials`, `credentials.json`,
+  `.credentials.json`. Paths are compared ignoring case;
+- more than 200 changed paths.
+
+Not looked for: passwords in URLs, assignments to names such as `password`,
+random-looking (high-entropy) strings, or secrets in any other format or encoded.
+Lines that were already there are not searched, nor is a file over 1 MiB (which
+is refused anyway). Passing the scan does not prove there is no secret. There is
+**no way to ignore a problem**, by a flag, a setting or a comment in the code:
+publish such a run by hand, or develop it again.
 
 It refuses:
 
@@ -247,6 +287,7 @@ It refuses:
   approving review of the commit;
 - a local branch that is not at the approved commit, or commits from the base
   that are not one line of at most 10, or that change no file;
+- commits in which the scan above finds a problem;
 - on GitHub, the branch at another commit, more than one pull request for it, or
   any answer that cannot be read.
 

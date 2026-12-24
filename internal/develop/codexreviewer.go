@@ -58,7 +58,8 @@ func (c CodexReviewer) Review(ctx context.Context, in ReviewInput) (ReviewResult
 	agent := codex.New(exe, model, "", getenv)
 	agent.ToolFree = true
 	res, err := agent.Run(ctx, req)
-	out := ReviewResult{Answer: res.Text, Billing: res.Billing, CostUSD: res.Usage.NotionalCost}
+	out := ReviewResult{Answer: res.Text, Billing: res.Billing, CostUSD: res.Usage.NotionalCost,
+		Model: model, Served: res.Served.Model}
 	if res.Billing != llm.BillingPlan {
 		if usd, ok := res.Usage.TrustedCost(); ok {
 			out.CostUSD = &usd

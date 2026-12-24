@@ -231,7 +231,7 @@ field, or a state this code could not have written is refused.
 | `limits` | `max_calls`, `max_usd` (0 is no cap), `timeout_ns`. |
 | `sessions` | One per worktree: `path`, `branch`, `start` commit, random `token`. |
 | `rounds` | `stage`, `summary`, `commit`, `checks` (`argv`, `exit_code`, `commit`, `stdout_tail`, `stderr_tail`, `error`) and `verdict`. |
-| `calls` | `role`, `billing` (`plan`, `metered`, or empty or other for unconfirmed), `cost_usd`. |
+| `calls` | `role`, `billing` (`plan`, `metered`, or empty or other for unconfirmed), `cost_usd`, `model`, `served`. |
 | `step` | What was about to start: `worktree`, `coder`, `checks`, `review` or empty. |
 | `active_ns` | Running time of all sessions up to this record. |
 | `outcome`, `reason` | Empty until the run ends. |
@@ -244,6 +244,14 @@ the `commit` of each is the one the round started from. It and the top-level
 `format` are omitted when empty, so a run without format commands is recorded as
 before and the payload version is still 1. A build without these fields refuses
 a record that has them.
+
+A call's `model` is the model asked for, and `served` the one the provider says
+answered; `served` is never taken from the request. Each is omitted when not
+known, as for a call that was cut off. A recorded name is a letter or digit, then
+at most 99 letters, digits, `.`, `_`, `:`, `/` or `-`; anything else is recorded
+as empty, and a record holding one is refused. The payload version is still 1:
+records without these fields stay readable, and a build without them refuses a
+record that has them.
 
 **Write-ahead.** A revision is appended before a worktree is made, before each
 model call and before the checks, and after each of them. If an append fails,
