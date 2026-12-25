@@ -121,6 +121,16 @@ type Round struct {
 	Commit  string        `json:"commit"`
 	Checks  []CheckResult `json:"checks"`
 	Verdict *Verdict      `json:"verdict"`
+	// Rerun is set if the checks of Commit were run again. Checks holds the
+	// results of the second run.
+	Rerun *Rerun `json:"rerun,omitempty"`
+}
+
+// Rerun is why the checks of a commit were run a second time: one failed, and
+// the coder that was told found nothing to change.
+type Rerun struct {
+	Checks []CheckResult `json:"checks"` // Of the first run, the failed one last.
+	Reason string        `json:"reason"` // The summary of the coder.
 }
 
 // Session is one worktree of a run: Deliver makes the first, each Resume one
@@ -197,7 +207,12 @@ var (
 // commits every change on top of the previous head; the checks run on that
 // commit; and, only if all passed, the reviewer reviews it. A failed check or a
 // blocking finding goes back to the coder in the next round. A round that
-// changes nothing ends the run.
+// changes nothing ends the run, with one exception, once in a whole run: if it
+// followed a failed check and the coder left the worktree exactly at the commit,
+// the checks of that commit are run again. The round that changed nothing is
+// dropped, so it takes no fix round, though its call counts. If they pass, the
+// commit is reviewed, and the reviewer is told of the failed run; if one fails
+// again, the coder is told as after any failed check.
 //
 // The format commands of opts.Format run where checks do, in order, stopping at
 // the first that fails, and only if the coder changed something. They may only
@@ -466,7 +481,11 @@ func (d *delivery) rounds(ctx context.Context) error {
 			}
 			*r = Round{}
 			if err := d.code(ctx, i, head, feedback, r); err != nil {
-				return err
+				if !d.mayRerun(ctx, i, head, err) {
+					return err
+				}
+				d.rerun(i)
+				continue
 			}
 			d.stages[i] = stageCommitted
 		}
@@ -493,6 +512,29 @@ func (d *delivery) rounds(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// mayRerun reports whether err, of the coder of round i, lets the checks of
+// head, the commit of the round before, run again.
+func (d *delivery) mayRerun(ctx context.Context, i int, head string, err error) bool {
+	if !errors.Is(err, errNoChange) || i == 0 || d.stages[i-1] != stageCheckFailed ||
+		slices.ContainsFunc(d.report.Rounds, func(r Round) bool { return r.Rerun != nil }) {
+		return false
+	}
+	// Format commands run only on what a coder changed, so results of theirs mean
+	// that it did, though they undid it. The index can also hide a change, such
+	// as of line endings.
+	return d.report.Rounds[i].Format == nil && d.tree.intact(ctx, head) == nil
+}
+
+// rerun drops round i, whose coder changed nothing, and makes the round before
+// it committed again, with its failed results kept in its Rerun.
+func (d *delivery) rerun(i int) {
+	last := &d.report.Rounds[i-1]
+	last.Rerun = &Rerun{Checks: last.Checks, Reason: d.report.Rounds[i].Summary}
+	last.Checks = nil
+	d.stages[i-1] = stageCommitted
+	d.report.Rounds, d.stages = d.report.Rounds[:i], d.stages[:i]
 }
 
 // history is what the coder of round i is told and what its reviewer is.
@@ -858,7 +900,7 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 	if err != nil {
 		return false, err
 	}
-	in := ReviewInput{Plan: d.plan, Base: d.plan.Base, Commit: head, Diff: diff, Checks: r.Checks, Previous: previous}
+	in := ReviewInput{Plan: d.plan, Base: d.plan.Base, Commit: head, Diff: diff, Checks: r.Checks, Previous: previous, Rerun: r.Rerun}
 	var res ReviewResult
 	planErr := d.planOut["reviewer"]
 	if planErr == nil {

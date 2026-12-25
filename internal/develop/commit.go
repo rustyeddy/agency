@@ -638,7 +638,8 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 		return "", err
 	}
 	if len(fromBase) == 0 {
-		return "", fmt.Errorf("%w: nothing differs from the base", errNoChange)
+		// Not wrapped: the coder did change the worktree, so nothing is run again.
+		return "", fmt.Errorf("%v: nothing differs from the base", errNoChange)
 	}
 	for _, c := range fromBase {
 		if c.mode == gitlinkMode {

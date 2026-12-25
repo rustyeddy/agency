@@ -50,7 +50,9 @@ type ResumeOptions struct {
 // commit and no result has all its checks run again and is reviewed; a round
 // whose failed check or blocking findings were recorded is followed by the next
 // fix round; any other round is done again, which is not an extra fix round. An
-// approval therefore always comes from checks and a review of this session.
+// approval therefore always comes from checks and a review of this session. A
+// run that has not yet run checks again for a coder that changed nothing (see
+// Deliver) may do so.
 //
 // A model call that was cut off is made again. The lost one counts toward
 // MaxCalls, and what it cost is unknown: under a dollar cap the run cannot be
