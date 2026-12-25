@@ -330,16 +330,16 @@ func within(root, dir string) (bool, error) {
 
 // gitEnv is the whole environment of every git process started here: no user
 // or system configuration, no prompts, no hooks or fsmonitor, no replacement
-// objects (an approved SHA means that commit) and no lazy fetch. config adds
+// objects or grafts (an approved SHA means that commit) and no lazy fetch. config adds
 // settings that override the repository's; passing them here, not with -c,
 // keeps a "=" in a name from being read as the start of the value.
 func gitEnv(config [][2]string) []string {
 	env := []string{
 		"LC_ALL=C", "PATH=" + os.Getenv("PATH"),
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
-		"GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
+		"GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE=/dev/null", "GIT_NO_LAZY_FETCH=1",
 	}
-	config = append([][2]string{{"core.fsmonitor", "false"}, {"core.hooksPath", "/dev/null"}}, config...)
+	config = append([][2]string{{"core.fsmonitor", "false"}, {"core.hooksPath", "/dev/null"}, {"advice.graftFileDeprecated", "false"}}, config...)
 	for i, kv := range config {
 		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
 	}

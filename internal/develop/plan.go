@@ -12,9 +12,13 @@
 // rounds and limits on time, model calls and metered cost. A role whose plan is
 // out can be served by a PaidCoder or PaidReviewer, only if one is given. The
 // commits it makes
-// on the new branch are the only ones this package makes. Nothing here pushes,
-// merges or deletes anything: a failure reports what was left in place, or may
-// have been, for the operator to check and decide about.
+// on the new branch are the only ones this package makes. Nothing here pushes or
+// merges, and a failed delivery deletes nothing: it reports what was left in
+// place, or may have been, for the operator to check and decide about.
+//
+// Only Cleanup deletes: PlanCleanup lists the worktrees and branches a run has
+// left after its pull request was merged, and Cleanup.Remove removes them. It
+// can fail after it removed some of them; its error says which.
 //
 // Deliver records its progress in a journal. Resume goes on with a run that was
 // interrupted, hit a limit, stopped on an error that may be temporary or lost

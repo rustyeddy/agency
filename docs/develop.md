@@ -5,8 +5,9 @@ branch: a model writes the code in a new git worktree, the repository's checks
 run, and another model reviews the commit, with at most two fix rounds.
 `start` and `resume` push nothing. Only [`publish --approve`](#publish), which
 you run yourself, writes to GitHub: it pushes the run's new branch and opens a
-draft pull request. **Nothing is merged or deleted.** An approval is a model's
-advice about one commit, not permission to merge it.
+draft pull request. **Nothing is merged, and nothing is deleted** except by
+[`cleanup --approve`](#clean-up), which you run after merging. An approval is a
+model's advice about one commit, not permission to merge it.
 
 ## What it needs
 
@@ -342,14 +343,71 @@ a default branch that moved while it was reading.
 The worktree need not exist. As for `start`, your `origin/<branch>` must be at
 GitHub's tip of the default branch.
 
+## Clean up
+
+```sh
+agency develop cleanup RUN_ID
+agency develop cleanup RUN_ID --approve DIGEST
+```
+
+Removes the local worktrees and branches of a run whose pull request is merged.
+Without `--approve` it shows what would be removed and changes nothing. With the
+digest the preview printed, it removes exactly that; if anything differs, look at
+the preview again.
+
+**It needs** the run's record in the journal (give `--journal` if it is in
+another one), an outcome (a run with none may still be running; see `abandon`),
+and a **merged** pull request of the branch of the run's last session, into the
+default branch, with its head and base in this repository. A run that ended
+`blocked` or `stopped` and that you finished by hand counts too. Merge commit,
+squash and rebase are all the same here. The issue may be closed.
+
+**It shows** the repository, the run, the pull request and its head commit, each
+worktree and branch to be removed with its commit, what is gone already, and a
+digest.
+
+**Ignored files are deleted** with their worktree, as `git worktree remove`
+does. The preview lists them (the first 50 of each worktree, then how many
+more); the digest covers them all, including every file in a directory that git
+names as a whole. git does not report named pipes, sockets and the like, so one
+in a worktree is deleted without being listed.
+
+**It removes**, for each session, the worktree (`git worktree remove`, never
+with `--force`) and then the branch, only if it is still at the same commit.
+Parent directories and the journal's record stay.
+
+**It refuses, removing nothing,** if any session has:
+
+- a branch with a commit that is not in the pull request, or a head commit your
+  checkout lacks (run `git fetch origin`);
+- changed, staged or untracked files, files marked assume-unchanged or
+  skip-worktree, or something in the directory of a submodule;
+- a worktree that is locked, prunable, detached, on another branch, a symbolic
+  link, the checkout itself, or one that holds the current directory or another
+  worktree;
+- something at its path that git does not list, or a listed worktree that is
+  not there;
+- a worktree whose branch is gone, as git would not remove it without force
+  (look at it and remove it by hand);
+- its branch checked out in another worktree;
+- a worktree that holds the journal directory in use.
+
+If it stops halfway, it says what was removed. Preview and run it again.
+
+**It leaves your own branch and GitHub alone.** It writes nothing to GitHub and
+fetches nothing. Run `git pull --ff-only` yourself. GitHub can delete merged
+branches by a setting of the repository. Runs that were never merged are not
+covered.
+
 ## Where things are kept
 
 Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 `~/.local/state/agency`:
 
 - `journal/`: the record of every run.
-- `worktrees/<shortcut>-<issue>-<random>`: one for each session. Remove them with
-  `git worktree remove` when you are done; `agency` never does.
+- `worktrees/<shortcut>-<issue>-<random>`: one for each session. After a merge,
+  [`cleanup`](#clean-up) removes them; otherwise remove them with
+  `git worktree remove` when you are done.
 
 `--journal` and `--worktree` name other places; give `--journal` to every command
 that should see those runs. The journal must be outside the checkout.
