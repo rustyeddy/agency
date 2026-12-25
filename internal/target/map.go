@@ -81,7 +81,7 @@ func LoadMap() (Map, error) {
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return Map{}, fmt.Errorf("no repository map at %s: create it (see launcher/README.md) or point %s at one", path, MapEnv)
+		return Map{}, fmt.Errorf("no repository map at %s: create it (see docs/setup.md) or point %s at one", path, MapEnv)
 	}
 	if err != nil {
 		return Map{}, fmt.Errorf("repository map: %w", err)

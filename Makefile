@@ -1,12 +1,11 @@
-# Build output goes to build/; the tracked launcher scripts live under launcher/.
+# Build output goes to build/.
 GO      ?= go
 INSTALL_DIR ?= $(HOME)/go/bin
 VERSION := $(shell git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --always --dirty 2>/dev/null)
 LDFLAGS := -X github.com/rustyeddy/agency/internal/version.gitDescribe=$(VERSION)
-export PYTHONDONTWRITEBYTECODE := 1
 
 .DEFAULT_GOAL := build
-.PHONY: help build install test vet fmt-check test-python check
+.PHONY: help build install test vet fmt-check check
 
 help: ## List the targets
 	@awk -F':.*## ' '/^[a-z-]+:.*## /{printf "%-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -28,8 +27,4 @@ fmt-check: ## Fail if gofmt would change files
 	@out=$$(gofmt -l cmd internal); \
 	if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
-# The launcher tests, as documented in README.md.
-test-python: ## Run the Python tests
-	python3 -m unittest discover -s launcher -p 'test_*.py'
-
-check: fmt-check vet test test-python ## Run every check
+check: fmt-check vet test ## Run every check

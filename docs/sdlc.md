@@ -56,7 +56,7 @@ cannot change the rules it is reviewed under.
 | `default_branch` | Required. A plan stops if it differs from `origin/HEAD` unless `--base` says so. |
 | `instructions` | Up to 16 repository-relative regular files (at most 64 KiB each), given to the agents as trusted rules. A missing file, a symlink or an oversized file is an error. |
 | `checks` | Up to 16 commands the repository runs, each at most 256 bytes. Recorded in the task for context; this step never runs them. |
-| `format` | Up to 16 formatting commands, each at most 256 bytes, run by [`agency develop`](develop.md) before each commit. `agency run` does not use it; the Python launcher accepts and validates it but does not run it. |
+| `format` | Up to 16 formatting commands, each at most 256 bytes, run by [`agency develop`](develop.md) before each commit. `agency run` does not use it. |
 
 Unknown fields, repeated fields (also in another case), names not spelled exactly
 as above, `null` in place of a list, text that is not UTF-8, trailing data and
@@ -183,4 +183,4 @@ its credential, even one you do not run.
 
 Writing code, branches or worktrees, running the repository's checks,
 publishing a PR, posting the result to GitHub, fix rounds, and a head
-re-pinning loop. The Python SDLC launcher is unchanged.
+re-pinning loop. [`agency develop`](develop.md) covers most of these.

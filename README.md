@@ -8,10 +8,11 @@ ready-made skill files for software development, content and web graphics.
   models and read-only tools, so it suits any subject: document review, research
   or software development. It limits model calls and tokens for each run,
   and cost if you set a cap, and can journal every step.
-- **Skills and launcher:** Markdown skill files for software development,
-  content and web graphics, with the SDLC launcher scripts, which start
-  development, review and cleanup runs for GitHub issues and pull requests. These
-  are separate from the engine and do not run on it.
+- **Development runs:** [`agency develop`](docs/develop.md) takes a plan you
+  approved for a GitHub issue to a reviewed draft pull request. To start:
+  [docs/setup.md](docs/setup.md).
+- **Skills:** Markdown skill files for software development, content and web
+  graphics. These are separate from the engine and do not run on it.
 
 Workflows can live in other repositories: pass their file with `--config`.
 
@@ -28,9 +29,8 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `internal/strictjson/` | The duplicate-key check for JSON that must not be read two ways. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
-| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md), [plan and review](docs/sdlc.md), [develop](docs/develop.md) and the proposed [workflow state machine](docs/workflow-state-machine.md). |
+| `docs/` | [Architecture](docs/architecture.md), [skill files](docs/skill-files.md), [journal format](docs/journal.md), [plan and review](docs/sdlc.md), [setup](docs/setup.md), [develop](docs/develop.md) and the proposed [workflow state machine](docs/workflow-state-machine.md). |
 | `skills/` | Markdown skill files for software development, content and web graphics. Not part of the Go module. |
-| `launcher/` | The runtime-agnostic SDLC pipeline scripts and their tests. Not part of the Go module. |
 
 ## Build and run
 
@@ -57,7 +57,7 @@ journal (`journal_dir` in the configuration or `--journal`) and
 runtime and has no authentication, so keep it on a loopback address.
 
 `resolve` confirms one issue or pull request and prints it as JSON. It takes a
-shortcut from the operator's [repository map](launcher/README.md#repository-map)
+shortcut from the operator's [repository map](docs/setup.md#2-repository-map)
 (`example 72`, `example pr 72`) or an exact GitHub URL. It is read-only. The
 checkout's only `origin` must be an HTTPS or SSH URL of that repository, and its
 path in the map must not contain `..`.
@@ -304,9 +304,7 @@ Running the example with its configured journal writes into
 make check
 ```
 
-runs `gofmt` (`fmt-check`), `go vet`, `go test -race`, the launcher's Python tests
-(SDLC launcher and `gh-pr-merge`). Each part also has its own target: `fmt-check`,
-`vet`, `test`, `test-python`.
+runs `gofmt` (`fmt-check`), `go vet` (`vet`) and `go test -race` (`test`).
 
 CI ([`check.yml`](.github/workflows/check.yml)) runs `go mod tidy -diff` and
 `make check` on every pull request and every push to `main`, with a read-only token
