@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -40,7 +41,7 @@ func (f *developFlags) cleanupCommand(stdout io.Writer) *cobra.Command {
 
 // cleanup previews the cleanup of a run or, if approved, does it.
 func (f *developFlags) cleanup(ctx context.Context, runID string, approved bool, stdout io.Writer) error {
-	_, j, err := f.existingJournal()
+	dir, j, err := f.existingJournal()
 	if err != nil {
 		return err
 	}
@@ -78,6 +79,14 @@ func (f *developFlags) cleanup(ctx context.Context, runID string, approved bool,
 		return fmt.Errorf("run %s cannot be cleaned up: %w", runID, err)
 	}
 	plan.Pull = pr.Number
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return err
+	}
+	for _, i := range plan.Items {
+		if i.Worktree != "" && develop.Under(i.Worktree, dir) {
+			return fmt.Errorf("run %s cannot be cleaned up: the journal %q is inside worktree %q, which would be removed: move it out and give --journal", runID, dir, i.Worktree)
+		}
+	}
 
 	if plan.Empty() || !approved {
 		return printCleanup(stdout, plan, pr.URL)

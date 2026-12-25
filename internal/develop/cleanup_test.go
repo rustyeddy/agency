@@ -131,3 +131,54 @@ func TestCleanupRefusesTheCurrentDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCleanupPartlyRemoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete from a read-only directory")
+	}
+	checkout, r, head := cleanupFixture(t)
+	write(t, filepath.Join(checkout, ".git", "info", "exclude"), "cache/\n", 0o644)
+	dir := filepath.Join(r.Sessions[0].Path, "cache")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "file"), "x", 0o644)
+	c, err := PlanCleanup(context.Background(), checkout, r, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	err = c.Remove(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "partly removed") || strings.Contains(err.Error(), "nothing was removed") {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupSeesCaseOnlyUntrackedFile(t *testing.T) {
+	checkout, r, head := cleanupFixture(t)
+	gitT(t, checkout, "config", "core.ignoreCase", "true")
+	write(t, filepath.Join(r.Sessions[0].Path, "Doc.txt"), "x", 0o644)
+	if _, err := PlanCleanup(context.Background(), checkout, r, "main", head); err == nil || !strings.Contains(err.Error(), "untracked") {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupIgnoresGrafts(t *testing.T) {
+	checkout, r, head := cleanupFixture(t)
+	s := r.Sessions[0]
+	gitT(t, s.Path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "unmerged")
+	// The graft makes the unmerged commit a parent of the merged head.
+	write(t, filepath.Join(checkout, ".git", "info", "grafts"), head+" "+gitT(t, s.Path, "rev-parse", "HEAD")+"\n", 0o644)
+	if _, err := PlanCleanup(context.Background(), checkout, r, "main", head); err == nil || !strings.Contains(err.Error(), "not in the pull request") {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupDigestNamesTheCheckout(t *testing.T) {
+	if (Cleanup{checkout: "/a"}).Digest() == (Cleanup{checkout: "/b"}).Digest() {
+		t.Error("the same digest for two checkouts")
+	}
+}

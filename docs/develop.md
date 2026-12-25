@@ -369,7 +369,8 @@ digest.
 **Ignored files are deleted** with their worktree, as `git worktree remove`
 does. The preview lists them (the first 50 of each worktree, then how many
 more); the digest covers them all, including every file in a directory that git
-names as a whole.
+names as a whole. git does not report named pipes, sockets and the like, so one
+in a worktree is deleted without being listed.
 
 **It removes**, for each session, the worktree (`git worktree remove`, never
 with `--force`) and then the branch, only if it is still at the same commit.
@@ -388,7 +389,8 @@ Parent directories and the journal's record stay.
   not there;
 - a worktree whose branch is gone, as git would not remove it without force
   (look at it and remove it by hand);
-- its branch checked out in another worktree.
+- its branch checked out in another worktree;
+- a worktree that holds the journal directory in use.
 
 If it stops halfway, it says what was removed. Preview and run it again.
 

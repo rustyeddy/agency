@@ -397,3 +397,15 @@ func TestDevelopCleanupRunsNothingOfTheCheckout(t *testing.T) {
 		t.Errorf("something ran: %v", err)
 	}
 }
+
+func TestDevelopCleanupJournalInWorktree(t *testing.T) {
+	p := newCleanupRig(t)
+	p.write(filepath.Join(p.checkout, ".git", "info", "exclude"), "journal/\n")
+	dir := filepath.Join(p.run.Worktree.Path, "journal")
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join(p.state, "agency", "journal"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.cleanup("--journal", dir); err == nil || !strings.Contains(err.Error(), "is inside worktree") {
+		t.Fatal(err)
+	}
+}

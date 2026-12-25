@@ -51,7 +51,7 @@ func (c Cleanup) Empty() bool {
 // Digest is the lowercase hex SHA-256 of what would be removed, made as that of
 // a publish proposal is.
 func (c Cleanup) Digest() string {
-	fields := []string{"agency/develop/cleanup/v1", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, strconv.Itoa(len(c.Items))}
+	fields := []string{"agency/develop/cleanup/v1", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, c.checkout, strconv.Itoa(len(c.Items))}
 	for _, i := range c.Items {
 		fields = append(fields, i.Worktree, strconv.Itoa(len(i.Ignored)))
 		fields = append(fields, i.Ignored...)
@@ -91,6 +91,10 @@ func PlanCleanup(ctx context.Context, checkout string, r Report, defaultBranch, 
 // removeTimeout bounds each step of Remove.
 const removeTimeout = time.Minute
 
+// errPartly is that of a failed "git worktree remove", which may have deleted
+// files and stopped listing the worktree.
+var errPartly = errors.New("the worktree may be partly removed and its branch was not deleted: look at what is left at its path, and remove it by hand if git no longer lists it")
+
 // Remove removes what c holds, one session at a time: it looks at the session
 // again, removes its worktree without --force and then deletes its branch if it
 // is still at the same commit. A cancelled ctx stops it between steps.
@@ -101,6 +105,12 @@ func (c Cleanup) Remove(ctx context.Context) error {
 			done := "nothing was removed"
 			if len(removed) > 0 {
 				done = "already removed: " + strings.Join(removed, ", ")
+			}
+			if errors.Is(err, errPartly) {
+				if len(removed) > 0 {
+					err = fmt.Errorf("%w; %s", err, done)
+				}
+				return err
 			}
 			return fmt.Errorf("%w; %s. The same command can be previewed and run again: what is gone already is not an error", err, done)
 		}
@@ -135,9 +145,9 @@ func (c Cleanup) remove(ctx context.Context, item CleanupItem, removed *[]string
 			if err != nil {
 				return err
 			}
-			off = append(off, [2]string{"status.showUntrackedFiles", "all"})
+			off = append(off, [2]string{"status.showUntrackedFiles", "all"}, [2]string{"core.ignoreCase", "false"})
 			if _, err := runGit(ctx, c.checkout, off, "worktree", "remove", item.Worktree); err != nil {
-				return fmt.Errorf("remove worktree %q: %w", item.Worktree, err)
+				return fmt.Errorf("remove worktree %q: %w; %w", item.Worktree, err, errPartly)
 			}
 			*removed = append(*removed, fmt.Sprintf("worktree %q", item.Worktree))
 			list, err := listWorktrees(ctx, c.checkout)
@@ -252,7 +262,7 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 		return item, fmt.Errorf("worktree %q: its branch %s is gone, and git would not remove the worktree without force; look at it and remove it by hand", path, branch)
 	}
 	for _, w := range list {
-		if w.path != real && under(real, w.path) {
+		if w.path != real && Under(real, w.path) {
 			return item, fmt.Errorf("worktree %q holds another worktree, %q", path, w.path)
 		}
 	}
@@ -263,7 +273,7 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 	if err != nil {
 		return item, fmt.Errorf("find the current directory: %w", err)
 	}
-	if under(real, wd) {
+	if Under(real, wd) {
 		return item, fmt.Errorf("worktree %q holds the current directory: leave it first", path)
 	}
 	item.Worktree = real
@@ -290,6 +300,8 @@ func unchanged(ctx context.Context, dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Wrongly true, it hides an untracked "Readme" beside a tracked "README".
+	off = append(off, [2]string{"core.ignoreCase", "false"})
 	// git shows no edit of a marked file, and does not look into a gitlink:
 	// removal would delete both. These come first, so that status does not run
 	// git in a submodule.
@@ -454,8 +466,8 @@ func realParent(path string) (string, error) {
 	}
 }
 
-// under reports whether path is dir or below it; both are resolved.
-func under(dir, path string) bool {
+// Under reports whether path is dir or below it; both are resolved.
+func Under(dir, path string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
