@@ -245,6 +245,13 @@ the `commit` of each is the one the round started from. It and the top-level
 before and the payload version is still 1. A build without these fields refuses
 a record that has them.
 
+A round's `rerun` is there if its checks were run again, after one failed and
+the coder changed nothing: `checks`, the results of the first run, the failed one
+last, and `reason`, that coder's summary. The round's own `checks` are of the
+second run. At most one round of a run has it, and only a committed one. It is
+omitted otherwise, so other records are as before and the payload version is
+still 1. A build without this field refuses a record that has it.
+
 A call's `model` is the model asked for, and `served` the one the provider says
 answered; `served` is never taken from the request. Each is omitted when not
 known, as for a call that was cut off. A recorded name is a letter or digit, then

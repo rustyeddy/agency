@@ -137,6 +137,12 @@ func body(r develop.Report) string {
 	for _, c := range last.Checks {
 		fmt.Fprintf(&b, "- %s: passed (exit 0)\n", command(c.Argv))
 	}
+	for i, round := range r.Rounds {
+		if re := round.Rerun; re != nil && len(re.Checks) > 0 {
+			fmt.Fprintf(&b, "\n%s failed in round %d and was run again on the same commit, after the coder found nothing to change.\n",
+				command(re.Checks[len(re.Checks)-1].Argv), i+1)
+		}
+	}
 	if r.HostChecks {
 		b.WriteString("\nThe checks ran directly on the operator's machine, with no isolation.\n")
 	} else {

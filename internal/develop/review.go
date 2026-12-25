@@ -40,6 +40,8 @@ type ReviewInput struct {
 	Diff     string // The whole diff from Base to Commit.
 	Checks   []CheckResult
 	Previous []Finding // The findings of the previous review, if any.
+	// Rerun is set if a check of Commit failed before Checks, its second run.
+	Rerun *Rerun
 }
 
 // ReviewResult is what a Reviewer reports.

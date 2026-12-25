@@ -148,6 +148,23 @@ func TestCommand(t *testing.T) {
 	}
 }
 
+func TestBodyOfARerun(t *testing.T) {
+	plain := New(approved(), "main", nil, nil).Body
+	r := approved()
+	r.Rounds[0].Rerun = &develop.Rerun{Reason: "MARKER-reason", Checks: []develop.CheckResult{
+		{Argv: []string{"make", "check"}, Commit: head},
+		{Argv: []string{"true"}, Commit: head, ExitCode: 1, Err: "MARKER-error", StdoutTail: "MARKER-out"},
+	}}
+	body := New(r, "main", nil, nil).Body
+	line := "\n`true` failed in round 1 and was run again on the same commit, after the coder found nothing to change.\n"
+	if want := strings.Replace(plain, "`true`: passed (exit 0)\n", "`true`: passed (exit 0)\n"+line, 1); body != want {
+		t.Errorf("body:\n%s\nwant:\n%s", body, want)
+	}
+	if strings.Contains(plain, "run again") || strings.Contains(body, "MARKER") {
+		t.Errorf("plain:\n%s\nbody:\n%s", plain, body)
+	}
+}
+
 func TestBodyHoldsNoPrivateText(t *testing.T) {
 	const mark = "MARKER"
 	cost := 98765.25

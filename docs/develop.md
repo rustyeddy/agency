@@ -9,6 +9,18 @@ draft pull request. **Nothing is merged, and nothing is deleted** except by
 [`cleanup --approve`](#clean-up), which you run after merging. An approval is a
 model's advice about one commit, not permission to merge it.
 
+Each round is one coder call, a commit, the checks and, if they all passed, a
+review. A failed check or a blocking finding goes to the coder in the next round,
+and a coder that changes nothing ends the run, with one exception, **once in a
+whole run**. After a failed check, which may have had nothing to do with the
+change (a flaky test, say), a coder that leaves the worktree exactly at the
+commit gets the checks run once more on that commit. If they pass, the review
+follows, and both the reviewer, which decides for itself whether the change can
+cause that failure, and the pull request are told. If a check fails again, it is
+given back to the coder, and a coder that changes nothing then ends the run. The
+second run of the checks makes no model call and takes no fix round; the coder
+call that changed nothing counts toward `--max-calls`.
+
 ## What it needs
 
 - The repository in your [repository map](../launcher/README.md#repository-map),
@@ -205,6 +217,13 @@ finished normally without showing that the plan paid. `stopped` is, for example:
 could not be run, a model CLI crashed, the login was not confirmed before the
 call, the review answer could not be read, or the coder changed nothing. When
 there is doubt, a run is `stopped`. A refused login still counts as a model call.
+
+A coder that changes nothing after a failed check does not end the run the first
+time in a whole run: the checks get one more run on the same commit, and the
+reviewer and the pull request are told. A check that fails twice is given back to
+the coder. A resumed run may use that one rerun if the run has not. After a
+blocked review, or when the coder undid the whole change, a coder that changes
+nothing ends the run.
 
 A run with a dollar cap and a call of unknown cost cannot be resumed, whatever its
 outcome (see [Paid fallback](#paid-fallback)).

@@ -118,6 +118,12 @@ type storedRound struct {
 	Commit  string         `json:"commit"`
 	Checks  []storedResult `json:"checks"`
 	Verdict *Verdict       `json:"verdict"`
+	Rerun   *storedRerun   `json:"rerun,omitempty"`
+}
+
+type storedRerun struct {
+	Checks []storedResult `json:"checks"`
+	Reason string         `json:"reason"`
 }
 
 type storedResult struct {
@@ -291,8 +297,14 @@ func (s *runState) validate() error {
 		}
 		calls[c.Role]++
 	}
-	committed, verdicts := 0, 0
+	committed, verdicts, reruns := 0, 0, 0
 	for i, r := range s.Rounds {
+		if r.Rerun != nil {
+			reruns++
+			if err := s.validateRerun(r); err != nil {
+				return fmt.Errorf("round %d: %w", i+1, err)
+			}
+		}
 		if r.Commit != "" {
 			committed++
 		}
@@ -308,7 +320,11 @@ func (s *runState) validate() error {
 			return fmt.Errorf("round %d: %w", i+1, err)
 		}
 	}
-	if calls["coder"] < committed || calls["reviewer"] < verdicts {
+	if reruns > 1 {
+		return errors.New("checks run again in more than one round")
+	}
+	// Before a rerun, the coder was called and changed nothing.
+	if calls["coder"] < committed+reruns || calls["reviewer"] < verdicts {
 		return errors.New("fewer calls than the rounds took")
 	}
 	if role := map[string]string{stepCoder: "coder", stepReview: "reviewer"}[s.Step]; role != "" {
@@ -347,6 +363,22 @@ func (s *runState) validateFormat(r storedRound, start string) error {
 		case (f.ExitCode != 0 || f.Err != "") && i != len(r.Format)-1:
 			return errors.New("format commands went on after a failed one")
 		}
+	}
+	return nil
+}
+
+// validateRerun fails unless the Rerun of r, which it must have, could be that
+// of a round.
+func (s *runState) validateRerun(r storedRound) error {
+	if r.Stage == stageOpen {
+		return errors.New("a rerun of a round that is not committed")
+	}
+	first := r.Rerun.Checks
+	if len(first) == 0 || first[len(first)-1].Err == "" {
+		return errors.New("a rerun without a failed check")
+	}
+	if err := s.validateResults(storedRound{Stage: stageCommitted, Commit: r.Commit, Checks: first}); err != nil {
+		return fmt.Errorf("rerun: %w", err)
 	}
 	return nil
 }
@@ -420,6 +452,12 @@ func (d *delivery) state(step string) runState {
 		for _, c := range r.Checks {
 			sr.Checks = append(sr.Checks, storedResult(c))
 		}
+		if r.Rerun != nil {
+			sr.Rerun = &storedRerun{Reason: r.Rerun.Reason}
+			for _, c := range r.Rerun.Checks {
+				sr.Rerun.Checks = append(sr.Rerun.Checks, storedResult(c))
+			}
+		}
 		s.Rounds = append(s.Rounds, sr)
 	}
 	for _, c := range d.report.Calls {
@@ -456,6 +494,12 @@ func (s runState) restore() *delivery {
 		}
 		for _, c := range r.Checks {
 			round.Checks = append(round.Checks, CheckResult(c))
+		}
+		if r.Rerun != nil {
+			round.Rerun = &Rerun{Reason: r.Rerun.Reason}
+			for _, c := range r.Rerun.Checks {
+				round.Rerun.Checks = append(round.Rerun.Checks, CheckResult(c))
+			}
 		}
 		d.report.Rounds = append(d.report.Rounds, round)
 		d.stages = append(d.stages, r.Stage)
