@@ -52,10 +52,12 @@ checkout, is an error. `agency resolve example 72` tests an entry.
 
 `agency` runs the `checks` in the repository's `.agency.json`, or `make check` if
 it names none. They run **without network**, with your Go module cache
-read-only. Try them that way on an unchanged `main` before the first run, from
-the checkout:
+read-only. For a Go repository, download its modules first, and again when they
+change. Then try the checks that way on an unchanged `main` before the first run,
+from the checkout:
 
 ```sh
+go mod download
 podman run --rm --network=none --userns=keep-id -v "$PWD:/src" -w /src \
   -v "$(go env GOMODCACHE):/mod:ro" -e HOME=/tmp -e GOMODCACHE=/mod \
   -e GOFLAGS=-buildvcs=false -e GOPROXY=off -e GOSUMDB=off -e GOTOOLCHAIN=local \
@@ -112,7 +114,7 @@ agency develop cleanup RUN_ID           # preview; again with --approve DIGEST: 
 | Outcome | Do |
 | --- | --- |
 | `blocked` | Read the findings (`agency develop show RUN_ID`). Finish by hand on the run's branch and open the pull request yourself, or start again with a better plan. |
-| `stopped`, `interrupted`, `limit` | Fix the cause, then `agency develop resume RUN_ID`. |
-| `failed` | Read the reason, then start again. |
+| `stopped`, `interrupted`, `limit` | Fix the cause, then `agency develop resume RUN_ID --claude-token-env AGENCY_CLAUDE_TOKEN`. |
+| `failed` | Read the reason, then start again with a changed plan. The same plan on the same base is refused, as its branch exists. |
 
-After a merge by hand, `cleanup` works as usual.
+After a merge by hand, `cleanup` works as usual. It knows only runs of `agency develop`.

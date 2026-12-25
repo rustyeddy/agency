@@ -20,7 +20,7 @@ The main agent coordinates code changes and delegates the coding and the review:
 4. **Review:** a GPT Sol subagent, always a new one and never the coder, reviews the diff against the requirements. It is read-only and ends with `APPROVE` or `BLOCKED`, marking each finding as blocking or non-blocking.
 5. **Fix:** if the review is blocked, the coordinator confirms each blocking finding, Sonnet fixes the valid ones, the checks run again, and Sol reviews again. One round is the default: the second review checks the fixes, not the whole change again. If it still finds blockers, or a fix grows well past the issue, stop and ask the operator.
 
-**Keep fixes in proportion.** A finding blocks only if it is likely in normal use, gives wrong results, or could lose money, data or credentials. Before building for a rare case, find out how often it happens and whether it matters; otherwise note it in the pull request as a known limit. Do not open an issue for it.
+**Keep fixes in proportion.** A finding blocks only if it is likely in normal use, gives wrong results, fails a requirement, or could lose money, data or credentials. Before building for a rare case, find out how often it happens and whether it matters; otherwise note it in the pull request as a known limit. Do not open an issue for it.
 
 Use the newest Sonnet and Sol models available, on the routes under "Model routing" below. Never substitute another model or use paid billing without the operator's approval. Always show the operator the review result, and ask before pushing, opening a pull request or merging.
 
