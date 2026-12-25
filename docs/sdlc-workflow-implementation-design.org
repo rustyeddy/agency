@@ -15,7 +15,8 @@ The Python launcher is replaced by Go code inside the existing
 =agency= module, one command at a time: targets, develop, publish,
 finalize and cleanup (rustyeddy/agency#33).
 Each Python script is removed only after its Go version has worked on
-real issues and the removal is agreed.
+real issues and the removal is agreed. All were removed on 2026-12-25;
+merging stays with =gh pr merge=, and there is no finalize command.
 
 Where this document differs, the decision wins:
 

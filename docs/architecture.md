@@ -29,7 +29,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/transport` | HTTP handler over the service. Transports must not bypass the service. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). Its `Push` and `CreateDraft`, used only by `agency develop publish --approve`, are the module's only writes to GitHub; they are not tools. |
-| `internal/target` | The operator's repository map (`~/.config/agency/repos.json`, shared with the Python launcher) and resolving `example 72` or a GitHub URL to one confirmed target. Read-only. |
+| `internal/target` | The operator's repository map (`~/.config/agency/repos.json`) and resolving `example 72` or a GitHub URL to one confirmed target. Read-only. |
 | `internal/develop` | From an approved plan to a reviewed commit in a git worktree, journaled and resumable. It deletes only a merged run's worktrees and branches, on request. Run by [`agency develop`](develop.md). |
 | `internal/publish` | What publishing an approved run puts on GitHub: the evidence it needs, the scan, title, body and digest. No network, git or `gh`; sends nothing. Used by [`agency develop publish`](develop.md#publish). |
 | `internal/tool` | The command tool: executable resolution, environment, process handling and output limits. |

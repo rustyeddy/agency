@@ -9,8 +9,7 @@ import (
 )
 
 // checkTargetLine finds a "check" target in a Makefile, "check:" or "check::".
-// "check :=", "::=" and ":::=" are assignments, not targets; has_make_check in
-// launcher/sdlc_develop.py takes the last two for targets.
+// "check :=", "::=" and ":::=" are assignments, not targets.
 var checkTargetLine = regexp.MustCompile(`(?m)^check\s*::?($|[^:=])`)
 
 // shellSyntax is what a shell would read as more than an ordinary character.

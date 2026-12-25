@@ -1,6 +1,7 @@
 # Workflow state machine
 
-Status: proposed design. This document defines what a workflow becomes: a
+Status: proposed design. The launcher scripts it mentions were removed in December
+2026, replaced by [`agency develop`](develop.md) (#33). This document defines what a workflow becomes: a
 durable, idempotent state machine over an external source of truth (GitHub
 first), with write-capable deterministic verbs, bounded model sub-runs, and
 authorization as explicit events. It supersedes the narrow "one bounded run"

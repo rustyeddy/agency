@@ -23,7 +23,9 @@ call that changed nothing counts toward `--max-calls`.
 
 ## What it needs
 
-- The repository in your [repository map](../launcher/README.md#repository-map),
+[setup.md](setup.md) goes through this step by step.
+
+- The repository in your [repository map](setup.md#2-repository-map),
   with a full clone whose only `origin` is that repository.
 - `git`, `gh` (signed in), `claude` and `codex` on `PATH`, both CLIs signed in on
   a subscription plan.
