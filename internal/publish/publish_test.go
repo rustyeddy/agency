@@ -198,4 +198,37 @@ func TestBodyHoldsNoPrivateText(t *testing.T) {
 	if body := New(r, "main", nil, nil).Body; !strings.Contains(body, "operator's machine") || strings.Contains(body, "container") {
 		t.Errorf("host checks:\n%s", body)
 	}
+	// Only the heading of a plan is published, and only as the title.
+	r.Plan.Body = "# Add a HEADING\n\n" + mark + "-plan\n## " + mark + "-section\n"
+	p = New(r, "main", nil, nil)
+	if p.Title != "Add a HEADING" || strings.Contains(p.Body, "HEADING") || strings.Contains(p.Body, mark+"-plan") ||
+		strings.Contains(p.Body, mark+"-section") {
+		t.Errorf("%q\n%s", p.Title, p.Body)
+	}
+}
+
+func TestTitle(t *testing.T) {
+	const today = "Reviewed change for issue #7"
+	long := strings.Repeat("é", 120)
+	for name, c := range map[string]struct{ plan, want string }{
+		"a heading":            {"# Add a summary\n\nText.\n", "Add a summary"},
+		"blank lines before":   {"\n \t\n# Add a summary\n", "Add a summary"},
+		"white space":          {"#  Add \t a   summary \n", "Add a summary"},
+		"its issue":            {"# Issue #7: Add a summary\n", "Add a summary"},
+		"its issue lower case": {"# issue #7: Add a summary\n", "Add a summary"},
+		"another issue":        {"# Issue #8: Add a summary\n", "Issue #8: Add a summary"},
+		"a second level":       {"## Add a summary\n# Later\n", today},
+		"plain text first":     {"Add a summary.\n# Later\n", today},
+		"a mark alone":         {"#\n", today},
+		"its issue alone":      {"# Issue #7:\n", today},
+		"an empty plan":        {"", today},
+		"120 characters":       {"# " + long + "\n", long},
+		"121 characters":       {"# " + long + "é\n", today},
+	} {
+		r := approved()
+		r.Plan.Body = c.plan
+		if got := New(r, "main", nil, nil).Title; got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
 }

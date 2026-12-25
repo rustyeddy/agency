@@ -163,6 +163,24 @@ func TestDevelopPublishApproved(t *testing.T) {
 	}
 }
 
+func TestDevelopPublishTitleFromThePlan(t *testing.T) {
+	const heading = "Add a summary file"
+	r := newDevRig(t)
+	r.write(r.plan, "# Issue #7: "+heading+"\n\nAdd a summary.\n")
+	p := publishing(r, approvedRun(r))
+	p.makes(strings.Replace(p.pull(), pullTitle, heading, 1))
+	out, digest, _ := p.preview()
+	if !strings.Contains(out, "Title:      "+heading+"\n") {
+		t.Errorf("preview:\n%s", out)
+	}
+	if out, err := p.publish(digest); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if posts := p.posts(); len(posts) != 1 || !slices.Contains(posts[0], "title="+heading) {
+		t.Errorf("posts: %q", posts)
+	}
+}
+
 func TestDevelopPublishWithTheBranchThere(t *testing.T) {
 	p := newPublishRig(t)
 	_, digest, _ := p.preview()
