@@ -22,6 +22,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustyeddy/agency/internal/delivery"
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
@@ -136,7 +137,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil || id == "" {
 				return err
 			}
-			dir, _, err := f.existingJournal()
+			dir, _, err := f.service().ExistingJournal()
 			if err != nil {
 				return err
 			}
@@ -161,7 +162,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil || id == "" {
 				return err
 			}
-			_, j, err := f.existingJournal()
+			_, j, err := f.service().ExistingJournal()
 			if err != nil {
 				return err
 			}
@@ -184,26 +185,12 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	return group
 }
 
-// journalPath is the journal directory, absolute. It makes nothing.
-func (f *developFlags) journalPath() (string, error) {
-	if f.journalDir != "" {
-		return filepath.Abs(f.journalDir)
-	}
-	return develop.StatePath("journal")
+// service is the service on the journal of the flags.
+func (f *developFlags) service() delivery.Service {
+	return delivery.Service{JournalDir: f.journalDir}
 }
 
-// existingJournal opens the journal for reading, making nothing. The error
-// wraps fs.ErrNotExist if there is none.
-func (f *developFlags) existingJournal() (string, *journal.Files, error) {
-	dir, err := f.journalPath()
-	if err != nil {
-		return "", nil, err
-	}
-	j, err := journal.OpenReadOnly(dir)
-	return dir, j, err
-}
-
-// openJournal opens dir, which journalPath named, for writing. The default one
+// openJournal opens dir, which JournalPath named, for writing. The default one
 // is made, or looked at again, as a private directory; its resolved path is
 // returned.
 func (f *developFlags) openJournal(dir string) (*journal.Files, string, error) {
@@ -363,7 +350,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	if err := develop.Verify(plan, approval); err != nil {
 		return fmt.Errorf("%w; if the plan or the base changed, review it again without --approve", err)
 	}
-	dir, err := f.journalPath()
+	dir, err := f.service().JournalPath()
 	if err != nil {
 		return err
 	}
@@ -397,7 +384,7 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 	if err := f.checkLimits(); err != nil {
 		return err
 	}
-	dir, ro, err := f.existingJournal()
+	dir, ro, err := f.service().ExistingJournal()
 	if err != nil {
 		return err
 	}
@@ -466,7 +453,7 @@ func (f *developFlags) hintResume(stderr io.Writer, report develop.Report, err e
 	}
 	command := "agency develop resume " + report.RunID
 	if f.journalDir != "" {
-		dir, err := f.journalPath()
+		dir, err := f.service().JournalPath()
 		if err != nil {
 			dir = f.journalDir
 		}
@@ -507,7 +494,7 @@ type unreadable struct {
 }
 
 func (f *developFlags) list(stdout io.Writer) error {
-	_, j, err := f.existingJournal()
+	_, j, err := f.service().ExistingJournal()
 	// No journal where it is by default just means that nothing has run.
 	if f.journalDir == "" && errors.Is(err, fs.ErrNotExist) {
 		return printJSON(stdout, []any{})

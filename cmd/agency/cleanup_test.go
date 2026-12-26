@@ -405,7 +405,8 @@ func TestDevelopCleanupJournalInWorktree(t *testing.T) {
 	if err := os.CopyFS(dir, os.DirFS(filepath.Join(p.state, "agency", "journal"))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.cleanup("--journal", dir); err == nil || !strings.Contains(err.Error(), "is inside worktree") {
+	if _, err := p.cleanup("--journal", dir); err == nil || !strings.Contains(err.Error(), "is inside worktree") ||
+		!strings.Contains(err.Error(), "give --journal") {
 		t.Fatal(err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rustyeddy/agency/internal/delivery"
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/publish"
@@ -295,7 +296,7 @@ func TestDevelopPublishShowsTheFindings(t *testing.T) {
 
 	// The digest of the run does not depend on the finding's text. Two runs
 	// would differ in their branches, so the text of this one is changed.
-	_, j, err := (&developFlags{}).existingJournal()
+	_, j, err := delivery.Service{}.ExistingJournal()
 	if err != nil {
 		t.Fatal(err)
 	}

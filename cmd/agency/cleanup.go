@@ -7,15 +7,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustyeddy/agency/internal/delivery"
 	"github.com/rustyeddy/agency/internal/develop"
-	"github.com/rustyeddy/agency/internal/repo"
-	"github.com/rustyeddy/agency/internal/target"
 )
 
 // maxShownIgnored is how many ignored paths of a worktree the preview lists.
@@ -48,146 +46,51 @@ func (f *developFlags) cleanupCommand(stdout, stderr io.Writer) *cobra.Command {
 
 // cleanup previews the cleanup of a run or, if approved, does it.
 func (f *developFlags) cleanup(ctx context.Context, runID string, approved bool, stdout io.Writer) error {
-	dir, j, err := f.existingJournal()
-	if err != nil {
-		return err
-	}
-	run, err := develop.Load(j, runID)
-	if err != nil {
-		return err
-	}
-	if run.Outcome == "" {
-		return fmt.Errorf("run %s has no outcome, so it may still be running; if its process is gone, give it up first with `agency develop abandon %s`", runID, runID)
-	}
-	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-	defer cancel()
-	r, local, err := runCheckout(rctx, run)
-	if err != nil {
-		return err
-	}
-	defaultBranch, pr, err := mergedPull(rctx, local, r.GitHub, run.Worktree.Branch)
-	if err != nil {
-		return err
-	}
-	plan, err := planCleanup(ctx, local.Root, dir, run, defaultBranch, pr.Head.SHA, pr.Number)
-	if err != nil {
-		return err
-	}
-
-	if plan.Empty() || !approved {
-		return printCleanup(stdout, plan, pr.URL, f.shown)
-	}
-	// The digest as given, never only the plan's: that is what was reviewed.
-	if f.approve != plan.Digest() {
-		return errors.New("what would be removed is not what was approved: the digest given is not that of the preview; look at the preview again, without --approve")
+	if !approved {
+		plan, err := f.service().PlanCleanup(ctx, runID)
+		if err != nil {
+			return cleanupError(runID, err)
+		}
+		return printCleanup(stdout, plan, f.shown)
 	}
 	// Without this, writing to a closed pipe on stdout would kill the process,
 	// and what was removed would never be said.
 	pipe := make(chan os.Signal, 1)
 	signal.Notify(pipe, syscall.SIGPIPE)
 	defer signal.Stop(pipe)
-	if err := plan.Remove(ctx); err != nil {
-		return err
+	plan, err := f.service().ApplyCleanup(ctx, runID, f.approve)
+	if err != nil {
+		return cleanupError(runID, err)
 	}
-	if err := printRemoved(stdout, plan); err != nil {
+	if plan.Empty() {
+		return printCleanup(stdout, plan, f.shown)
+	}
+	if err := printRemoved(stdout, plan.Cleanup); err != nil {
 		return fmt.Errorf("the removal was done, but it could not be printed: %w", err)
 	}
 	return nil
 }
 
-// runCheckout finds and opens the checkout of the run's repository, which must
-// have that repository as its only origin. The run's issue is not read.
-func runCheckout(ctx context.Context, run develop.Report) (target.Repo, *repo.Repo, error) {
-	m, err := target.LoadMap()
-	if err != nil {
-		return target.Repo{}, nil, err
-	}
-	// Not target.Resolve: it refuses a closed issue, and merging closes it.
-	r, err := m.LookupGitHub(run.Plan.Repo)
-	if err != nil {
-		return r, nil, err
-	}
-	local, err := repo.Open(ctx, r.Checkout)
-	if err == nil {
-		err = local.OnlyOrigin(ctx, "github.com/"+r.GitHub)
-	}
-	if err != nil {
-		return r, nil, fmt.Errorf("checkout of %s: %w", r.Shortcut, err)
-	}
-	return r, local, nil
-}
-
-// planCleanup plans the cleanup of run, whose pull request number has the head
-// commit head. It refuses one that would remove the journal in dir.
-func planCleanup(ctx context.Context, checkout, dir string, run develop.Report, defaultBranch, head string, number int) (develop.Cleanup, error) {
-	plan, err := develop.PlanCleanup(ctx, checkout, run, defaultBranch, head)
-	if err != nil {
-		return plan, fmt.Errorf("run %s cannot be cleaned up: %w", run.RunID, err)
-	}
-	plan.Pull = number
-	if dir, err = filepath.EvalSymlinks(dir); err != nil {
-		return plan, err
-	}
-	for _, i := range plan.Items {
-		if i.Worktree != "" && develop.Under(i.Worktree, dir) {
-			return plan, fmt.Errorf("run %s cannot be cleaned up: the journal %q is inside worktree %q, which would be removed: move it out and give --journal", run.RunID, dir, i.Worktree)
-		}
-	}
-	return plan, nil
-}
-
-// mergedPull returns the default branch of the repository name and the merged
-// pull request of branch into it. Anything else is an error.
-func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (string, *repo.PullRequest, error) {
-	// The name goes into a request.
-	if !repo.ValidBranch(branch) {
-		return "", nil, fmt.Errorf("invalid branch name %q", branch)
-	}
-	var meta struct {
-		DefaultBranch string `json:"default_branch"`
-	}
-	if err := local.ReadGitHub(ctx, "repos/"+name, &meta); err != nil {
-		return "", nil, err
-	}
-	if meta.DefaultBranch == "" {
-		return "", nil, fmt.Errorf("GitHub did not name the default branch of %s", name)
-	}
-	found, err := local.ReadPull(ctx, name, branch)
-	if err != nil {
-		return "", nil, err
-	}
-	if found == nil {
-		return "", nil, fmt.Errorf("GitHub has no pull request for branch %s: only a merged run is cleaned up", branch)
-	}
-	pr, err := local.ReadPullRecord(ctx, name, found.Number, found.URL)
-	if err != nil {
-		return "", nil, err
-	}
-	var why string
+// cleanupError says, for the command, what an error of a cleanup of the run
+// means. Errors that need nothing said of a flag or a command are unchanged.
+func cleanupError(runID string, err error) error {
+	var inside *delivery.JournalInsideError
 	switch {
-	case pr.Merged == nil:
-		why = "GitHub does not say whether it is merged"
-	case !*pr.Merged:
-		why = fmt.Sprintf("it is not merged (its state is %q)", pr.State)
-	case pr.Base.Ref != meta.DefaultBranch:
-		why = fmt.Sprintf("its base is %q, not the default branch %q", pr.Base.Ref, meta.DefaultBranch)
-	case pr.Head.Ref != branch:
-		why = fmt.Sprintf("its head is %q, not %q", pr.Head.Ref, branch)
-	case !pr.Head.In(name) || !pr.Base.In(name):
-		why = "its head or base is not in " + name
-	case !fullCommit.MatchString(pr.Head.SHA):
-		why = fmt.Sprintf("its head commit %q is not a full SHA", pr.Head.SHA)
-	default:
-		return meta.DefaultBranch, &pr.PullRequest, nil
+	case errors.Is(err, delivery.ErrNoOutcome):
+		return fmt.Errorf("run %s has no outcome, so it may still be running; if its process is gone, give it up first with `agency develop abandon %s`", runID, runID)
+	case errors.Is(err, delivery.ErrNotApproved):
+		return errors.New("what would be removed is not what was approved: the digest given is not that of the preview; look at the preview again, without --approve")
+	case errors.As(err, &inside):
+		return fmt.Errorf("run %s cannot be cleaned up: the journal %q is inside worktree %q, which would be removed: move it out and give --journal", inside.RunID, inside.Journal, inside.Worktree)
 	}
-	return "", nil, fmt.Errorf("pull request %s: %s", pr.URL, why)
+	return err
 }
 
 // printCleanup prints what would be removed.
-func printCleanup(w io.Writer, c develop.Cleanup, url string, shown *string) error {
+func printCleanup(w io.Writer, c delivery.Cleanup, shown *string) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Repository:   %q\nRun:          %s\nPull request: #%d %q, merged, head %s\n", c.Repo, c.RunID, c.Pull, url, c.Head)
-	writeCleanupItems(&b, c)
+	fmt.Fprintf(&b, "Repository:   %q\nRun:          %s\nPull request: #%d %q, merged, head %s\n", c.Repo, c.RunID, c.Pull, c.PullURL, c.Head)
+	writeCleanupItems(&b, c.Cleanup)
 	if c.Empty() {
 		b.WriteString("\nNothing is left to remove.\n")
 	} else {

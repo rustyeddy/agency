@@ -278,6 +278,19 @@ func TestDevelopMergeRefuses(t *testing.T) {
 	}
 }
 
+func TestDevelopMergeJournalInWorktree(t *testing.T) {
+	p := newMergeRig(t)
+	p.write(filepath.Join(p.checkout, ".git", "info", "exclude"), "journal/\n")
+	dir := filepath.Join(p.run.Worktree.Path, "journal")
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join(p.state, "agency", "journal"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.merge("--journal", dir); err == nil || !strings.Contains(err.Error(), "is inside worktree") ||
+		!strings.Contains(err.Error(), "give --journal") {
+		t.Fatal(err)
+	}
+}
+
 func TestDevelopMergePutFails(t *testing.T) {
 	t.Run("not merged", func(t *testing.T) {
 		p := newMergeRig(t)

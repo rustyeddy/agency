@@ -55,7 +55,7 @@ func (f *developFlags) publishCommand(stdout, stderr io.Writer) *cobra.Command {
 // publish previews the publication of a run or, if approved, publishes it.
 // Everything up to the comparison of the digests is read-only.
 func (f *developFlags) publish(ctx context.Context, runID string, approved bool, stdout io.Writer) error {
-	_, j, err := f.existingJournal()
+	_, j, err := f.service().ExistingJournal()
 	if err != nil {
 		return err
 	}

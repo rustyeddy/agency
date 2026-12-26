@@ -140,7 +140,7 @@ func (f *developFlags) runID(ctx context.Context, args []string, stdout, stderr 
 	if ref.Kind == target.PR {
 		return "", fmt.Errorf("%q is a pull request: name a run by its issue or its ID", text)
 	}
-	dir, j, err := f.existingJournal()
+	dir, j, err := f.service().ExistingJournal()
 	if err != nil {
 		return "", err
 	}
