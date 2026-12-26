@@ -297,14 +297,22 @@ push and the pull request. Nothing is recorded in the journal.
 
 It prints the repository, the issue, the base branch and commit, the run's
 branch, its commits and changed files, whether GitHub already has the branch or
-a pull request for it, the title, the body and a digest of the proposal. The
-title and body hold no text from the issue, the plan or a model, apart from the
+a pull request for it, the title, the body and a digest of the proposal.
+
+The title is the plan's heading: its first line that is not blank, if that starts
+with `# `, with each run of white space made one space and without a leading
+`Issue #N:` of the run's own issue. If there is no such line, or what is left is
+empty or longer than 120 characters, the title is
+`Reviewed change for issue #N`. The heading is the only text of the plan that is
+published.
+
+The body holds no text from the issue, the plan or a model, apart from the
 models' names; commit subjects and paths are shown to you only. The body says
 which checks passed and where they ran, that a model reviewed the commit, which
 models wrote and reviewed the change, that the commits were scanned, and that no
 person has reviewed it. It shows each check command as the base commit has it,
-including any path in it: GitHub already has those files. The title and body hold
-no other file names.
+including any path in it: GitHub already has those files. The body holds no other
+file names.
 
 **Models.** `Written by:` names each different model of the run's coder calls
 once, in the order of the calls, and `Reviewed by:` the model of the last review,

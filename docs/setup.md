@@ -89,8 +89,9 @@ podman run --rm --network=none --userns=keep-id -v "$PWD:/src" -w /src \
 ## 4. A change, from issue to merge
 
 Write the plan for one open issue to a file: what to change, what not to, and the
-tests. The coder has no shell, so name the files to read. Work in several parts
-gets one issue for each part.
+tests. Start it with a `# ` heading, as that becomes the pull request's title.
+The coder has no shell, so name the files to read. Work in several parts gets one
+issue for each part.
 
 ```sh
 git -C ~/src/example pull --ff-only
@@ -107,7 +108,6 @@ agency develop cleanup RUN_ID           # preview; again with --approve DIGEST: 
 - **Do not merge anything else** into the default branch between `start` and the
   merge: `publish` refuses a run whose base has moved.
 - **Run by hand what the checks leave out** before you merge.
-- The pull request's title names only the issue. Edit it if you want more.
 
 ## If a run is not approved
 

@@ -113,18 +113,47 @@ func Evidence(r develop.Report, required [][]string) error {
 }
 
 // New is the proposal for the run of r, which must have passed Evidence and
-// whose commits Scan must have found no problem in. The title and body hold no
-// text from the issue, the plan or a model, with two exceptions in the body: the
-// check commands as they are, which are read from files committed at the base
-// that GitHub already has, and the names of the models, which develop records
-// only if they are made of a few plain characters.
+// whose commits Scan must have found no problem in. The title may be the plan's
+// heading. The body holds no text from the issue, the plan or a model, with two
+// exceptions: the check commands as they are, which are read from files
+// committed at the base that GitHub already has, and the names of the models,
+// which develop records only if they are made of a few plain characters.
 func New(r develop.Report, baseBranch string, commits []Commit, files []File) Proposal {
 	return Proposal{
 		Repo: r.Plan.Repo, Issue: r.Plan.Issue, RunID: r.RunID, Base: r.Plan.Base, BaseBranch: baseBranch,
 		Branch: r.Worktree.Branch, Commit: r.Commit, Commits: commits, Files: files,
-		Title: fmt.Sprintf("Reviewed change for issue #%d", r.Plan.Issue),
+		Title: title(r.Plan),
 		Body:  body(r),
 	}
+}
+
+// maxTitle is the most characters of a heading that make a title.
+const maxTitle = 120
+
+// title is the heading of the plan: its first line that is not blank, if that
+// starts with "# ", with its white space made single spaces and without a
+// leading "Issue #N:" of the plan's own issue. If there is none, or what is left
+// is empty or longer than maxTitle, it names only the issue.
+func title(p develop.Plan) string {
+	for _, line := range strings.Split(p.Body, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "# ")
+		if !ok {
+			break
+		}
+		t := strings.Join(strings.Fields(rest), " ")
+		prefix := fmt.Sprintf("Issue #%d:", p.Issue)
+		if len(t) >= len(prefix) && strings.EqualFold(t[:len(prefix)], prefix) {
+			t = strings.TrimPrefix(t[len(prefix):], " ")
+		}
+		if t != "" && utf8.RuneCountInString(t) <= maxTitle {
+			return t
+		}
+		break
+	}
+	return fmt.Sprintf("Reviewed change for issue #%d", p.Issue)
 }
 
 func body(r develop.Report) string {
