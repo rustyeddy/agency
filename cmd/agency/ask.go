@@ -123,6 +123,9 @@ func endPreview(b *strings.Builder, shown *string, lead, digest string) {
 // issue's runs.
 func (f *developFlags) runID(ctx context.Context, args []string, stdout, stderr io.Writer) (string, error) {
 	text := strings.Join(args, " ")
+	if text == "" {
+		return "", errors.New("the run ID is empty")
+	}
 	if len(args) == 1 && !strings.ContainsFunc(text, unicode.IsSpace) {
 		return text, nil
 	}

@@ -241,6 +241,7 @@ func TestDevelopNameARun(t *testing.T) {
 		"no run of acme/other issue #7": {"other", "7"},
 		"no run of Acme/Tiny issue #8":  {"tiny", "8"},
 		"is a pull request":             {"tiny", "pr", "7"},
+		"the run ID is empty":           {""},
 	} {
 		out, _, err := show(args...)
 		if err == nil || !strings.Contains(err.Error(), want) || out != "" {
