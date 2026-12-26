@@ -124,7 +124,9 @@ func (f *developFlags) publish(ctx context.Context, runID string, approved bool,
 	}
 	proposal := publish.New(run, baseBranch, commits, files)
 	if !approved {
-		return printProposal(stdout, t, proposal, remote, f.shown)
+		// Evidence has seen that the last round has an approving verdict.
+		findings := run.Rounds[len(run.Rounds)-1].Verdict.Findings
+		return printProposal(stdout, t, proposal, remote, findings, f.shown)
 	}
 
 	// The digest as given, never only the proposal's: that is what was reviewed.
@@ -471,8 +473,9 @@ func printPublished(w io.Writer, p publish.Proposal, pr *pullRequest, pushed boo
 
 // printProposal prints what would be published. What comes from a commit, a path
 // or GitHub is quoted, and the body is prefixed line by line, so that nothing
-// can pass for the text around it.
-func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRemote, shown *string) error {
+// can pass for the text around it. The findings are those of the approving
+// review, none of them blocking; they are no part of the proposal.
+func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRemote, findings []develop.Finding, shown *string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %q\nIssue:     #%d %q\n            %q\n", p.Repo, p.Issue, t.Title, t.URL)
 	fmt.Fprintf(&b, "Base:       %q at %s\nBranch:     %s at %s\nCommits:\n", p.BaseBranch, p.Base, p.Branch, p.Commit)
@@ -498,7 +501,15 @@ func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRe
 	for _, line := range strings.Split(strings.TrimSuffix(p.Body, "\n"), "\n") {
 		fmt.Fprintf(&b, "| %s\n", line)
 	}
-	fmt.Fprintf(&b, "----- end of body -----\n\nDigest: %s\n\n", p.Digest())
+	b.WriteString("----- end of body -----\n\n")
+	if len(findings) > 0 {
+		b.WriteString("The last review left these non-blocking findings, shown here only:\n")
+		for _, f := range findings {
+			fmt.Fprintf(&b, "  %q line %d: %q\n", f.Path, f.Line, f.Problem)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "Digest: %s\n\n", p.Digest())
 	endPreview(&b, shown, "Nothing was sent. To publish exactly this", p.Digest())
 	_, err := io.WriteString(w, b.String())
 	return err

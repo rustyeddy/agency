@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/llm"
+	"github.com/rustyeddy/agency/internal/publish"
 )
 
 // approvedRun takes the rig's plan to an approved run.
@@ -263,6 +265,53 @@ func TestDevelopPublishNamesTheModels(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("the preview lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestDevelopPublishShowsTheFindings(t *testing.T) {
+	const heading, problem = "non-blocking findings, shown here only:\n", "first\nsecond \x1b[2J"
+	r := newDevRig(t)
+	newAgents = func(string, string) (develop.Coder, develop.Reviewer) { // newDevRig restores it.
+		return develop.FakeCoder{Func: func(ctx context.Context, dir string, _ develop.Task) (develop.Result, error) {
+				return develop.Result{Billing: llm.BillingPlan}, r.coder(ctx, dir)
+			}}, develop.FakeReviewer{Func: func(_ context.Context, in develop.ReviewInput) (develop.ReviewResult, error) {
+				quoted, err := json.Marshal(problem)
+				return develop.ReviewResult{Billing: llm.BillingPlan,
+					Answer: `{"verdict":"APPROVE","commit":"` + in.Commit +
+						`","findings":[{"blocking":false,"path":"summary.txt","line":1,"problem":` + string(quoted) + `}]}`}, err
+			}}
+	}
+	p := publishing(r, approvedRun(r))
+	out, digest, body := p.preview()
+	want := "----- end of body -----\n\nThe last review left these " + heading +
+		`  "summary.txt" line 1: "first\nsecond \x1b[2J"` + "\n\nDigest: " + digest + "\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("the preview lacks %q:\n%s", want, out)
+	}
+	title, _, _ := strings.Cut(out[strings.Index(out, "Title:"):], "\n")
+	if strings.Contains(out, "\x1b") || strings.Contains(title+body, "second") {
+		t.Errorf("%q", out)
+	}
+
+	// The digest of the run does not depend on the finding's text. Two runs
+	// would differ in their branches, so the text of this one is changed.
+	_, j, err := (&developFlags{}).existingJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := develop.Load(j, p.run.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := publish.New(run, "main", nil, nil)
+	run.Rounds[len(run.Rounds)-1].Verdict.Findings[0].Problem = "another"
+	if after := publish.New(run, "main", nil, nil); after.Digest() != before.Digest() {
+		t.Errorf("the digest changed: %+v, %+v", before, after)
+	}
+
+	out, _, _ = newPublishRig(t).preview()
+	if strings.Contains(out, heading) || !strings.Contains(out, "----- end of body -----\n\nDigest: ") {
+		t.Errorf("without findings:\n%s", out)
 	}
 }
 

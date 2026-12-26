@@ -190,6 +190,9 @@ func TestDeliverFixRounds(t *testing.T) {
 		if report.Commit != prev || last.Commit != prev || last.Base != r.base || len(last.Previous) != 1 {
 			t.Errorf("commit %s, input %+v", report.Commit, last)
 		}
+		if len(r.inputs[0].Previous) != 0 || !slices.Equal(r.inputs[1].Previous, report.Rounds[0].Verdict.Findings) {
+			t.Errorf("previous findings: %+v, then %+v", r.inputs[0].Previous, r.inputs[1].Previous)
+		}
 		task := r.tasks[1]
 		if task.Feedback == nil || len(task.Feedback.Findings) != 1 || task.Feedback.Findings[0].Problem != "first" ||
 			task.Plan != r.tasks[0].Plan {
