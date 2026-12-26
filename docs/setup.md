@@ -99,11 +99,14 @@ agency develop start example 72 --plan plan.md --claude-token-env AGENCY_CLAUDE_
 # Again with --approve DIGEST: this runs it.
 agency develop publish RUN_ID           # preview; again with --approve DIGEST: opens a draft pull request
 # Read the change, wait for CI, then:
-gh pr ready 80 -R owner/example
-gh pr merge 80 -R owner/example --merge --match-head-commit COMMIT
-git -C ~/src/example pull --ff-only
-agency develop cleanup RUN_ID           # preview; again with --approve DIGEST: removes the worktree and branch
+agency develop merge RUN_ID             # preview; again with --approve DIGEST: merges, pulls and cleans up
 ```
+
+`merge` marks the pull request ready, merges the reviewed commit, runs
+`git pull --ff-only` in a checkout that is on the default branch, and removes the
+run's worktree and branch. You can still do this by hand, with `gh pr ready`,
+`gh pr merge --match-head-commit COMMIT`, `git pull --ff-only` and
+`agency develop cleanup RUN_ID`.
 
 - **Do not merge anything else** into the default branch between `start` and the
   merge: `publish` refuses a run whose base has moved.

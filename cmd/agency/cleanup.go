@@ -52,40 +52,19 @@ func (f *developFlags) cleanup(ctx context.Context, runID string, approved bool,
 	if run.Outcome == "" {
 		return fmt.Errorf("run %s has no outcome, so it may still be running; if its process is gone, give it up first with `agency develop abandon %s`", runID, runID)
 	}
-	m, err := target.LoadMap()
-	if err != nil {
-		return err
-	}
-	// Not target.Resolve: it refuses a closed issue, and merging closes it.
-	r, err := m.LookupGitHub(run.Plan.Repo)
-	if err != nil {
-		return err
-	}
 	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
-	local, err := repo.Open(rctx, r.Checkout)
+	r, local, err := runCheckout(rctx, run)
 	if err != nil {
-		return fmt.Errorf("checkout of %s: %w", r.Shortcut, err)
-	}
-	if err := local.OnlyOrigin(rctx, "github.com/"+r.GitHub); err != nil {
-		return fmt.Errorf("checkout of %s: %w", r.Shortcut, err)
+		return err
 	}
 	defaultBranch, pr, err := mergedPull(rctx, local, r.GitHub, run.Worktree.Branch)
 	if err != nil {
 		return err
 	}
-	plan, err := develop.PlanCleanup(ctx, local.Root, run, defaultBranch, pr.Head.SHA)
+	plan, err := planCleanup(ctx, local.Root, dir, run, defaultBranch, pr.Head.SHA, pr.Number)
 	if err != nil {
-		return fmt.Errorf("run %s cannot be cleaned up: %w", runID, err)
-	}
-	plan.Pull = pr.Number
-	if dir, err = filepath.EvalSymlinks(dir); err != nil {
 		return err
-	}
-	for _, i := range plan.Items {
-		if i.Worktree != "" && develop.Under(i.Worktree, dir) {
-			return fmt.Errorf("run %s cannot be cleaned up: the journal %q is inside worktree %q, which would be removed: move it out and give --journal", runID, dir, i.Worktree)
-		}
 	}
 
 	if plan.Empty() || !approved {
@@ -107,6 +86,67 @@ func (f *developFlags) cleanup(ctx context.Context, runID string, approved bool,
 		return fmt.Errorf("the removal was done, but it could not be printed: %w", err)
 	}
 	return nil
+}
+
+// runCheckout finds and opens the checkout of the run's repository, which must
+// have that repository as its only origin. The run's issue is not read.
+func runCheckout(ctx context.Context, run develop.Report) (target.Repo, *repo.Repo, error) {
+	m, err := target.LoadMap()
+	if err != nil {
+		return target.Repo{}, nil, err
+	}
+	// Not target.Resolve: it refuses a closed issue, and merging closes it.
+	r, err := m.LookupGitHub(run.Plan.Repo)
+	if err != nil {
+		return r, nil, err
+	}
+	local, err := repo.Open(ctx, r.Checkout)
+	if err == nil {
+		err = local.OnlyOrigin(ctx, "github.com/"+r.GitHub)
+	}
+	if err != nil {
+		return r, nil, fmt.Errorf("checkout of %s: %w", r.Shortcut, err)
+	}
+	return r, local, nil
+}
+
+// planCleanup plans the cleanup of run, whose pull request number has the head
+// commit head. It refuses one that would remove the journal in dir.
+func planCleanup(ctx context.Context, checkout, dir string, run develop.Report, defaultBranch, head string, number int) (develop.Cleanup, error) {
+	plan, err := develop.PlanCleanup(ctx, checkout, run, defaultBranch, head)
+	if err != nil {
+		return plan, fmt.Errorf("run %s cannot be cleaned up: %w", run.RunID, err)
+	}
+	plan.Pull = number
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return plan, err
+	}
+	for _, i := range plan.Items {
+		if i.Worktree != "" && develop.Under(i.Worktree, dir) {
+			return plan, fmt.Errorf("run %s cannot be cleaned up: the journal %q is inside worktree %q, which would be removed: move it out and give --journal", run.RunID, dir, i.Worktree)
+		}
+	}
+	return plan, nil
+}
+
+// readPullRecord reads the whole record of pull request number of the
+// repository name; url is what an error names.
+func readPullRecord(ctx context.Context, local *repo.Repo, name string, number int, url string) (*pullRecord, error) {
+	var pr *pullRecord
+	if err := readGitHub(ctx, local, fmt.Sprintf("repos/%s/pulls/%d", name, number), &pr); err != nil {
+		return nil, err
+	}
+	if pr == nil || pr.Number != number || !isPullURL(pr.URL, name, number) {
+		return nil, fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", url)
+	}
+	return pr, nil
+}
+
+// pullRecord is a pull request as GitHub has it when asked for that one.
+type pullRecord struct {
+	pullRequest
+	Merged    *bool `json:"merged"`
+	Mergeable *bool `json:"mergeable"` // Null while GitHub is working it out.
 }
 
 // mergedPull returns the default branch of the repository name and the merged
@@ -132,15 +172,9 @@ func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (str
 	if found == nil {
 		return "", nil, fmt.Errorf("GitHub has no pull request for branch %s: only a merged run is cleaned up", branch)
 	}
-	var pr *struct {
-		pullRequest
-		Merged *bool `json:"merged"`
-	}
-	if err := readGitHub(ctx, local, fmt.Sprintf("repos/%s/pulls/%d", name, found.Number), &pr); err != nil {
+	pr, err := readPullRecord(ctx, local, name, found.Number, found.URL)
+	if err != nil {
 		return "", nil, err
-	}
-	if pr == nil || pr.Number != found.Number || !isPullURL(pr.URL, name, found.Number) {
-		return "", nil, fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", found.URL)
 	}
 	var why string
 	switch {
@@ -164,7 +198,22 @@ func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (str
 
 // printCleanup prints what would be removed.
 func printCleanup(w io.Writer, c develop.Cleanup, url string) error {
-	var b, remove, gone strings.Builder
+	var b strings.Builder
+	fmt.Fprintf(&b, "Repository:   %q\nRun:          %s\nPull request: #%d %q, merged, head %s\n", c.Repo, c.RunID, c.Pull, url, c.Head)
+	writeCleanupItems(&b, c)
+	if c.Empty() {
+		b.WriteString("\nNothing is left to remove.\n")
+	} else {
+		d := c.Digest()
+		fmt.Fprintf(&b, "\nDigest: %s\n\nNothing was removed. To remove exactly this, run the same command with:\n  --approve %s\n", d, d)
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// writeCleanupItems lists what c would remove, and what is gone already.
+func writeCleanupItems(b *strings.Builder, c develop.Cleanup) {
+	var remove, gone strings.Builder
 	for _, i := range c.Items {
 		if i.Worktree == "" {
 			fmt.Fprintf(&gone, "  worktree %q\n", i.Path)
@@ -183,36 +232,32 @@ func printCleanup(w io.Writer, c develop.Cleanup, url string) error {
 			fmt.Fprintf(&remove, "  branch %s at %s\n", i.Branch, i.Commit)
 		}
 	}
-	fmt.Fprintf(&b, "Repository:   %q\nRun:          %s\nPull request: #%d %q, merged, head %s\n", c.Repo, c.RunID, c.Pull, url, c.Head)
 	if remove.Len() > 0 {
 		b.WriteString("To remove:\n" + remove.String())
 	}
 	if gone.Len() > 0 {
 		b.WriteString("Gone already:\n" + gone.String())
 	}
-	if c.Empty() {
-		b.WriteString("\nNothing is left to remove.\n")
-	} else {
-		d := c.Digest()
-		fmt.Fprintf(&b, "\nDigest: %s\n\nNothing was removed. To remove exactly this, run the same command with:\n  --approve %s\n", d, d)
-	}
-	_, err := io.WriteString(w, b.String())
-	return err
 }
 
 // printRemoved says what was removed.
 func printRemoved(w io.Writer, c develop.Cleanup) error {
 	var b strings.Builder
-	b.WriteString("Removed:\n")
-	for _, i := range c.Items {
-		if i.Worktree != "" {
-			fmt.Fprintf(&b, "  worktree %q\n", i.Worktree)
-		}
-		if i.Commit != "" {
-			fmt.Fprintf(&b, "  branch %s at %s\n", i.Branch, i.Commit)
-		}
-	}
+	writeRemoved(&b, c)
 	b.WriteString("\nThe journal's record stays. Your own branch and GitHub were left alone.\n")
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// writeRemoved lists what the removal of c removed.
+func writeRemoved(b *strings.Builder, c develop.Cleanup) {
+	b.WriteString("Removed:\n")
+	for _, i := range c.Items {
+		if i.Worktree != "" {
+			fmt.Fprintf(b, "  worktree %q\n", i.Worktree)
+		}
+		if i.Commit != "" {
+			fmt.Fprintf(b, "  branch %s at %s\n", i.Branch, i.Commit)
+		}
+	}
 }

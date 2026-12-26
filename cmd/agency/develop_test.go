@@ -43,10 +43,40 @@ func newDevRig(t *testing.T) *devRig {
 	r.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["true"]}`)
 	// The files of r.gh are the replies. "bare" names a repository that answers
 	// for the branches; "ref.next" replaces "ref" after one read; a POST records
-	// its arguments in "post.N" and makes the pull request "made".
+	// its arguments in "post.N" and makes the pull request "made". "pr ready" and
+	// the merge PUT record theirs in "ready.N" and "put.N"; the merge makes a
+	// merge commit in "bare" and marks "pull" merged.
 	script := `#!/bin/sh
 cd '` + r.gh + `' || exit 1
+record() {
+	kind=$1; shift
+	n=1
+	while [ -f "$kind.$n" ]; do n=$((n+1)); done
+	printf '%s\0' "$@" > "$kind.$n"
+}
+change() { sed "$1" pull > pull.new && mv pull.new pull; }
+if [ "$1 $2" = "pr ready" ]; then
+	record ready "$@"
+	change 's/"draft":true/"draft":false/'
+	exit 0
+fi
 case "$4" in
+*/check-runs\?*) exec cat checks ;;
+*/commits/*/status\?*page=2) exec cat status.2 ;;
+*/commits/*/status\?*) exec cat status ;;
+*/pulls/*/merge)
+	record put "$@"
+	[ -f merge-fail-before ] && { echo "boom merge" >&2; exit 1; }
+	for a in "$@"; do case "$a" in sha=*) head=${a#sha=} ;; esac; done
+	bare=$(cat bare)
+	base=$(git --git-dir="$bare" rev-parse refs/heads/main) || exit 1
+	merge=$(GIT_AUTHOR_NAME=g GIT_AUTHOR_EMAIL=g@example.com GIT_COMMITTER_NAME=g GIT_COMMITTER_EMAIL=g@example.com \
+		git --git-dir="$bare" commit-tree "$head^{tree}" -p "$base" -p "$head" -m merged) || exit 1
+	git --git-dir="$bare" update-ref refs/heads/main "$merge" || exit 1
+	change 's/"state":"open"/"state":"closed"/;s/"merged":false/"merged":true/'
+	[ -f merge-other-head ] && change "s/$head/$(cat merge-other-head)/"
+	[ -f merge-fail-after ] && { echo "boom merge" >&2; exit 1; }
+	printf '{"merged":true}' ;;
 */git/matching-refs/*)
 	[ -f bare ] || exec cat matching
 	ref="refs/heads/${4#*/matching-refs/heads/}"

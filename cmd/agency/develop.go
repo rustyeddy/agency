@@ -73,7 +73,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Long: "Have a model implement an approved plan in a new git worktree, run the repository's\n" +
 			"checks and have another model review the commit. `start` and `resume` push and merge nothing.\n" +
 			"`publish` previews an approved run and, with --approve, pushes its new branch and opens a\n" +
-			"draft pull request. `cleanup` removes a merged run's local worktrees and branches.\n" +
+			"draft pull request. `merge` previews merging it and, with --approve, merges it, updates the\n" +
+			"checkout and cleans up. `cleanup` removes a merged run's local worktrees and branches.\n" +
 			"See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
@@ -164,7 +165,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		RunE:  func(*cobra.Command, []string) error { return f.list(stdout) },
 	}
 
-	group.AddCommand(start, resume, abandon, show, list, f.publishCommand(stdout), f.cleanupCommand(stdout))
+	group.AddCommand(start, resume, abandon, show, list, f.publishCommand(stdout), f.mergeCommand(stdout), f.cleanupCommand(stdout))
 	return group
 }
 
