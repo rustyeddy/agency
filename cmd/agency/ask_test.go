@@ -239,7 +239,7 @@ func TestDevelopNameARun(t *testing.T) {
 	}
 	for want, args := range map[string][]string{
 		"no run of acme/other issue #7": {"other", "7"},
-		"no run of acme/tiny issue #8":  {"tiny", "8"},
+		"no run of Acme/Tiny issue #8":  {"tiny", "8"},
 		"is a pull request":             {"tiny", "pr", "7"},
 	} {
 		out, _, err := show(args...)
