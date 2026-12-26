@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustyeddy/agency/internal/delivery"
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/publish"
 	"github.com/rustyeddy/agency/internal/repo"
@@ -77,7 +78,7 @@ func (m merging) digest() string {
 // merge previews the merge of a run or, if approved, does it. Everything up to
 // the comparison of the digests is read-only.
 func (f *developFlags) merge(ctx context.Context, runID string, approved bool, stdout io.Writer) error {
-	dir, j, err := f.existingJournal()
+	dir, j, err := f.service().ExistingJournal()
 	if err != nil {
 		return err
 	}
@@ -90,7 +91,7 @@ func (f *developFlags) merge(ctx context.Context, runID string, approved bool, s
 	}
 	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
-	r, local, err := runCheckout(rctx, run)
+	r, local, err := delivery.RunCheckout(rctx, run)
 	if err != nil {
 		return err
 	}
@@ -184,8 +185,8 @@ func (f *developFlags) readMerge(ctx context.Context, local *repo.Repo, dir, nam
 		return m, fmt.Errorf("%s allows neither a merge commit nor a squash: merge pull request %s by hand", name, m.pull.URL)
 	}
 
-	m.plan, err = planCleanup(ctx, local.Root, dir, run, m.branch, m.commit, m.pull.Number)
-	return m, err
+	m.plan, err = delivery.CleanupFor(ctx, local.Root, dir, run, m.branch, m.commit, m.pull.Number)
+	return m, cleanupError(run.RunID, err)
 }
 
 // mergeOnGitHub marks the pull request ready, if it is a draft, and merges it.
@@ -275,7 +276,7 @@ func (f *developFlags) finishMerge(ctx, pullCtx context.Context, local *repo.Rep
 func (f *developFlags) command(name, runID string) string {
 	command := "agency develop " + name + " " + runID
 	if f.journalDir != "" {
-		dir, err := f.journalPath()
+		dir, err := f.service().JournalPath()
 		if err != nil {
 			dir = f.journalDir
 		}
