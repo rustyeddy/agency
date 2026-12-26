@@ -108,11 +108,10 @@ func (f *developFlags) merge(ctx context.Context, runID string, approved bool, s
 	// A context of its own, so that the reads' time cannot cut a write short.
 	wctx, wcancel := context.WithTimeout(ctx, mergeTimeout)
 	defer wcancel()
-	head, err := mergeOnGitHub(wctx, local, m)
-	if err != nil {
+	if err := f.mergeOnGitHub(wctx, local, m); err != nil {
 		return err
 	}
-	return f.finishMerge(ctx, wctx, local, m, head, stdout)
+	return f.finishMerge(ctx, wctx, local, m, stdout)
 }
 
 // readMerge checks that the run can be merged, and returns what that would do.
@@ -256,13 +255,13 @@ func passedStatuses(ctx context.Context, local *repo.Repo, commit string) (int, 
 }
 
 // mergeOnGitHub marks the pull request ready, if it is a draft, and merges it.
-// It succeeds only if GitHub then says that it is merged, and returns the head
-// that GitHub gives for it.
-func mergeOnGitHub(ctx context.Context, local *repo.Repo, m merging) (string, error) {
+// It succeeds only if GitHub then says that it is merged, with the reviewed
+// commit as its head.
+func (f *developFlags) mergeOnGitHub(ctx context.Context, local *repo.Repo, m merging) error {
 	url := m.pull.URL
 	if m.pull.Draft {
 		if err := local.MarkReady(ctx, m.name, m.pull.Number); err != nil {
-			return "", fmt.Errorf("mark pull request %s ready: %w; it is not merged, and may now be marked ready", url, err)
+			return fmt.Errorf("mark pull request %s ready: %w; it is not merged, and may now be marked ready", url, err)
 		}
 	}
 	// One attempt. A failed answer can follow a successful merge: look.
@@ -273,28 +272,34 @@ func mergeOnGitHub(ctx context.Context, local *repo.Repo, m merging) (string, er
 	now, err := readPullRecord(rctx, local, m.name, m.pull.Number, url)
 	switch {
 	case err != nil:
-		return "", fmt.Errorf("it is not known whether pull request %s was merged: %w; look at it on GitHub before anything else",
+		return fmt.Errorf("it is not known whether pull request %s was merged: %w; look at it on GitHub before anything else",
 			url, errors.Join(mergeErr, err))
 	case now.Merged == nil || !*now.Merged:
 		err = fmt.Errorf("pull request %s is not merged, and may now be marked ready", url)
 		if mergeErr != nil {
 			err = fmt.Errorf("%w: %w", err, mergeErr)
 		}
-		return "", err
+		return err
+	case now.Head.SHA != m.commit:
+		// Someone else had a part in it: the cleanup could remove work that was
+		// not merged.
+		err = fmt.Errorf("pull request %s is merged, but GitHub gives %q as its head, not the reviewed commit %s; "+
+			"nothing was pulled or removed; look at the pull request on GitHub first, then finish with "+
+			"`git pull --ff-only origin %s` in %q and `%s`",
+			url, now.Head.SHA, m.commit, m.branch, local.Root, f.command("cleanup", m.plan.RunID))
+		if mergeErr != nil {
+			err = fmt.Errorf("%w; the merge request failed: %w", err, mergeErr)
+		}
+		return err
 	}
-	return now.Head.SHA, nil
+	return nil
 }
 
 // finishMerge updates the checkout, removes what the plan holds and says what was
-// done, after the merge. head is what GitHub gives as the merged pull request's.
-// Every error says that the pull request is merged.
-func (f *developFlags) finishMerge(ctx, pullCtx context.Context, local *repo.Repo, m merging, head string, stdout io.Writer) error {
+// done, after the merge. Every error says that the pull request is merged.
+func (f *developFlags) finishMerge(ctx, pullCtx context.Context, local *repo.Repo, m merging, stdout io.Writer) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Merged:       #%d %q (%s), commit %s into %q\n", m.pull.Number, m.pull.URL, m.method, m.commit, m.branch)
-	// It is merged all the same, but someone else had a part in it.
-	if head != m.commit {
-		fmt.Fprintf(&b, "Warning:      GitHub gives %q as the merged head, not the reviewed commit: look at the pull request\n", head)
-	}
 
 	var problems []error
 	// The remote and branch are named: the branch may have no upstream, or

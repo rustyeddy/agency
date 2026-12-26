@@ -303,16 +303,35 @@ func TestDevelopMergePutFails(t *testing.T) {
 		}
 		p.cleanedUp()
 	})
-	t.Run("merged with another head", func(t *testing.T) {
-		p := newMergeRig(t)
-		_, digest := p.mergeDigest()
-		p.reply("merge-other-head", strings.Repeat("1", 40))
-		out, err := p.merge("--approve", digest)
-		if err != nil || !strings.Contains(out, "Warning:") || p.git("rev-parse", "HEAD") != p.remoteMain() {
-			t.Fatalf("%v\n%s", err, out)
-		}
-		p.cleanedUp()
-	})
+	for name, fails := range map[string]bool{"merged with another head": false, "merged with another head, PUT fails": true} {
+		t.Run(name, func(t *testing.T) {
+			p := newMergeRig(t)
+			_, digest := p.mergeDigest()
+			other := strings.Repeat("1", 40)
+			p.reply("merge-other-head", other)
+			if fails {
+				p.reply("merge-fail-after", "")
+			}
+			head := p.git("rev-parse", "HEAD")
+			out, err := p.merge("--approve", digest)
+			if err == nil || out != "" || !strings.HasPrefix(err.Error(), "pull request "+pullURL+" is merged") {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			want := []string{other, p.head, "`git pull --ff-only origin main`", "agency develop cleanup " + p.run.RunID}
+			if fails {
+				want = append(want, "boom merge")
+			}
+			for _, w := range want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("the error lacks %q: %v", w, err)
+				}
+			}
+			if len(p.calls("put")) != 1 || p.git("rev-parse", "HEAD") != head {
+				t.Error("retried or pulled")
+			}
+			p.stillThere()
+		})
+	}
 }
 
 func TestDevelopMergeOtherBranch(t *testing.T) {
