@@ -325,7 +325,7 @@ func TestDevelopStartRefuses(t *testing.T) {
 			[]string{"--host-checks"}, "line 2 holds the hidden character U+200B"},
 		"control character": {func(r *devRig) { r.write(r.plan, "ok\r\n") }, []string{"--host-checks"}, "U+000D"},
 		"blank plan":        {func(r *devRig) { r.write(r.plan, " \n") }, []string{"--host-checks"}, "blank"},
-		"large plan":        {func(r *devRig) { r.write(r.plan, strings.Repeat("a", maxPlanBytes+1)) }, []string{"--host-checks"}, "larger"},
+		"large plan":        {func(r *devRig) { r.write(r.plan, strings.Repeat("a", develop.MaxPlanBytes+1)) }, []string{"--host-checks"}, "larger"},
 		"not UTF-8":         {func(r *devRig) { r.write(r.plan, "\xff") }, []string{"--host-checks"}, "UTF-8"},
 		"plan is a dir":     {func(r *devRig) { r.plan = r.gh }, []string{"--host-checks"}, "regular file"},
 		"shell check": {func(r *devRig) {

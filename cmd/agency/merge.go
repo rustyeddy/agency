@@ -52,7 +52,7 @@ func (f *developFlags) mergeCommand(stdout, stderr io.Writer) *cobra.Command {
 // merging is what an approval of merge is of.
 type merging struct {
 	name   string // The repository as the map has it, for requests to GitHub.
-	pull   *pullRecord
+	pull   *repo.PullRecord
 	commit string
 	base   string // The base commit.
 	branch string // The default branch.
@@ -135,12 +135,12 @@ func (f *developFlags) readMerge(ctx context.Context, local *repo.Repo, dir, nam
 	}
 
 	// Before the base: a merge moves it, and that would be the wrong thing to say.
-	found, err := readPull(ctx, local, name, branch)
+	found, err := local.ReadPull(ctx, name, branch)
 	if err != nil {
 		return m, err
 	}
 	if found != nil {
-		if m.pull, err = readPullRecord(ctx, local, name, found.Number, found.URL); err != nil {
+		if m.pull, err = local.ReadPullRecord(ctx, name, found.Number, found.URL); err != nil {
 			return m, err
 		}
 		if m.pull.Merged != nil && *m.pull.Merged {
@@ -155,7 +155,7 @@ func (f *developFlags) readMerge(ctx context.Context, local *repo.Repo, dir, nam
 		return m, fmt.Errorf("GitHub has no pull request for branch %s: publish the run first with `%s`", branch, f.command("publish", run.RunID))
 	}
 	proposal := publish.Proposal{Repo: name, Issue: run.Plan.Issue, BaseBranch: m.branch, Branch: branch, Commit: m.commit}
-	if err := usable(&m.pull.pullRequest, proposal); err != nil {
+	if err := usable(&m.pull.PullRequest, proposal); err != nil {
 		return m, err
 	}
 	switch {
@@ -164,7 +164,7 @@ func (f *developFlags) readMerge(ctx context.Context, local *repo.Repo, dir, nam
 	case !*m.pull.Mergeable:
 		return m, fmt.Errorf("GitHub says that pull request %s is not mergeable", m.pull.URL)
 	}
-	if m.passed, err = passedChecks(ctx, local, name, m.commit); err != nil {
+	if m.passed, err = local.PassedChecks(ctx, name, m.commit); err != nil {
 		return m, err
 	}
 
@@ -172,7 +172,7 @@ func (f *developFlags) readMerge(ctx context.Context, local *repo.Repo, dir, nam
 		Merge  bool `json:"allow_merge_commit"`
 		Squash bool `json:"allow_squash_merge"`
 	}
-	if err := readGitHub(ctx, local, "repos/"+name, &allowed); err != nil {
+	if err := local.ReadGitHub(ctx, "repos/"+name, &allowed); err != nil {
 		return m, err
 	}
 	switch {
@@ -186,79 +186,6 @@ func (f *developFlags) readMerge(ctx context.Context, local *repo.Repo, dir, nam
 
 	m.plan, err = planCleanup(ctx, local.Root, dir, run, m.branch, m.commit, m.pull.Number)
 	return m, err
-}
-
-// passedChecks returns how many checks GitHub reports of the commit sha, and
-// fails unless all of them passed.
-func passedChecks(ctx context.Context, local *repo.Repo, name, sha string) (int, error) {
-	var runs struct {
-		Total *int `json:"total_count"`
-		Runs  []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
-	}
-	commit := "repos/" + name + "/commits/" + sha
-	if err := readGitHub(ctx, local, commit+"/check-runs?per_page=100", &runs); err != nil {
-		return 0, err
-	}
-	if runs.Total == nil || runs.Runs == nil {
-		return 0, errors.New("GitHub returned an unexpected reply about the check runs")
-	}
-	for _, c := range runs.Runs {
-		switch {
-		case c.Status != "completed":
-			return 0, fmt.Errorf("check %q is not finished (its status is %q)", c.Name, c.Status)
-		case c.Conclusion != "success" && c.Conclusion != "neutral" && c.Conclusion != "skipped":
-			return 0, fmt.Errorf("check %q did not pass (its conclusion is %q)", c.Name, c.Conclusion)
-		}
-	}
-	if *runs.Total > len(runs.Runs) {
-		return 0, fmt.Errorf("GitHub has %d check runs of the commit, but returned only %d: merge by hand", *runs.Total, len(runs.Runs))
-	}
-
-	statuses, err := passedStatuses(ctx, local, commit)
-	if err != nil {
-		return 0, err
-	}
-	return len(runs.Runs) + statuses, nil
-}
-
-// passedStatuses is passedChecks for the statuses of the commit at the path
-// commit. The combined state covers all of them, but they come in pages: the one
-// to name may be on a later page.
-func passedStatuses(ctx context.Context, local *repo.Repo, commit string) (int, error) {
-	seen := 0
-	for page := 1; ; page++ {
-		var status struct {
-			State    string `json:"state"`
-			Total    *int   `json:"total_count"`
-			Statuses []struct {
-				Context string `json:"context"`
-				State   string `json:"state"`
-			} `json:"statuses"`
-		}
-		if err := readGitHub(ctx, local, fmt.Sprintf("%s/status?per_page=100&page=%d", commit, page), &status); err != nil {
-			return 0, err
-		}
-		if status.Total == nil || status.Statuses == nil {
-			return 0, errors.New("GitHub returned an unexpected reply about the commit status")
-		}
-		// Without statuses the state is "pending".
-		if status.State == "success" || (*status.Total == 0 && len(status.Statuses) == 0 && seen == 0) {
-			return *status.Total, nil
-		}
-		for _, s := range status.Statuses {
-			if s.State != "success" {
-				return 0, fmt.Errorf("check %q did not pass (its state is %q)", s.Context, s.State)
-			}
-		}
-		seen += len(status.Statuses)
-		if len(status.Statuses) == 0 || seen >= *status.Total {
-			return 0, fmt.Errorf("the commit's combined status is %q, not success", status.State)
-		}
-	}
 }
 
 // mergeOnGitHub marks the pull request ready, if it is a draft, and merges it.
@@ -276,7 +203,7 @@ func (f *developFlags) mergeOnGitHub(ctx context.Context, local *repo.Repo, m me
 	// Not cut short with the merge, so that it is still said what happened.
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolveTimeout)
 	defer cancel()
-	now, err := readPullRecord(rctx, local, m.name, m.pull.Number, url)
+	now, err := local.ReadPullRecord(rctx, m.name, m.pull.Number, url)
 	switch {
 	case err != nil:
 		return fmt.Errorf("it is not known whether pull request %s was merged: %w; look at it on GitHub before anything else",
