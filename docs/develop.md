@@ -24,6 +24,12 @@ given back to the coder, and a coder that changes nothing then ends the run. The
 second run of the checks makes no model call and takes no fix round; the coder
 call that changed nothing counts toward `--max-calls`.
 
+The first review of a run is asked to report every problem it finds then, going
+through the plan and every changed file. A later review is given the findings of
+the one before: it checks that the blocking ones are fixed and that fixing them
+broke nothing. Another problem it finds is reported, but blocks only if it gives
+wrong results in normal use, could lose data or money, or weakens security.
+
 ## Asking, and naming a run
 
 **In a terminal**, `start`, `publish`, `merge` and `cleanup` without `--approve`
@@ -320,6 +326,10 @@ push and the pull request. Nothing is recorded in the journal.
 It prints the repository, the issue, the base branch and commit, the run's
 branch, its commits and changed files, whether GitHub already has the branch or
 a pull request for it, the title, the body and a digest of the proposal.
+
+If the approving review left non-blocking findings, they are printed after the
+body, each with its path, line and problem. They are shown to you only: they are
+not in the title, the body or the digest.
 
 The title is the plan's heading: its first line that is not blank, if that starts
 with `# `, with each run of white space made one space and without a leading
