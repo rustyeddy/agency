@@ -24,18 +24,24 @@ import (
 // mergeTimeout bounds the writes of merge to GitHub and the pull.
 const mergeTimeout = 3 * time.Minute
 
-func (f *developFlags) mergeCommand(stdout io.Writer) *cobra.Command {
+func (f *developFlags) mergeCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
-		Use:   "merge RUN_ID",
+		Use:   "merge {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Preview or, with --approve, merge a published run, update the checkout and clean up",
 		Long: "Read the pull request first. Without --approve, check that the run's published pull request\n" +
 			"can be merged and print what would be done and a digest. It only reads.\n" +
 			"With --approve DIGEST, mark it ready, merge the reviewed commit, run git pull --ff-only\n" +
 			"in the checkout if it is on the default branch, and remove the run's worktrees and branches.\n" +
 			"See docs/develop.md.",
-		Args: cobra.ExactArgs(1),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return f.merge(cmd.Context(), args[0], cmd.Flags().Changed("approve"), stdout)
+			id, err := f.runID(cmd.Context(), args, stdout, stderr)
+			if err != nil || id == "" {
+				return err
+			}
+			return f.approveOrAsk(cmd.Context(), cmd.Flags().Changed("approve"), stdout, "Merge this and clean up?", func(approved bool) error {
+				return f.merge(cmd.Context(), id, approved, stdout)
+			})
 		},
 	}
 	c.Flags().StringVar(&f.approve, "approve", "", "merge what the preview with this digest showed")
@@ -92,7 +98,7 @@ func (f *developFlags) merge(ctx context.Context, runID string, approved bool, s
 		return err
 	}
 	if !approved {
-		return printMerge(stdout, m)
+		return printMerge(stdout, m, f.shown)
 	}
 	// The digest as given, never only the one just made: that is what was reviewed.
 	if f.approve != m.digest() {
@@ -351,7 +357,7 @@ func (f *developFlags) command(name, runID string) string {
 }
 
 // printMerge prints what would be merged. What comes from GitHub is quoted.
-func printMerge(w io.Writer, m merging) error {
+func printMerge(w io.Writer, m merging, shown *string) error {
 	var b strings.Builder
 	draft, checks := "no", "none reported"
 	if m.pull.Draft {
@@ -369,7 +375,8 @@ func printMerge(w io.Writer, m merging) error {
 		b.WriteString("Nothing is left to remove.\n")
 	}
 	d := m.digest()
-	fmt.Fprintf(&b, "\nRead the pull request before you merge it.\n\nDigest: %s\n\nNothing was changed. To merge exactly this, run the same command with:\n  --approve %s\n", d, d)
+	fmt.Fprintf(&b, "\nRead the pull request before you merge it.\n\nDigest: %s\n\n", d)
+	endPreview(&b, shown, "Nothing was changed. To merge exactly this", d)
 	_, err := io.WriteString(w, b.String())
 	return err
 }

@@ -27,18 +27,24 @@ const publishTimeout = 3 * time.Minute
 // tests.
 var pushURL = func(name string) string { return "https://github.com/" + name + ".git" }
 
-func (f *developFlags) publishCommand(stdout io.Writer) *cobra.Command {
+func (f *developFlags) publishCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
-		Use:   "publish RUN_ID",
+		Use:   "publish {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Preview an approved run or, with --approve, publish it as a draft pull request",
 		Long: "Without --approve, print what would be published for an approved run: the branch,\n" +
 			"commits, files, title, body and a digest, and what GitHub already has. It only reads.\n" +
 			"With --approve DIGEST, publish exactly that: push the run's commit to its own new branch\n" +
 			"and open one draft pull request. No ref is updated, forced or deleted, and nothing is\n" +
 			"approved or merged. See docs/develop.md.",
-		Args: cobra.ExactArgs(1),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return f.publish(cmd.Context(), args[0], cmd.Flags().Changed("approve"), stdout)
+			id, err := f.runID(cmd.Context(), args, stdout, stderr)
+			if err != nil || id == "" {
+				return err
+			}
+			return f.approveOrAsk(cmd.Context(), cmd.Flags().Changed("approve"), stdout, "Publish this?", func(approved bool) error {
+				return f.publish(cmd.Context(), id, approved, stdout)
+			})
 		},
 	}
 	c.Flags().StringVar(&f.approve, "approve", "", "publish what the preview with this digest showed")
@@ -117,7 +123,7 @@ func (f *developFlags) publish(ctx context.Context, runID string, approved bool,
 	}
 	proposal := publish.New(run, baseBranch, commits, files)
 	if !approved {
-		return printProposal(stdout, t, proposal, remote)
+		return printProposal(stdout, t, proposal, remote, f.shown)
 	}
 
 	// The digest as given, never only the proposal's: that is what was reviewed.
@@ -465,7 +471,7 @@ func printPublished(w io.Writer, p publish.Proposal, pr *pullRequest, pushed boo
 // printProposal prints what would be published. What comes from a commit, a path
 // or GitHub is quoted, and the body is prefixed line by line, so that nothing
 // can pass for the text around it.
-func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRemote) error {
+func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRemote, shown *string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %q\nIssue:     #%d %q\n            %q\n", p.Repo, p.Issue, t.Title, t.URL)
 	fmt.Fprintf(&b, "Base:       %q at %s\nBranch:     %s at %s\nCommits:\n", p.BaseBranch, p.Base, p.Branch, p.Commit)
@@ -491,8 +497,8 @@ func printProposal(w io.Writer, t target.Target, p publish.Proposal, remote onRe
 	for _, line := range strings.Split(strings.TrimSuffix(p.Body, "\n"), "\n") {
 		fmt.Fprintf(&b, "| %s\n", line)
 	}
-	fmt.Fprintf(&b, "----- end of body -----\n\nDigest: %s\n\nNothing was sent. To publish exactly this, run the same command with:\n  --approve %s\n",
-		p.Digest(), p.Digest())
+	fmt.Fprintf(&b, "----- end of body -----\n\nDigest: %s\n\n", p.Digest())
+	endPreview(&b, shown, "Nothing was sent. To publish exactly this", p.Digest())
 	_, err := io.WriteString(w, b.String())
 	return err
 }

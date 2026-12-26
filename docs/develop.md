@@ -23,6 +23,23 @@ given back to the coder, and a coder that changes nothing then ends the run. The
 second run of the checks makes no model call and takes no fix round; the coder
 call that changed nothing counts toward `--max-calls`.
 
+## Asking, and naming a run
+
+**In a terminal**, `start`, `publish`, `merge` and `cleanup` without `--approve`
+show their preview and then ask for a yes. `y` or `yes` goes on; Enter or
+anything else does nothing. After a yes, everything is read and checked again
+against the digest of the preview you saw, so a plan, base or pull request that
+changed meanwhile is refused. Without a terminal (standard input or output
+redirected, as in a script), nothing is asked: the preview prints the digest,
+and you give the same command again with `--approve DIGEST`.
+
+**A run is named** by its ID or by its issue: `resume`, `abandon`, `show`,
+`publish`, `merge` and `cleanup` take `RUN_ID` or `SHORTCUT NUMBER`, such as
+`example 72`. If the issue has one run in the journal, its ID is printed on
+stderr and used. If it has several, a terminal lists them and asks which;
+otherwise the command fails and lists their IDs. The newest is never picked by
+itself. The examples here use the short form.
+
 ## What it needs
 
 [setup.md](setup.md) goes through this step by step.
@@ -43,8 +60,9 @@ agency develop start example 72 --plan plan.md --check-image localhost/checks
 ```
 
 This prints the issue, the base commit, the checks and where they run, the
-limits, the plan and a digest. It writes nothing. To approve and run it, give
-the same command with the digest:
+limits, the plan and a digest. Until you approve, it writes nothing. In a
+terminal it then asks `Start this run? [y/N]`. Without one, to approve and run
+it, give the same command with the digest:
 
 ```sh
 agency develop start example 72 --plan plan.md --check-image localhost/checks --approve DIGEST
@@ -122,7 +140,7 @@ Off unless you ask, each time:
 ```sh
 export OPENROUTER_API_KEY=...
 agency develop start example 72 --plan plan.md --approve DIGEST --paid-fallback --max-usd 3
-agency develop resume RUN_ID --paid-fallback --max-usd 5
+agency develop resume example 72 --paid-fallback --max-usd 5
 ```
 
 `--paid-fallback` turns it on for this command only: the run does not remember
@@ -190,9 +208,9 @@ follows it.
 
 ```sh
 agency develop list
-agency develop show RUN_ID
-agency develop resume RUN_ID [--max-calls N] [--timeout D] [--paid-fallback --max-usd N]
-agency develop abandon RUN_ID
+agency develop show example 72
+agency develop resume example 72 [--max-calls N] [--timeout D] [--paid-fallback --max-usd N]
+agency develop abandon example 72
 ```
 
 `start` and `resume` print the run's report as JSON once the run has a name,
@@ -248,17 +266,18 @@ twice in one checkout.
 ## Publish
 
 ```sh
-agency develop publish RUN_ID
+agency develop publish example 72
 ```
 
 Shows what would be published as a draft pull request for an approved run.
-**Without `--approve` it sends nothing** and writes nothing. Give `--journal` if
-the run is in another one.
+**Without `--approve` or your yes it sends nothing** and writes nothing. Give
+`--journal` if the run is in another one.
 
-To publish exactly that, give the digest the preview printed:
+In a terminal it then asks `Publish this?`. Without one, to publish exactly
+that, give the digest the preview printed:
 
 ```sh
-agency develop publish RUN_ID --approve DIGEST
+agency develop publish example 72 --approve DIGEST
 ```
 
 Everything the preview checks is checked again, and if the proposal no longer has
@@ -377,12 +396,12 @@ GitHub's tip of the default branch.
 ## Merge
 
 ```sh
-agency develop merge RUN_ID
-agency develop merge RUN_ID --approve DIGEST
+agency develop merge example 72                    # in a terminal: preview, then "Merge this and clean up?"
+agency develop merge example 72 --approve DIGEST   # without a terminal
 ```
 
 **Read the pull request first.** Then this merges it, updates your checkout and
-cleans up the run. Without `--approve` it only reads, and shows the pull request,
+cleans up the run. The preview only reads, and shows the pull request,
 whether it is a draft, the commit, the base, the merge method, the checks, what
 the cleanup would remove and a digest. Give `--journal` if the run is in another
 one.
@@ -427,14 +446,14 @@ checks, turn on auto-merge, rebase or change branch protection.
 ## Clean up
 
 ```sh
-agency develop cleanup RUN_ID
-agency develop cleanup RUN_ID --approve DIGEST
+agency develop cleanup example 72                    # in a terminal: preview, then "Remove these?"
+agency develop cleanup example 72 --approve DIGEST   # without a terminal
 ```
 
 Removes the local worktrees and branches of a run whose pull request is merged.
-Without `--approve` it shows what would be removed and changes nothing. With the
-digest the preview printed, it removes exactly that; if anything differs, look at
-the preview again.
+The preview shows what would be removed and changes nothing. After your yes, or
+with the digest the preview printed, it removes exactly that; if anything
+differs, look at the preview again.
 
 **It needs** the run's record in the journal (give `--journal` if it is in
 another one), an outcome (a run with none may still be running; see `abandon`),

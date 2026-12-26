@@ -21,18 +21,24 @@ import (
 // maxShownIgnored is how many ignored paths of a worktree the preview lists.
 const maxShownIgnored = 50
 
-func (f *developFlags) cleanupCommand(stdout io.Writer) *cobra.Command {
+func (f *developFlags) cleanupCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
-		Use:   "cleanup RUN_ID",
+		Use:   "cleanup {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Preview or, with --approve, remove a merged run's local worktrees and branches",
 		Long: "Without --approve, print which local worktrees and branches of a run would be removed,\n" +
 			"the ignored files that would go with them, and a digest. It changes nothing.\n" +
 			"With --approve DIGEST, remove exactly that. The run's pull request must be merged.\n" +
 			"Nothing is written to GitHub, nothing is fetched or forced, and the journal stays.\n" +
 			"See docs/develop.md.",
-		Args: cobra.ExactArgs(1),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return f.cleanup(cmd.Context(), args[0], cmd.Flags().Changed("approve"), stdout)
+			id, err := f.runID(cmd.Context(), args, stdout, stderr)
+			if err != nil || id == "" {
+				return err
+			}
+			return f.approveOrAsk(cmd.Context(), cmd.Flags().Changed("approve"), stdout, "Remove these?", func(approved bool) error {
+				return f.cleanup(cmd.Context(), id, approved, stdout)
+			})
 		},
 	}
 	c.Flags().StringVar(&f.approve, "approve", "", "remove what the preview with this digest showed")
@@ -68,7 +74,7 @@ func (f *developFlags) cleanup(ctx context.Context, runID string, approved bool,
 	}
 
 	if plan.Empty() || !approved {
-		return printCleanup(stdout, plan, pr.URL)
+		return printCleanup(stdout, plan, pr.URL, f.shown)
 	}
 	// The digest as given, never only the plan's: that is what was reviewed.
 	if f.approve != plan.Digest() {
@@ -197,7 +203,7 @@ func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (str
 }
 
 // printCleanup prints what would be removed.
-func printCleanup(w io.Writer, c develop.Cleanup, url string) error {
+func printCleanup(w io.Writer, c develop.Cleanup, url string, shown *string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository:   %q\nRun:          %s\nPull request: #%d %q, merged, head %s\n", c.Repo, c.RunID, c.Pull, url, c.Head)
 	writeCleanupItems(&b, c)
@@ -205,7 +211,8 @@ func printCleanup(w io.Writer, c develop.Cleanup, url string) error {
 		b.WriteString("\nNothing is left to remove.\n")
 	} else {
 		d := c.Digest()
-		fmt.Fprintf(&b, "\nDigest: %s\n\nNothing was removed. To remove exactly this, run the same command with:\n  --approve %s\n", d, d)
+		fmt.Fprintf(&b, "\nDigest: %s\n\n", d)
+		endPreview(&b, shown, "Nothing was removed. To remove exactly this", d)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
