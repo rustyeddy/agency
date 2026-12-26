@@ -1,8 +1,9 @@
 // Package repo points a run at a local checkout: it identifies the repository,
 // reads its settings and instruction files from the base commit (never from the
 // working tree), resolves the pull request being reviewed, and checks the
-// result when the run ends. Nothing here writes to the checkout. Only Push and
-// CreateDraft write to GitHub: they publish for the operator, and are not tools.
+// result when the run ends. Only PullFastForward writes to the checkout, and
+// only Push, CreateDraft, MarkReady and MergePull write to GitHub: they publish
+// and merge for the operator, and are not tools.
 //
 // All reads go through git objects at pinned commits, so they cannot leave the
 // repository (a symlink is a blob holding its target, never followed) and do
@@ -92,8 +93,8 @@ func (r *Repo) OnlyOrigin(ctx context.Context, want string) error {
 }
 
 // GitHub runs gh, with the operator's login and the fixed environment every
-// other process gets, and returns its output. It is for reads: the one write made
-// through it is CreateDraft's.
+// other process gets, and returns its output. It is for reads: the only writes
+// made through it are those of CreateDraft, MarkReady and MergePull.
 func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
 	gh, err := exec.LookPath("gh")
 	if err != nil {
@@ -103,6 +104,20 @@ func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
 }
 
 var errNoGH = errors.New("gh is required to read GitHub: install it and run `gh auth login`")
+
+// CurrentBranch is the branch the checkout is on, or empty if its HEAD is
+// detached.
+func (r *Repo) CurrentBranch(ctx context.Context) (string, error) {
+	ref, err := r.git(ctx, "symbolic-ref", "--quiet", "HEAD")
+	var exit *exec.ExitError
+	if err != nil && ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("find the checkout's branch: %w", err)
+	}
+	return strings.TrimPrefix(ref, "refs/heads/"), nil
+}
 
 // RefusePartialClone fails if the checkout at dir is a partial clone. It only
 // reads the git configuration seen from dir.

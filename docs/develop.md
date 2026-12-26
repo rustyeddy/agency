@@ -3,11 +3,13 @@
 Takes a plan you approved for an open issue to a reviewed commit on a new
 branch: a model writes the code in a new git worktree, the repository's checks
 run, and another model reviews the commit, with at most two fix rounds.
-`start` and `resume` push nothing. Only [`publish --approve`](#publish), which
-you run yourself, writes to GitHub: it pushes the run's new branch and opens a
-draft pull request. **Nothing is merged, and nothing is deleted** except by
-[`cleanup --approve`](#clean-up), which you run after merging. An approval is a
-model's advice about one commit, not permission to merge it.
+`start` and `resume` push nothing. Only two commands, which you run yourself,
+write to GitHub: [`publish --approve`](#publish) pushes the run's new branch and
+opens a draft pull request, and [`merge --approve`](#merge) marks that pull
+request ready and merges it. **Nothing is merged except by `merge --approve`, and
+nothing is deleted** except by it and [`cleanup --approve`](#clean-up). A model's
+`APPROVE` is advice about one commit, not permission to merge it: read the pull
+request first.
 
 Each round is one coder call, a commit, the checks and, if they all passed, a
 review. A failed check or a blocking finding goes to the coder in the next round,
@@ -372,6 +374,52 @@ a default branch that moved while it was reading.
 The worktree need not exist. As for `start`, your `origin/<branch>` must be at
 GitHub's tip of the default branch.
 
+## Merge
+
+```sh
+agency develop merge RUN_ID
+agency develop merge RUN_ID --approve DIGEST
+```
+
+**Read the pull request first.** Then this merges it, updates your checkout and
+cleans up the run. Without `--approve` it only reads, and shows the pull request,
+whether it is a draft, the commit, the base, the merge method, the checks, what
+the cleanup would remove and a digest. Give `--journal` if the run is in another
+one.
+
+**Both forms refuse, changing nothing, unless:**
+
+- the run is approved, and your checkout's only `origin` is its repository;
+- the default branch is still at the run's base, and your `origin/<branch>` is at
+  it too;
+- GitHub has one open pull request for the run's branch, at the run's commit, as
+  [`publish`](#publish) would reuse it;
+- GitHub says that it is mergeable (if it is still working that out, try again
+  shortly);
+- every check run of the commit is completed as `success`, `neutral` or
+  `skipped`, and its commit statuses, if it has any, are `success`. More than 100
+  check runs are refused. No checks at all are allowed, and shown as
+  `none reported`;
+- the repository allows a merge commit or, failing that, a squash;
+- the run could be [cleaned up](#clean-up).
+
+**With `--approve`**, if nothing that the digest covers has changed, it:
+
+1. marks the pull request ready, if it is a draft;
+2. asks GitHub once to merge it, only if its head is still the run's commit. It
+   is not retried: the pull request is then read, to see whether it was merged.
+   If it was not, it may still have been marked ready;
+3. if your checkout is on the default branch, runs
+   `git pull --ff-only origin BRANCH` there as you would, with your environment,
+   login, git settings and hooks. On another branch, the checkout is not touched;
+4. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
+   ignored files included.
+
+A failed pull does not stop the cleanup. Any error after the merge says that the
+pull request **is merged**, and names the command that finishes the work. Running
+`merge` again is refused then. Nothing is recorded in the journal. It does not
+wait for checks, turn on auto-merge, rebase or change branch protection.
+
 ## Clean up
 
 ```sh
@@ -434,8 +482,8 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 `~/.local/state/agency`:
 
 - `journal/`: the record of every run.
-- `worktrees/<shortcut>-<issue>-<random>`: one for each session. After a merge,
-  [`cleanup`](#clean-up) removes them; otherwise remove them with
+- `worktrees/<shortcut>-<issue>-<random>`: one for each session.
+  [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.
 
 `--journal` and `--worktree` name other places; give `--journal` to every command
