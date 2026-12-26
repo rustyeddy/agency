@@ -25,7 +25,7 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
 | `internal/develop/` | Takes an approved plan to a reviewed commit on a new branch: coder, commit, checks and review in a git worktree. Its progress is journaled, so an unfinished run can be resumed or abandoned. It never pushes or merges, and deletes only a merged run's worktrees and branches, on request. [`agency develop`](docs/develop.md) runs it. |
-| `internal/publish/` | What publishing an approved run puts on GitHub: the evidence it needs, the scan, title, body and digest. It sends nothing itself; `agency develop publish --approve` does, through `internal/repo`. |
+| `internal/publish/` | What publishing an approved run puts on GitHub: the evidence it needs, the scan, title, body and digest. It sends nothing itself; `agency develop publish` does, once approved, through `internal/repo`. |
 | `internal/strictjson/` | The duplicate-key check for JSON that must not be read two ways. |
 | `examples/document-review/`, `examples/tool-use/` | Example workflows with their own skills; the second calls a read-only command. |
 | `workflows/sdlc/` | Shared read-only `plan` (issue) and `review` (PR) workflows for any repository: [docs/sdlc.md](docs/sdlc.md). |
@@ -44,9 +44,9 @@ build/agency plan --workflow review
 build/agency run --workflow review --objective "Review the release notes" --journal /tmp/agency-journal
 build/agency serve --listen 127.0.0.1:8090
 build/agency resolve example 72   # needs a repository map, see below
-build/agency develop start example 72 --plan plan.md --check-image IMAGE   # preview; see docs/develop.md
-build/agency develop merge RUN_ID     # preview merging a published run; read its pull request first
-build/agency develop cleanup RUN_ID   # preview removing a merged run's worktrees and branches
+build/agency develop start example 72 --plan plan.md --check-image IMAGE   # preview, then asks in a terminal; see docs/develop.md
+build/agency develop merge example 72     # merge a published run after a yes; read its pull request first
+build/agency develop cleanup example 72   # remove a merged run's worktrees and branches after a yes
 build/agency version
 ```
 
@@ -66,9 +66,9 @@ path in the map must not contain `..`.
 `develop` takes a plan you approved for an issue to a reviewed commit on a new
 local branch: `start`, `resume`, `abandon`, `show`, `list`, `publish`, `merge`
 and `cleanup`. It calls models and writes to your checkout's repository (a branch
-and a worktree). Only `publish --approve`, which pushes the run's new branch and
-opens a draft pull request, and `merge --approve`, which merges it, write to
-GitHub. It uses the `claude` and `codex` subscription plans; a
+and a worktree). Only `publish`, which pushes the run's new branch and opens a
+draft pull request, and `merge`, which merges it, write to GitHub, and only once
+you say yes in a terminal or give `--approve`. It uses the `claude` and `codex` subscription plans; a
 [paid fallback](docs/develop.md#paid-fallback) to OpenRouter, under a dollar cap,
 is off unless a command turns it on. See [docs/develop.md](docs/develop.md).
 

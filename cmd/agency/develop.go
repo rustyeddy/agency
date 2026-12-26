@@ -62,6 +62,8 @@ type developFlags struct {
 	keyEnv                                        string
 	// Whether the flags of the same names were given.
 	maxUSDSet, keyEnvSet bool
+	// Set while a preview is followed by a question: see approveOrAsk.
+	shown *string
 }
 
 // newDevelopCommand groups the commands of internal/develop.
@@ -71,11 +73,12 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "develop",
 		Short: "Take an approved plan for an issue to a reviewed commit on a new branch",
 		Long: "Have a model implement an approved plan in a new git worktree, run the repository's\n" +
-			"checks and have another model review the commit. `start` and `resume` push and merge nothing.\n" +
-			"`publish` previews an approved run and, with --approve, pushes its new branch and opens a\n" +
-			"draft pull request. `merge` previews merging it and, with --approve, merges it, updates the\n" +
-			"checkout and cleans up. `cleanup` removes a merged run's local worktrees and branches.\n" +
-			"See docs/develop.md.",
+			"checks and have another model review the commit. `start` and `resume` push and merge\n" +
+			"nothing. `publish` pushes an approved run's new branch and opens a draft pull request.\n" +
+			"`merge` merges it, updates the checkout and cleans up. `cleanup` removes a merged run's\n" +
+			"local worktrees and branches. Without --approve, `start` and these three first show a\n" +
+			"preview; they act only after a yes in a terminal or with --approve. A run is named by its\n" +
+			"ID or by its issue, as SHORTCUT NUMBER. See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -83,14 +86,18 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 
 	start := &cobra.Command{
 		Use:   "start TARGET --plan FILE",
-		Short: "Review a plan for an issue, then, with --approve, implement it",
-		Long: "Without --approve, print what would be approved and its digest, writing nothing.\n" +
-			"With --approve DIGEST, implement exactly that. TARGET is as for `agency resolve`.",
+		Short: "Preview a plan for an issue and, once approved, implement it",
+		Long: "Without --approve, print what would be approved and its digest, and then, in a terminal,\n" +
+			"ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing,\n" +
+			"implements exactly that. Without a yes or --approve, nothing is written. TARGET is as for\n" +
+			"`agency resolve`.",
 		Example: "  agency develop start example 72 --plan plan.md\n  agency develop start example 72 --plan plan.md --approve DIGEST",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			f.given(cmd)
-			return f.start(cmd.Context(), strings.Join(args, " "), cmd.Flags().Changed("approve"), stdout, stderr)
+			return f.approveOrAsk(cmd.Context(), cmd.Flags().Changed("approve"), stdout, "Start this run?", func(approved bool) error {
+				return f.start(cmd.Context(), strings.Join(args, " "), approved, stdout, stderr)
+			})
 		},
 	}
 	start.Flags().StringVar(&f.planFile, "plan", "", "file holding the plan (required)")
@@ -101,12 +108,16 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	_ = start.MarkFlagRequired("plan")
 
 	resume := &cobra.Command{
-		Use:   "resume RUN_ID",
+		Use:   "resume {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Go on with a run that was interrupted, hit a limit or stopped",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			f.given(cmd)
-			return f.resume(cmd.Context(), args[0], stdout, stderr)
+			id, err := f.runID(cmd.Context(), args, stdout, stderr)
+			if err != nil || id == "" {
+				return err
+			}
+			return f.resume(cmd.Context(), id, stdout, stderr)
 		},
 	}
 	for _, c := range []*cobra.Command{start, resume} {
@@ -121,10 +132,14 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	}
 
 	abandon := &cobra.Command{
-		Use:   "abandon RUN_ID",
+		Use:   "abandon {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Give up an unfinished run for good; nothing is deleted",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := f.runID(cmd.Context(), args, stdout, stderr)
+			if err != nil || id == "" {
+				return err
+			}
 			dir, _, err := f.existingJournal()
 			if err != nil {
 				return err
@@ -133,7 +148,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			report, err := develop.Abandon(j, args[0])
+			report, err := develop.Abandon(j, id)
 			if err != nil {
 				return err
 			}
@@ -142,15 +157,19 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	}
 
 	show := &cobra.Command{
-		Use:   "show RUN_ID",
+		Use:   "show {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Print what a run did (read-only)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := f.runID(cmd.Context(), args, stdout, stderr)
+			if err != nil || id == "" {
+				return err
+			}
 			_, j, err := f.existingJournal()
 			if err != nil {
 				return err
 			}
-			report, err := develop.Load(j, args[0])
+			report, err := develop.Load(j, id)
 			if err != nil {
 				return err
 			}
@@ -165,7 +184,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		RunE:  func(*cobra.Command, []string) error { return f.list(stdout) },
 	}
 
-	group.AddCommand(start, resume, abandon, show, list, f.publishCommand(stdout), f.mergeCommand(stdout), f.cleanupCommand(stdout))
+	group.AddCommand(start, resume, abandon, show, list, f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
 	return group
 }
 
@@ -332,7 +351,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	}
 
 	if !approved {
-		return preview(stdout, t, plan, branch, commands, source, formats, options, calls, timeout, limit)
+		return preview(stdout, t, plan, branch, commands, source, formats, options, calls, timeout, limit, f.shown)
 	}
 
 	approver := f.approver
@@ -647,7 +666,7 @@ func asChecks(commands [][]string) []develop.Check {
 // preview prints what an approval would be of. The plan is prefixed line by
 // line, so that nothing in it can pass for the text around it.
 func preview(w io.Writer, t target.Target, plan develop.Plan, branch string, checks [][]string, source string,
-	formats [][]string, options develop.CheckOptions, calls int, timeout time.Duration, limit float64) error {
+	formats [][]string, options develop.CheckOptions, calls int, timeout time.Duration, limit float64, shown *string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %s\nIssue:      #%d %q\n            %s\n", plan.Repo, plan.Issue, t.Title, t.URL)
 	fmt.Fprintf(&b, "Base:       %s at %s\n", branch, plan.Base)
@@ -671,8 +690,8 @@ func preview(w io.Writer, t target.Target, plan develop.Plan, branch string, che
 	for _, line := range strings.Split(strings.TrimSuffix(plan.Body, "\n"), "\n") {
 		fmt.Fprintf(&b, "| %s\n", line)
 	}
-	fmt.Fprintf(&b, "----- end of plan -----\n\nDigest: %s\n\nNothing was written. To approve and start, run the same command with:\n  --approve %s\n",
-		plan.Digest(), plan.Digest())
+	fmt.Fprintf(&b, "----- end of plan -----\n\nDigest: %s\n\n", plan.Digest())
+	endPreview(&b, shown, "Nothing was written. To approve and start", plan.Digest())
 	_, err := io.WriteString(w, b.String())
 	return err
 }

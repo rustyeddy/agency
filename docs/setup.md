@@ -95,18 +95,22 @@ issue for each part.
 
 ```sh
 git -C ~/src/example pull --ff-only
-agency develop start example 72 --plan plan.md --claude-token-env AGENCY_CLAUDE_TOKEN   # preview
-# Again with --approve DIGEST: this runs it.
-agency develop publish RUN_ID           # preview; again with --approve DIGEST: opens a draft pull request
+agency develop start example 72 --plan plan.md --claude-token-env AGENCY_CLAUDE_TOKEN
+# Shows the plan, then: Start this run? [y/N]
+agency develop publish example 72       # Publish this? [y/N]   opens a draft pull request
 # Read the change, wait for CI, then:
-agency develop merge RUN_ID             # preview; again with --approve DIGEST: merges, pulls and cleans up
+agency develop merge example 72         # Merge this and clean up? [y/N]
 ```
+
+Each shows its preview first; only `y` or `yes` goes on. `example 72` names the
+issue's run; if there are several, you are asked which. Without a terminal
+nothing is asked: run the command again with `--approve DIGEST`.
 
 `merge` marks the pull request ready, merges the reviewed commit, runs
 `git pull --ff-only` in a checkout that is on the default branch, and removes the
 run's worktree and branch. You can still do this by hand, with `gh pr ready`,
 `gh pr merge --match-head-commit COMMIT`, `git pull --ff-only` and
-`agency develop cleanup RUN_ID`.
+`agency develop cleanup example 72`.
 
 - **Do not merge anything else** into the default branch between `start` and the
   merge: `publish` refuses a run whose base has moved.
