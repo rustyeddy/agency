@@ -19,7 +19,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf16"
-	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -29,9 +28,6 @@ import (
 	"github.com/rustyeddy/agency/internal/repo"
 	"github.com/rustyeddy/agency/internal/target"
 )
-
-// maxPlanBytes bounds a plan file.
-const maxPlanBytes = 64 << 10
 
 var fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
@@ -311,7 +307,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	if err != nil {
 		return err
 	}
-	body, err := readPlan(f.planFile)
+	body, err := develop.ReadPlan(f.planFile)
 	if err != nil {
 		return err
 	}
@@ -329,7 +325,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	if err != nil {
 		return err
 	}
-	branch, base, err := defaultTip(rctx, local, t.GitHub)
+	branch, base, err := local.DefaultTip(rctx, t.GitHub)
 	if err != nil {
 		return err
 	}
@@ -536,67 +532,6 @@ func (f *developFlags) list(stdout io.Writer) error {
 	return printJSON(stdout, out)
 }
 
-// defaultTip is the default branch of the repository and its commit, as GitHub
-// has them now. The checkout's origin/<branch> must be that commit; if it is not
-// and GitHub's tip is known, the error is an *originError.
-func defaultTip(ctx context.Context, local *repo.Repo, name string) (branch, commit string, err error) {
-	read := func(path string, v any) error {
-		out, err := local.GitHub(ctx, "api", "--hostname", "github.com", path)
-		if err == nil {
-			err = json.Unmarshal([]byte(out), v)
-		}
-		if err != nil {
-			return fmt.Errorf("read %s from GitHub: %w", path, err)
-		}
-		return nil
-	}
-	var meta struct {
-		DefaultBranch string `json:"default_branch"`
-	}
-	if err := read("repos/"+name, &meta); err != nil {
-		return "", "", err
-	}
-	branch = meta.DefaultBranch
-	tip, tipErr := local.BranchTip(ctx, branch)
-	var noOrigin error
-	if tipErr != nil {
-		noOrigin = fmt.Errorf("the checkout has no usable origin/ branch for GitHub's default branch %q; run `git fetch origin` (this program never fetches)", branch)
-		// The name goes into the next request.
-		if !repo.ValidBranch(branch) {
-			return "", "", noOrigin
-		}
-	}
-	var ref struct {
-		Ref    string `json:"ref"`
-		Object struct {
-			SHA string `json:"sha"`
-		} `json:"object"`
-	}
-	err = read("repos/"+name+"/git/ref/heads/"+branch, &ref)
-	if err == nil && (ref.Ref != "refs/heads/"+branch || !fullCommit.MatchString(ref.Object.SHA)) {
-		err = fmt.Errorf("GitHub did not confirm the tip of %s", branch)
-	}
-	switch {
-	case err != nil && noOrigin != nil:
-		return "", "", noOrigin
-	case err != nil:
-		return "", "", err
-	case noOrigin != nil:
-		return "", "", &originError{branch, ref.Object.SHA, noOrigin}
-	case ref.Object.SHA != tip:
-		return "", "", &originError{branch, ref.Object.SHA,
-			fmt.Errorf("origin/%s in the checkout is %.12s, but GitHub has %.12q: run `git fetch origin` (this program never fetches)", branch, tip, ref.Object.SHA)}
-	}
-	return branch, tip, nil
-}
-
-// originError says that the checkout's origin/<branch> is not GitHub's default
-// branch as it is now.
-type originError struct {
-	branch, githubTip string
-	error
-}
-
 // checkOptions says where the checks of r run. Trust alone never selects the
 // host.
 func checkOptions(r target.Repo, image string, host bool) (develop.CheckOptions, error) {
@@ -613,45 +548,6 @@ func checkOptions(r target.Repo, image string, host bool) (develop.CheckOptions,
 		return develop.CheckOptions{}, fmt.Errorf("say where the checks of %s run: --check-image IMAGE, \"container\" in the repository map, or --host-checks (needs trust_host_checks)", r.GitHub)
 	}
 	return develop.CheckOptions{Image: image}, nil
-}
-
-// readPlan returns the exact bytes of the plan file. A plan must be all visible
-// to the person who approves it, so control and format characters are refused.
-func readPlan(path string) (string, error) {
-	// Looked at before opening: opening a pipe would wait for a writer.
-	fi, err := os.Stat(path)
-	if err != nil {
-		return "", fmt.Errorf("plan: %w", err)
-	}
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("plan %s is not a regular file", path)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("plan: %w", err)
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxPlanBytes+1))
-	switch {
-	case err != nil:
-		return "", fmt.Errorf("plan: %w", err)
-	case len(data) > maxPlanBytes:
-		return "", fmt.Errorf("plan %s is larger than %d bytes", path, maxPlanBytes)
-	case !utf8.Valid(data):
-		return "", fmt.Errorf("plan %s is not UTF-8", path)
-	case len(bytes.TrimSpace(data)) == 0:
-		return "", fmt.Errorf("plan %s is blank", path)
-	}
-	line := 1
-	for _, c := range string(data) {
-		switch {
-		case c == '\n':
-			line++
-		case c != '\t' && (unicode.IsControl(c) || unicode.Is(unicode.Cf, c)):
-			return "", fmt.Errorf("plan %s line %d holds the hidden character %U: remove it", path, line, c)
-		}
-	}
-	return string(data), nil
 }
 
 // asChecks is the commands as develop runs them; nil if there are none.

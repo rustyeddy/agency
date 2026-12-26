@@ -7,12 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -247,7 +244,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return serve(cmd.Context(), address, transport.Handler(app))
+			return transport.Serve(cmd.Context(), address, transport.Handler(app))
 		},
 	}
 	serveCmd.Flags().StringVar(&address, "listen", "127.0.0.1:8090", "HTTP listen address")
@@ -255,39 +252,6 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(validate, plan, run, serveCmd, newMetricsCommand(stdout), newResolveCommand(stdout), newDevelopCommand(stdout, stderr))
 	version.Add(root)
 	return root
-}
-
-func serve(ctx context.Context, address string, handler http.Handler) error {
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		return err
-	}
-	server := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      70 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-	}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(listener) }()
-	slog.Info("agency listening", "address", listener.Addr(), "mode", "dry-run")
-	select {
-	case err := <-done:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			_ = server.Close()
-			return err
-		}
-		return nil
-	}
 }
 
 // checkRepoFlag fails clearly, before any model call, when --repo and the

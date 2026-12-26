@@ -136,29 +136,9 @@ func planCleanup(ctx context.Context, checkout, dir string, run develop.Report, 
 	return plan, nil
 }
 
-// readPullRecord reads the whole record of pull request number of the
-// repository name; url is what an error names.
-func readPullRecord(ctx context.Context, local *repo.Repo, name string, number int, url string) (*pullRecord, error) {
-	var pr *pullRecord
-	if err := readGitHub(ctx, local, fmt.Sprintf("repos/%s/pulls/%d", name, number), &pr); err != nil {
-		return nil, err
-	}
-	if pr == nil || pr.Number != number || !isPullURL(pr.URL, name, number) {
-		return nil, fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", url)
-	}
-	return pr, nil
-}
-
-// pullRecord is a pull request as GitHub has it when asked for that one.
-type pullRecord struct {
-	pullRequest
-	Merged    *bool `json:"merged"`
-	Mergeable *bool `json:"mergeable"` // Null while GitHub is working it out.
-}
-
 // mergedPull returns the default branch of the repository name and the merged
 // pull request of branch into it. Anything else is an error.
-func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (string, *pullRequest, error) {
+func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (string, *repo.PullRequest, error) {
 	// The name goes into a request.
 	if !repo.ValidBranch(branch) {
 		return "", nil, fmt.Errorf("invalid branch name %q", branch)
@@ -166,20 +146,20 @@ func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (str
 	var meta struct {
 		DefaultBranch string `json:"default_branch"`
 	}
-	if err := readGitHub(ctx, local, "repos/"+name, &meta); err != nil {
+	if err := local.ReadGitHub(ctx, "repos/"+name, &meta); err != nil {
 		return "", nil, err
 	}
 	if meta.DefaultBranch == "" {
 		return "", nil, fmt.Errorf("GitHub did not name the default branch of %s", name)
 	}
-	found, err := readPull(ctx, local, name, branch)
+	found, err := local.ReadPull(ctx, name, branch)
 	if err != nil {
 		return "", nil, err
 	}
 	if found == nil {
 		return "", nil, fmt.Errorf("GitHub has no pull request for branch %s: only a merged run is cleaned up", branch)
 	}
-	pr, err := readPullRecord(ctx, local, name, found.Number, found.URL)
+	pr, err := local.ReadPullRecord(ctx, name, found.Number, found.URL)
 	if err != nil {
 		return "", nil, err
 	}
@@ -193,12 +173,12 @@ func mergedPull(ctx context.Context, local *repo.Repo, name, branch string) (str
 		why = fmt.Sprintf("its base is %q, not the default branch %q", pr.Base.Ref, meta.DefaultBranch)
 	case pr.Head.Ref != branch:
 		why = fmt.Sprintf("its head is %q, not %q", pr.Head.Ref, branch)
-	case !pr.Head.in(name) || !pr.Base.in(name):
+	case !pr.Head.In(name) || !pr.Base.In(name):
 		why = "its head or base is not in " + name
 	case !fullCommit.MatchString(pr.Head.SHA):
 		why = fmt.Sprintf("its head commit %q is not a full SHA", pr.Head.SHA)
 	default:
-		return meta.DefaultBranch, &pr.pullRequest, nil
+		return meta.DefaultBranch, &pr.PullRequest, nil
 	}
 	return "", nil, fmt.Errorf("pull request %s: %s", pr.URL, why)
 }
