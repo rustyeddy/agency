@@ -297,7 +297,9 @@ func (f *developFlags) finishMerge(ctx, pullCtx context.Context, local *repo.Rep
 	}
 
 	var problems []error
-	pull := "`git pull --ff-only` in " + strconv.Quote(local.Root)
+	// The remote and branch are named: the branch may have no upstream, or
+	// another one. m.branch is a ValidBranch, so it needs no quoting.
+	pull := "`git pull --ff-only origin " + m.branch + "` in " + strconv.Quote(local.Root)
 	on, err := local.CurrentBranch(pullCtx)
 	switch {
 	case err == nil && on != m.branch:

@@ -344,7 +344,7 @@ func TestDevelopMergePullFails(t *testing.T) {
 	head := p.git("rev-parse", "HEAD")
 	out, err := p.merge("--approve", digest)
 	if err == nil || !strings.HasPrefix(err.Error(), "pull request "+pullURL+" is merged") ||
-		!strings.Contains(err.Error(), "git pull --ff-only") || !strings.Contains(out, "NOT updated") {
+		!strings.Contains(err.Error(), "`git pull --ff-only origin main` in ") || !strings.Contains(out, "NOT updated") {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	data, err := os.ReadFile(readme)
