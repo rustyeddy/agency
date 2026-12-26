@@ -62,7 +62,8 @@ if [ "$1 $2" = "pr ready" ]; then
 fi
 case "$4" in
 */check-runs\?*) exec cat checks ;;
-*/commits/*/status) exec cat status ;;
+*/commits/*/status\?*page=2) exec cat status.2 ;;
+*/commits/*/status\?*) exec cat status ;;
 */pulls/*/merge)
 	record put "$@"
 	[ -f merge-fail-before ] && { echo "boom merge" >&2; exit 1; }
@@ -73,6 +74,7 @@ case "$4" in
 		git --git-dir="$bare" commit-tree "$head^{tree}" -p "$base" -p "$head" -m merged) || exit 1
 	git --git-dir="$bare" update-ref refs/heads/main "$merge" || exit 1
 	change 's/"state":"open"/"state":"closed"/;s/"merged":false/"merged":true/'
+	[ -f merge-other-head ] && change "s/$head/$(cat merge-other-head)/"
 	[ -f merge-fail-after ] && { echo "boom merge" >&2; exit 1; }
 	printf '{"merged":true}' ;;
 */git/matching-refs/*)

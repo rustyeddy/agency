@@ -199,72 +199,82 @@ func TestDevelopMergeRefuses(t *testing.T) {
 			p.has(strings.Replace(pr, old, new, 1))
 		}
 	}
+	// A run that was not approved has no preview, and so no digest of its own.
+	notApproved := func(t *testing.T) *publishRig {
+		r := newDevRig(t)
+		r.coder = func(context.Context, string) error { return errors.New("boom") }
+		out, _ := r.start("--host-checks", "--approve", r.digest())
+		return publishing(r, decodeReport(t, out))
+	}
 	for name, c := range map[string]struct {
 		change func(p *publishRig)
 		want   string
 		digest string // Instead of the preview's, which is then not tried alone.
+		rig    func(t *testing.T) *publishRig
 	}{
-		"wrong digest":    {func(*publishRig) {}, "not what was approved", strings.Repeat("0", 64)},
-		"no pull request": {func(p *publishRig) { p.reply("pulls", "[]") }, "agency develop publish", ""},
-		"already merged":  {pull(`"state":"open","merged":false`, `"state":"closed","merged":true`), "git pull --ff-only", ""},
-		"another head": {func(p *publishRig) {
+		"wrong digest":     {change: func(*publishRig) {}, want: "not what was approved", digest: strings.Repeat("0", 64)},
+		"run not approved": {want: "not approved", rig: notApproved},
+		"no pull request":  {change: func(p *publishRig) { p.reply("pulls", "[]") }, want: "agency develop publish"},
+		"already merged":   {change: pull(`"state":"open","merged":false`, `"state":"closed","merged":true`), want: "git pull --ff-only"},
+		"another head": {change: func(p *publishRig) {
 			p.has(strings.Replace(p.openPR(), p.head, p.run.Plan.Base, 1))
-		}, "its head is at", ""},
-		"moved base":      {func(p *publishRig) { p.commit("other.txt", "x") }, "developed again", ""},
-		"mergeable false": {pull(`"mergeable":true`, `"mergeable":false`), "not mergeable", ""},
-		"mergeable null":  {pull(`"mergeable":true`, `"mergeable":null`), "try again shortly", ""},
-		"check failed": {func(p *publishRig) {
+		}, want: "its head is at"},
+		"moved base":      {change: func(p *publishRig) { p.commit("other.txt", "x") }, want: "developed again"},
+		"mergeable false": {change: pull(`"mergeable":true`, `"mergeable":false`), want: "not mergeable"},
+		"mergeable null":  {change: pull(`"mergeable":true`, `"mergeable":null`), want: "try again shortly"},
+		"check failed": {change: func(p *publishRig) {
 			p.reply("checks", `{"total_count":1,"check_runs":[{"name":"lint","status":"completed","conclusion":"failure"}]}`)
-		}, `check "lint" did not pass`, ""},
-		"check running": {func(p *publishRig) {
+		}, want: `check "lint" did not pass`},
+		"check running": {change: func(p *publishRig) {
 			p.reply("checks", `{"total_count":1,"check_runs":[{"name":"test","status":"in_progress","conclusion":null}]}`)
-		}, `check "test" is not finished`, ""},
-		"more check runs": {func(p *publishRig) { p.reply("checks", `{"total_count":101,"check_runs":[]}`) }, "returned only", ""},
-		"failed status": {func(p *publishRig) {
+		}, want: `check "test" is not finished`},
+		"more check runs": {change: func(p *publishRig) { p.reply("checks", `{"total_count":101,"check_runs":[]}`) }, want: "returned only"},
+		"failed status": {change: func(p *publishRig) {
 			p.reply("status", `{"state":"failure","total_count":1,"statuses":[{"context":"ci/old","state":"failure"}]}`)
-		}, `check "ci/old" did not pass`, ""},
-		"no method": {func(p *publishRig) { p.allows(false, false) }, "by hand", ""},
-		"changed file": {func(p *publishRig) {
+		}, want: `check "ci/old" did not pass`},
+		"status on the second page": {change: func(p *publishRig) {
+			p.reply("status", `{"state":"pending","total_count":2,"statuses":[{"context":"ci/ok","state":"success"}]}`)
+			p.reply("status.2", `{"state":"pending","total_count":2,"statuses":[{"context":"ci/slow","state":"pending"}]}`)
+		}, want: `check "ci/slow" did not pass`},
+		"no method": {change: func(p *publishRig) { p.allows(false, false) }, want: "by hand"},
+		"changed file": {change: func(p *publishRig) {
 			p.write(filepath.Join(p.run.Worktree.Path, "summary.txt"), "two\n")
-		}, "changes or untracked", ""},
+		}, want: "changes or untracked"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := newMergeRig(t)
-			_, digest := p.mergeDigest()
-			calls := [][]string{nil, {"--approve", digest}}
-			if c.digest != "" {
+			var p *publishRig
+			var calls [][]string
+			switch {
+			case c.rig != nil:
+				p = c.rig(t)
+				calls = [][]string{nil, {"--approve", strings.Repeat("0", 64)}}
+			case c.digest != "":
+				p = newMergeRig(t)
 				calls = [][]string{{"--approve", c.digest}}
+			default:
+				p = newMergeRig(t)
+				_, digest := p.mergeDigest()
+				calls = [][]string{nil, {"--approve", digest}}
 			}
-			c.change(p)
-			refs, remote, head := p.git("for-each-ref"), p.refs(), p.git("rev-parse", "HEAD")
+			if c.change != nil {
+				c.change(p)
+			}
+			state := func() []any {
+				return []any{p.git("for-each-ref"), p.git("worktree", "list", "--porcelain"), p.refs(),
+					p.git("rev-parse", "HEAD"), p.git("symbolic-ref", "HEAD"), p.git("status", "--porcelain")}
+			}
+			before := state()
 			for _, args := range calls {
 				out, err := p.merge(args...)
 				if err == nil || !strings.Contains(err.Error(), c.want) || out != "" {
 					t.Fatalf("%v: lacks %q: %v\n%s", args, c.want, err, out)
 				}
 			}
-			if len(p.calls("ready")) != 0 || len(p.calls("put")) != 0 || p.refs() != remote ||
-				p.git("for-each-ref") != refs || p.git("rev-parse", "HEAD") != head {
+			if len(p.calls("ready")) != 0 || len(p.calls("put")) != 0 || !slices.Equal(before, state()) {
 				t.Error("something was written")
 			}
 			p.stillThere()
 		})
-	}
-}
-
-func TestDevelopMergeRunNotApproved(t *testing.T) {
-	r := newDevRig(t)
-	r.coder = func(context.Context, string) error { return errors.New("boom") }
-	out, _ := r.start("--host-checks", "--approve", r.digest())
-	p := publishing(r, decodeReport(t, out))
-	for _, args := range [][]string{nil, {"--approve", strings.Repeat("0", 64)}} {
-		out, err := p.merge(args...)
-		if err == nil || !strings.Contains(err.Error(), "not approved") || out != "" {
-			t.Errorf("%v: %v\n%s", args, err, out)
-		}
-	}
-	if len(p.calls("ready")) != 0 || len(p.calls("put")) != 0 {
-		t.Error("something was written")
 	}
 }
 
@@ -289,6 +299,16 @@ func TestDevelopMergePutFails(t *testing.T) {
 		p.reply("merge-fail-after", "")
 		out, err := p.merge("--approve", digest)
 		if err != nil || len(p.calls("put")) != 1 || p.git("rev-parse", "HEAD") != p.remoteMain() {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		p.cleanedUp()
+	})
+	t.Run("merged with another head", func(t *testing.T) {
+		p := newMergeRig(t)
+		_, digest := p.mergeDigest()
+		p.reply("merge-other-head", strings.Repeat("1", 40))
+		out, err := p.merge("--approve", digest)
+		if err != nil || !strings.Contains(out, "Warning:") || p.git("rev-parse", "HEAD") != p.remoteMain() {
 			t.Fatalf("%v\n%s", err, out)
 		}
 		p.cleanedUp()

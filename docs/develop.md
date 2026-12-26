@@ -417,7 +417,9 @@ one.
 
 A failed pull does not stop the cleanup. Any error after the merge says that the
 pull request **is merged**, and names the command that finishes the work. Running
-`merge` again is refused then. Nothing is recorded in the journal. It does not
+`merge` again is refused then. If GitHub confirms the merge but gives another
+head than the run's commit, the command goes on and prints a warning: look at the
+pull request. Nothing is recorded in the journal. It does not
 wait for checks, turn on auto-merge, rebase or change branch protection.
 
 ## Clean up
