@@ -36,13 +36,13 @@ repositories:
 }
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `version` | Required, `1`. |
-| `shortcut` | Required. Lower-case letters, digits, `-` and `_`, starting with a letter; not `issue` or `pr`. |
-| `github` | Required. `OWNER/NAME` or `https://github.com/OWNER/NAME`. |
-| `checkout` | Required. The local clone; absolute or starting with `~`. Its only `origin` must be the same repository. |
-| `container` | Optional. The local Podman image the repository's checks run in. |
+| Field               | Meaning                                                                                                                  |
+|---------------------|--------------------------------------------------------------------------------------------------------------------------|
+| `version`           | Required, `1`.                                                                                                           |
+| `shortcut`          | Required. Lower-case letters, digits, `-` and `_`, starting with a letter; not `issue` or `pr`.                          |
+| `github`            | Required. `OWNER/NAME` or `https://github.com/OWNER/NAME`.                                                               |
+| `checkout`          | Required. The local clone; absolute or starting with `~`. Its only `origin` must be the same repository.                 |
+| `container`         | Optional. The local Podman image the repository's checks run in.                                                         |
 | `trust_host_checks` | Optional, default `false`. `true` allows `--host-checks`: checks run on your machine, with your access and no isolation. |
 
 An unknown, missing or repeated field, or a repeated shortcut, repository or
@@ -50,11 +50,11 @@ checkout, is an error. `agency resolve example 72` tests an entry.
 
 ## 3. Checks
 
-`agency` runs the `checks` in the repository's `.agency.json`, or `make check` if
-it names none. They run **without network**, with your Go module cache
-read-only. For a Go repository, download its modules first, and again when they
-change. Then try the checks that way on an unchanged `main` before the first run,
-from the checkout:
+`agency` runs the `checks` in the repository's `.agency.json`, or
+`make check` if it names none. They run **without network**, with your
+Go module cache read-only. For a Go repository, download its modules
+first, and again when they change. Then try the checks that way on an
+unchanged `main` before the first run, from the checkout:
 
 ```sh
 go mod download
