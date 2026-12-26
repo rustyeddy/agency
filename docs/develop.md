@@ -4,10 +4,11 @@ Takes a plan you approved for an open issue to a reviewed commit on a new
 branch: a model writes the code in a new git worktree, the repository's checks
 run, and another model reviews the commit, with at most two fix rounds.
 `start` and `resume` push nothing. Only two commands, which you run yourself,
-write to GitHub: [`publish --approve`](#publish) pushes the run's new branch and
-opens a draft pull request, and [`merge --approve`](#merge) marks that pull
-request ready and merges it. **Nothing is merged except by `merge --approve`, and
-nothing is deleted** except by it and [`cleanup --approve`](#clean-up). A model's
+write to GitHub, each only after your [yes or `--approve`](#asking-and-naming-a-run):
+[`publish`](#publish) pushes the run's new branch and opens a draft pull request,
+and [`merge`](#merge) marks that pull request ready and merges it. **Nothing is
+merged except by `merge`, and nothing is deleted** except by it and
+[`cleanup`](#clean-up), again only after your yes or `--approve`. A model's
 `APPROVE` is advice about one commit, not permission to merge it: read the pull
 request first.
 

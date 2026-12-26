@@ -30,12 +30,13 @@ var pushURL = func(name string) string { return "https://github.com/" + name + "
 func (f *developFlags) publishCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "publish {RUN_ID | SHORTCUT NUMBER}",
-		Short: "Preview an approved run or, with --approve, publish it as a draft pull request",
-		Long: "Without --approve, print what would be published for an approved run: the branch,\n" +
-			"commits, files, title, body and a digest, and what GitHub already has. It only reads.\n" +
-			"With --approve DIGEST, publish exactly that: push the run's commit to its own new branch\n" +
-			"and open one draft pull request. No ref is updated, forced or deleted, and nothing is\n" +
-			"approved or merged. See docs/develop.md.",
+		Short: "Preview an approved run and, once approved, publish it as a draft pull request",
+		Long: "First print what would be published for an approved run: the branch, commits, files,\n" +
+			"title, body and a digest, and what GitHub already has. The preview only reads.\n" +
+			"In a terminal it then asks, and a yes publishes exactly what was shown. Without a\n" +
+			"terminal it stops there, and --approve DIGEST publishes it: push the run's commit to\n" +
+			"its own new branch and open one draft pull request. No ref is updated, forced or\n" +
+			"deleted, and nothing is approved or merged. See docs/develop.md.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)

@@ -24,12 +24,13 @@ const maxShownIgnored = 50
 func (f *developFlags) cleanupCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "cleanup {RUN_ID | SHORTCUT NUMBER}",
-		Short: "Preview or, with --approve, remove a merged run's local worktrees and branches",
-		Long: "Without --approve, print which local worktrees and branches of a run would be removed,\n" +
-			"the ignored files that would go with them, and a digest. It changes nothing.\n" +
-			"With --approve DIGEST, remove exactly that. The run's pull request must be merged.\n" +
-			"Nothing is written to GitHub, nothing is fetched or forced, and the journal stays.\n" +
-			"See docs/develop.md.",
+		Short: "Preview and, once approved, remove a merged run's local worktrees and branches",
+		Long: "First print which local worktrees and branches of a run would be removed, the ignored\n" +
+			"files that would go with them, and a digest. The preview only reads.\n" +
+			"In a terminal it then asks, and a yes removes exactly what was shown. Without a\n" +
+			"terminal it stops there, and --approve DIGEST removes it. The run's pull request\n" +
+			"must be merged. Nothing is written to GitHub, nothing is fetched or forced, and the\n" +
+			"journal stays. See docs/develop.md.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)

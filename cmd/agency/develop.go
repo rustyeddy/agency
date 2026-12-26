@@ -87,9 +87,11 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 
 	start := &cobra.Command{
 		Use:   "start TARGET --plan FILE",
-		Short: "Review a plan for an issue, then, with --approve, implement it",
-		Long: "Without --approve, print what would be approved and its digest, writing nothing.\n" +
-			"With --approve DIGEST, implement exactly that. TARGET is as for `agency resolve`.",
+		Short: "Preview a plan for an issue and, once approved, implement it",
+		Long: "First print what would be approved and its digest; the preview writes nothing.\n" +
+			"In a terminal it then asks, and a yes implements exactly what was shown. Without a\n" +
+			"terminal it stops there, and --approve DIGEST implements it.\n" +
+			"TARGET is as for `agency resolve`.",
 		Example: "  agency develop start example 72 --plan plan.md\n  agency develop start example 72 --plan plan.md --approve DIGEST",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
