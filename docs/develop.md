@@ -387,9 +387,9 @@ It refuses:
 - on GitHub, the branch at another commit, more than one pull request for it, or
   any answer that cannot be read.
 
-With `--approve` it also refuses, before writing anything, another digest, a
-pull request that cannot be reused (see above) or one whose branch is gone, and
-a default branch that moved while it was reading.
+After your yes, or with `--approve`, it also refuses, before writing anything,
+another digest, a pull request that cannot be reused (see above) or one whose
+branch is gone, and a default branch that moved while it was reading.
 
 The worktree need not exist. As for `start`, your `origin/<branch>` must be at
 GitHub's tip of the default branch.
@@ -423,7 +423,8 @@ one.
 - the repository allows a merge commit or, failing that, a squash;
 - the run could be [cleaned up](#clean-up).
 
-**With `--approve`**, if nothing that the digest covers has changed, it:
+**After your yes, or with `--approve`**, if nothing that the digest covers has
+changed, it:
 
 1. marks the pull request ready, if it is a draft;
 2. asks GitHub once to merge it, only if its head is still the run's commit. It

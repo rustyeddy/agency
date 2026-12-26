@@ -25,12 +25,12 @@ func (f *developFlags) cleanupCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "cleanup {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Preview and, once approved, remove a merged run's local worktrees and branches",
-		Long: "First print which local worktrees and branches of a run would be removed, the ignored\n" +
-			"files that would go with them, and a digest. The preview only reads.\n" +
-			"In a terminal it then asks, and a yes removes exactly what was shown. Without a\n" +
-			"terminal it stops there, and --approve DIGEST removes it. The run's pull request\n" +
-			"must be merged. Nothing is written to GitHub, nothing is fetched or forced, and the\n" +
-			"journal stays. See docs/develop.md.",
+		Long: "Without --approve, print which local worktrees and branches of a run would be removed,\n" +
+			"the ignored files that would go with them, and a digest, and then, in a terminal, ask if\n" +
+			"anything is left to remove. A yes there, or --approve DIGEST, which shows no preview and\n" +
+			"asks nothing, removes exactly that. Without a yes or --approve, it changes nothing. The\n" +
+			"run's pull request must be merged. Nothing is written to GitHub, nothing is fetched or\n" +
+			"forced, and the journal stays. See docs/develop.md.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)

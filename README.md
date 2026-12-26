@@ -44,9 +44,9 @@ build/agency plan --workflow review
 build/agency run --workflow review --objective "Review the release notes" --journal /tmp/agency-journal
 build/agency serve --listen 127.0.0.1:8090
 build/agency resolve example 72   # needs a repository map, see below
-build/agency develop start example 72 --plan plan.md --check-image IMAGE   # preview, then asks; see docs/develop.md
-build/agency develop merge example 72     # merge a published run; read its pull request first
-build/agency develop cleanup example 72   # remove a merged run's worktrees and branches
+build/agency develop start example 72 --plan plan.md --check-image IMAGE   # preview, then asks in a terminal; see docs/develop.md
+build/agency develop merge example 72     # merge a published run after a yes; read its pull request first
+build/agency develop cleanup example 72   # remove a merged run's worktrees and branches after a yes
 build/agency version
 ```
 

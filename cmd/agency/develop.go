@@ -73,13 +73,12 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "develop",
 		Short: "Take an approved plan for an issue to a reviewed commit on a new branch",
 		Long: "Have a model implement an approved plan in a new git worktree, run the repository's\n" +
-			"checks and have another model review the commit. `start` and `resume` push and merge nothing.\n" +
-			"`publish` previews an approved run and, with --approve, pushes its new branch and opens a\n" +
-			"draft pull request. `merge` previews merging it and, with --approve, merges it, updates the\n" +
-			"checkout and cleans up. `cleanup` removes a merged run's local worktrees and branches.\n" +
-			"In a terminal, `start`, `publish`, `merge` and `cleanup` without --approve ask for a yes\n" +
-			"after the preview. A run is named by its ID or by its issue, as SHORTCUT NUMBER.\n" +
-			"See docs/develop.md.",
+			"checks and have another model review the commit. `start` and `resume` push and merge\n" +
+			"nothing. `publish` pushes an approved run's new branch and opens a draft pull request.\n" +
+			"`merge` merges it, updates the checkout and cleans up. `cleanup` removes a merged run's\n" +
+			"local worktrees and branches. Without --approve, `start` and these three first show a\n" +
+			"preview; they act only after a yes in a terminal or with --approve. A run is named by its\n" +
+			"ID or by its issue, as SHORTCUT NUMBER. See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -88,10 +87,10 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	start := &cobra.Command{
 		Use:   "start TARGET --plan FILE",
 		Short: "Preview a plan for an issue and, once approved, implement it",
-		Long: "First print what would be approved and its digest; the preview writes nothing.\n" +
-			"In a terminal it then asks, and a yes implements exactly what was shown. Without a\n" +
-			"terminal it stops there, and --approve DIGEST implements it.\n" +
-			"TARGET is as for `agency resolve`.",
+		Long: "Without --approve, print what would be approved and its digest, and then, in a terminal,\n" +
+			"ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing,\n" +
+			"implements exactly that. Without a yes or --approve, nothing is written. TARGET is as for\n" +
+			"`agency resolve`.",
 		Example: "  agency develop start example 72 --plan plan.md\n  agency develop start example 72 --plan plan.md --approve DIGEST",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

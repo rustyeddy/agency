@@ -31,12 +31,12 @@ func (f *developFlags) publishCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "publish {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Preview an approved run and, once approved, publish it as a draft pull request",
-		Long: "First print what would be published for an approved run: the branch, commits, files,\n" +
-			"title, body and a digest, and what GitHub already has. The preview only reads.\n" +
-			"In a terminal it then asks, and a yes publishes exactly what was shown. Without a\n" +
-			"terminal it stops there, and --approve DIGEST publishes it: push the run's commit to\n" +
-			"its own new branch and open one draft pull request. No ref is updated, forced or\n" +
-			"deleted, and nothing is approved or merged. See docs/develop.md.",
+		Long: "Without --approve, print what would be published for an approved run (the branch,\n" +
+			"commits, files, title, body and a digest) and what GitHub already has, and then, in a\n" +
+			"terminal, ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing,\n" +
+			"publishes exactly that: it pushes the run's commit to its own new branch and opens one\n" +
+			"draft pull request. Without a yes or --approve, it only reads. No ref is updated, forced\n" +
+			"or deleted, and nothing is approved or merged. See docs/develop.md.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)

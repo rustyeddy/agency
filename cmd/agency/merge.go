@@ -28,12 +28,12 @@ func (f *developFlags) mergeCommand(stdout, stderr io.Writer) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "merge {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Preview and, once approved, merge a published run, update the checkout and clean up",
-		Long: "Read the pull request first. This checks that the run's published pull request can be\n" +
-			"merged and prints what would be done and a digest. The preview only reads.\n" +
-			"In a terminal it then asks, and a yes does exactly what was shown. Without a terminal\n" +
-			"it stops there, and --approve DIGEST does it: mark the pull request ready, merge the\n" +
-			"reviewed commit, run git pull --ff-only in the checkout if it is on the default branch,\n" +
-			"and remove the run's worktrees and branches. See docs/develop.md.",
+		Long: "Read the pull request first. Without --approve, check that the run's published pull\n" +
+			"request can be merged, print what would be done and a digest, and then, in a terminal,\n" +
+			"ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing, does\n" +
+			"exactly that: it marks the pull request ready, merges the reviewed commit, runs git pull\n" +
+			"--ff-only in the checkout if it is on the default branch, and removes the run's worktrees\n" +
+			"and branches. Without a yes or --approve, it only reads. See docs/develop.md.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)
