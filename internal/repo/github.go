@@ -277,6 +277,7 @@ func (r *Repo) PassedChecks(ctx context.Context, name, sha string) (int, error) 
 func (r *Repo) passedStatuses(ctx context.Context, commit string) (int, error) {
 	seen := 0
 	var pending error // The first one.
+	failed := false   // A page gave the combined state as failure.
 	for page := 1; ; page++ {
 		var status struct {
 			State    string `json:"state"`
@@ -296,6 +297,7 @@ func (r *Repo) passedStatuses(ctx context.Context, commit string) (int, error) {
 		if status.State == "success" || (*status.Total == 0 && len(status.Statuses) == 0 && seen == 0) {
 			return *status.Total, nil
 		}
+		failed = failed || status.State == "failure"
 		for _, s := range status.Statuses {
 			if s.State == "success" {
 				continue
@@ -310,10 +312,15 @@ func (r *Repo) passedStatuses(ctx context.Context, commit string) (int, error) {
 		}
 		seen += len(status.Statuses)
 		if len(status.Statuses) == 0 || seen >= *status.Total {
-			if pending != nil {
+			// A failure that no page named, as the pages can change between reads,
+			// is not to be waited for.
+			state := status.State
+			if failed {
+				state = "failure"
+			} else if pending != nil {
 				return 0, pending
 			}
-			return 0, fmt.Errorf("the commit's combined status is %q, not success", status.State)
+			return 0, fmt.Errorf("the commit's combined status is %q, not success", state)
 		}
 	}
 }

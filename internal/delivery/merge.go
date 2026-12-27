@@ -137,11 +137,25 @@ var errNoChecksYet = errors.New("no checks are reported yet")
 // for PlanMerge. waiting is called with what is waited for, at first
 // and when that changes. It only reads.
 func (s Service) WaitMerge(ctx context.Context, runID string, waiting func(why error)) (Merge, error) {
-	return waitMerge(ctx, func() (Merge, error) { return s.PlanMerge(ctx, runID) }, waiting)
+	// It cuts short a plan that is still reading when the time is up. It is made
+	// for the first plan, so that it does not end before the wait does.
+	var bounded context.Context
+	cancel := context.CancelFunc(func() {})
+	defer func() { cancel() }()
+	return waitMerge(ctx, func() (Merge, error) {
+		if bounded == nil {
+			bounded, cancel = context.WithTimeout(ctx, CheckWait)
+		}
+		return s.PlanMerge(bounded, runID)
+	}, waiting)
 }
 
 func waitMerge(ctx context.Context, plan func() (Merge, error), waiting func(why error)) (Merge, error) {
 	start, said := time.Now(), ""
+	var last error // What was last waited for.
+	gaveUp := func() (Merge, error) {
+		return Merge{}, fmt.Errorf("gave up after waiting %s, and nothing was changed: %w", CheckWait, last)
+	}
 	for {
 		m, err := plan()
 		waited := time.Since(start)
@@ -149,6 +163,9 @@ func waitMerge(ctx context.Context, plan func() (Merge, error), waiting func(why
 		switch {
 		case ctx.Err() != nil:
 			return Merge{}, fmt.Errorf("the wait was stopped, and nothing was changed: %w", ctx.Err())
+		case waited >= CheckWait && last != nil:
+			// The plan ended too late, whatever it found.
+			return gaveUp()
 		case err == nil && (m.Passed > 0 || waited >= noChecksWait):
 			return m, nil
 		case err == nil:
@@ -156,16 +173,18 @@ func waitMerge(ctx context.Context, plan func() (Merge, error), waiting func(why
 		case !errors.As(err, &unfinished):
 			return Merge{}, err
 		}
-		if waited >= CheckWait {
-			return Merge{}, fmt.Errorf("gave up after waiting %s, and nothing was changed: %w", CheckWait, err)
-		}
+		last = err
 		if why := err.Error(); why != said {
 			waiting(err)
 			said = why
 		}
 		select {
 		case <-ctx.Done(): // The next plan fails, and the wait ends.
-		case <-time.After(checkEvery):
+		case <-time.After(min(checkEvery, CheckWait-time.Since(start))):
+		}
+		// No plan is started once the time is up.
+		if ctx.Err() == nil && time.Since(start) >= CheckWait {
+			return gaveUp()
 		}
 	}
 }
