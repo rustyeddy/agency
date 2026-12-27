@@ -96,6 +96,14 @@ case "$4" in
 	printf '[%s]' "$(cat made)" > pulls
 	[ -f fail-after ] && { cat fail-after >&2; exit 1; }
 	exec cat made ;;
+*/issues/*/comments\?*)
+	case "$4" in
+	*\&page=1) file=comments ;;
+	*\&page=2) file=comments.2 ;;
+	*) file= ;;
+	esac
+	[ -f "$file" ] && exec cat "$file"
+	printf '[]' ;;
 */issues/*) exec cat issue ;;
 */git/ref/*)
 	cat ref

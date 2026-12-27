@@ -60,26 +60,35 @@ itself. The examples here use the short form.
 
 ## Start
 
-Write the plan to a file, then look at what you would approve:
+Put the plan in a [comment on the issue](#the-plan-comment), then look at what
+you would approve:
+
+```sh
+agency develop start example 72 --check-image localhost/checks
+```
+
+The plan can also come from a file, `--plan FILE`, which wins over any comment:
 
 ```sh
 agency develop start example 72 --plan plan.md --check-image localhost/checks
 ```
 
-This prints the issue, the base commit, the checks and where they run, the
-limits, the plan and a digest. Until you approve, it writes nothing. In a
-terminal it then asks `Start this run? [y/N]`. Without one, to approve and run
-it, give the same command with the digest:
+This prints the issue, the base commit, for a plan from a comment its author,
+time and URL, the checks and where they run, the limits, the plan and a digest.
+Until you approve, it writes nothing. In a terminal it then asks
+`Start this run? [y/N]`. Without one, to approve and run it, give the same
+command with the digest:
 
 ```sh
-agency develop start example 72 --plan plan.md --check-image localhost/checks --approve DIGEST
+agency develop start example 72 --check-image localhost/checks --approve DIGEST
 ```
 
 The digest covers the repository, the issue number, the base commit and the
 plan. If the plan or the base changed since you read it, the run is refused:
 review it again. The digest does **not** cover the checks' image, `--host-checks`,
-the limits, the [paid fallback](#paid-fallback) or the issue's title and text;
-check those on the command you run.
+the limits, the [paid fallback](#paid-fallback), the issue's title and text or
+who wrote the plan comment; check those in the preview and on the command you
+run.
 `--approver` names who approves (default: your user name).
 
 The target is written as for `agency resolve`. It must be an open issue.
@@ -90,7 +99,7 @@ The target is written as for `agency resolve`. It must be an open issue.
 **Plan.** At most 64 KiB of UTF-8. Control characters other than newline and
 tab (a carriage return too) and Unicode format characters, such as bidirectional
 overrides and zero-width spaces, are refused, so that nothing you approve is
-hidden from you.
+hidden from you. This holds for a file and for a comment.
 
 **Checks** come from the base commit, never your working tree: `checks` in
 `.agency.json`, or, if it names none, `make check` when the Makefile has a
@@ -115,6 +124,50 @@ and the commit and checks go on.
 Podman. `--host-checks` runs them on your machine instead, and needs
 `"trust_host_checks": true` for the repository in the map. Trust alone does not
 select the host.
+
+### The plan comment
+
+Without `--plan`, the plan is taken from a comment on the issue:
+
+- **Heading.** The first line of the comment, without trailing white space, is
+  exactly `## Plan`. The plan is everything after that line.
+- **Whose.** Only comments of an owner, member or collaborator of the repository
+  count, as GitHub says. All others are passed over silently.
+- **Which.** The newest of those counts, also if its plan cannot be used (blank,
+  say, or with a hidden character): an older one is never taken instead.
+- **Normalized.** CRLF becomes LF, leading blank lines are dropped, and trailing
+  white space becomes one line break. So a plan file that starts and ends without
+  blank lines and its comment give the same plan, and the same digest.
+- **Read again** on approval: if the comment was edited so that the plan changed,
+  or a newer comment holds another plan, the run is refused.
+
+For example:
+
+```markdown
+## Plan
+
+# Add a summary command
+
+Issue #72. What to build and why, for a reader with no other context.
+
+## Changes
+The files, names and behavior.
+
+## Tests
+What must be covered.
+```
+
+To post a file as the plan comment:
+
+```sh
+{ printf '## Plan\n\n'; cat plan.md; } | gh issue comment 72 -R acme/example --body-file -
+```
+
+Only the `## Plan` line is required. The `# ` line after it becomes the
+[pull request's title](#the-preview), so leave out of it what must not be there.
+The coder sees the plan and the repository but not the issue, and has no shell,
+so the plan must stand alone. A plan on a public repository is public: it must
+hold nothing private.
 
 ## What is and is not isolated
 

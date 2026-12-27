@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/develop"
@@ -43,7 +44,7 @@ type Begun struct {
 // StartRequest is a start as the operator asks for it.
 type StartRequest struct {
 	Target     string // As target.Map.Parse takes it.
-	PlanFile   string
+	PlanFile   string // Empty means the plan in a comment of the issue.
 	CheckImage string // Empty means the map's container.
 	HostChecks bool
 	RunOptions
@@ -60,7 +61,24 @@ type Start struct {
 	CheckOptions develop.CheckOptions
 	MaxCalls     int // The defaults filled in, as Timeout.
 	Timeout      time.Duration
-	MaxUSD       float64 // The cap of the paid fallback; zero without one.
+	MaxUSD       float64      // The cap of the paid fallback; zero without one.
+	Comment      *PlanComment // Where the plan is; nil for a file.
+}
+
+// PlanComment is the comment of the issue that holds the plan.
+type PlanComment struct {
+	URL, Author string
+	Updated     time.Time
+}
+
+// NoPlanError is that of a start without a plan file, where no comment of the
+// issue at URL holds a plan that counts.
+type NoPlanError struct {
+	URL string
+}
+
+func (e *NoPlanError) Error() string {
+	return fmt.Sprintf("%s has no plan: no comment by an owner, member or collaborator of the repository has the first line %q", e.URL, develop.PlanHeading)
 }
 
 // ErrNoCap is that of a paid fallback without a dollar cap.
@@ -239,9 +257,11 @@ func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.
 	if err != nil {
 		return none, nil, err
 	}
-	body, err := develop.ReadPlan(req.PlanFile)
-	if err != nil {
-		return none, nil, err
+	var body string
+	if req.PlanFile != "" {
+		if body, err = develop.ReadPlan(req.PlanFile); err != nil {
+			return none, nil, err
+		}
 	}
 
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
@@ -256,6 +276,12 @@ func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.
 	local, err := repo.Open(rctx, t.Checkout)
 	if err != nil {
 		return none, nil, err
+	}
+	var comment *PlanComment
+	if req.PlanFile == "" {
+		if body, comment, err = commentPlan(rctx, local, t); err != nil {
+			return none, nil, err
+		}
 	}
 	branch, base, err := local.DefaultTip(rctx, t.GitHub)
 	if err != nil {
@@ -278,7 +304,33 @@ func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.
 		timeout = develop.DefaultTimeout
 	}
 	return Start{Target: t, Plan: plan, BaseBranch: branch, Checks: commands, ChecksFrom: source, Format: formats,
-		CheckOptions: options, MaxCalls: calls, Timeout: timeout, MaxUSD: limit}, local, nil
+		CheckOptions: options, MaxCalls: calls, Timeout: timeout, MaxUSD: limit, Comment: comment}, local, nil
+}
+
+// commentPlan is the plan of the newest comment on t that holds one and is by
+// someone trusted with the repository. If that plan cannot be used, it is an
+// error: an older one is never taken instead.
+func commentPlan(ctx context.Context, local *repo.Repo, t target.Target) (string, *PlanComment, error) {
+	comments, err := local.IssueComments(ctx, t.GitHub, t.Number)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, c := range slices.Backward(comments) {
+		if !c.Trusted() {
+			continue
+		}
+		// Made here, not taken from the reply.
+		url := fmt.Sprintf("%s#issuecomment-%d", t.URL, c.ID)
+		plan, ok, err := develop.CommentPlan(url, c.Body)
+		if !ok {
+			continue
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		return plan, &PlanComment{URL: url, Author: c.User.Login, Updated: c.Updated}, nil
+	}
+	return "", nil, &NoPlanError{URL: t.URL}
 }
 
 // paidCap checks the paid fallback; recorded is the cap a resumed run already
