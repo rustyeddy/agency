@@ -751,7 +751,8 @@ func TestDevelopStartWithABranchAndNoRun(t *testing.T) {
 func TestDevelopStartAgainInATerminal(t *testing.T) {
 	r := newDevRig(t)
 	first := approvedRun(r)
-	answers(t, strings.NewReader("y\n"))
+	// The answer is never read, so nothing was asked, wherever it would be.
+	answers(t, &hooked{func() { t.Error("asked for an answer") }, strings.NewReader("y\n")})
 	r.refused(approvedText(first.RunID))
 }
 

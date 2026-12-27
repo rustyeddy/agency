@@ -326,8 +326,9 @@ give them again. `abandon` marks a run
 given up, for good. [Journal](journal.md#delivery-runs) has the rules.
 
 The same plan on the same base has the same branch name, so it cannot be started
-twice in one checkout. While that branch exists, `start` names the run and what
-to do next, before any preview. A changed plan is a new run.
+twice in one checkout. While that branch exists and the journal has a readable
+run of that plan, `start` names the run and what to do next, before any preview.
+A changed plan is a new run.
 
 ## Publish
 
