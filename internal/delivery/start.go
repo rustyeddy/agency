@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/develop"
@@ -81,6 +82,24 @@ func (e *NoPlanError) Error() string {
 	return fmt.Sprintf("%s has no plan: no comment by an owner, member or collaborator of the repository has the first line %q", e.URL, develop.PlanHeading)
 }
 
+// HasRunError is that of a start whose plan, on the same base, already has
+// runs in the journal and still has its branch.
+type HasRunError struct {
+	Runs []Run // At least one, in the journal's order.
+}
+
+func (e *HasRunError) Error() string {
+	texts := make([]string, len(e.Runs))
+	for i, r := range e.Runs {
+		outcome := string(r.Report.Outcome)
+		if outcome == "" {
+			outcome = "not finished"
+		}
+		texts[i] = fmt.Sprintf("%s (%s)", r.ID, outcome)
+	}
+	return "the plan already has a run on this base: " + strings.Join(texts, ", ")
+}
+
 // ErrNoCap is that of a paid fallback without a dollar cap.
 var ErrNoCap = errors.New("the paid fallback has no dollar cap")
 
@@ -130,8 +149,39 @@ func (e *ApprovalError) Is(target error) bool { return target == ErrNotApproved 
 
 // PlanStart returns what a start would do. It only reads.
 func (s Service) PlanStart(ctx context.Context, req StartRequest) (Start, error) {
-	start, _, err := s.planStart(ctx, req)
-	return start, err
+	start, local, err := s.planStart(ctx, req)
+	if err != nil {
+		return start, err
+	}
+	if err := s.hasRun(ctx, local, start.Plan); err != nil {
+		return Start{}, err
+	}
+	return start, nil
+}
+
+// hasRun returns a *HasRunError if the checkout has the branch of plan and the
+// journal has runs of it, and else nil. A journal that cannot be read gives nil
+// too: this only gives a better message, and develop.Deliver still refuses the
+// branch.
+func (s Service) hasRun(ctx context.Context, local *repo.Repo, plan develop.Plan) error {
+	if !local.HasBranch(ctx, plan.Branch()) {
+		return nil
+	}
+	runs, err := s.Runs()
+	if err != nil {
+		return nil
+	}
+	digest := plan.Digest()
+	var found []Run
+	for _, r := range runs {
+		if r.Err == nil && r.Report.PlanDigest == digest {
+			found = append(found, r)
+		}
+	}
+	if found == nil {
+		return nil
+	}
+	return &HasRunError{Runs: found}
 }
 
 // ApplyStart plans the start again and, if digest is that of the plan, delivers
@@ -154,6 +204,10 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		return none, err
 	}
 	if err := local.CheckJournal(dir); err != nil {
+		return none, err
+	}
+	// Before anything is written.
+	if err := s.hasRun(ctx, local, plan); err != nil {
 		return none, err
 	}
 	worktree, err := newWorktreeDir(req.WorktreeDir, t.Shortcut, t.Number)

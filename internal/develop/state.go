@@ -419,9 +419,9 @@ func (s *runState) passed(r storedRound) bool {
 // sessionBranch is the branch of the n-th session of a run of plan.
 func sessionBranch(p Plan, n int) string {
 	if n == 1 {
-		return branchFor(p)
+		return p.Branch()
 	}
-	return branchFor(p) + "-r" + strconv.Itoa(n)
+	return p.Branch() + "-r" + strconv.Itoa(n)
 }
 
 // state is what d would record now, apart from the step.

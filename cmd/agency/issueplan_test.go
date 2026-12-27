@@ -12,7 +12,7 @@ import (
 const (
 	issueURL = "https://github.com/acme/tiny/issues/7"
 	noPlan   = issueURL + ` has no plan: add a comment whose first line is "## Plan", ` +
-		"as an owner, member or collaborator of the repository, or pass --plan FILE"
+		"as an owner, member or collaborator of the repository. To use a file instead, pass --plan FILE"
 )
 
 // comment is one as GitHub has it; an empty login is that of a deleted account.

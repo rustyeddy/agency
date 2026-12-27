@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustyeddy/agency/internal/delivery"
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
@@ -618,6 +619,157 @@ func TestNoResumeHintWithAnUnknownCost(t *testing.T) {
 		(&developFlags{}).hintResume(&out, tt.report, nil)
 		if !strings.Contains(out.String(), tt.want) {
 			t.Errorf("%+v: %s", tt.report, out.String())
+		}
+	}
+}
+
+const hasRun = "this plan already has a run on this base, so it is not started again: "
+
+// refused runs a start of the plan, which must fail with the whole message of a
+// plan that has a run, having printed nothing.
+func (r *devRig) refused(text string, args ...string) {
+	r.t.Helper()
+	var stdout, stderr bytes.Buffer
+	err := execute(context.Background(), append([]string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks"}, args...), &stdout, &stderr)
+	if err == nil || err.Error() != hasRun+text {
+		r.t.Errorf("%v: %v\nwant %s", args, err, hasRun+text)
+	}
+	if stdout.Len() != 0 || strings.Contains(stderr.String(), "worktree ") {
+		r.t.Errorf("%v: stdout %s\nstderr %s", args, stdout.String(), stderr.String())
+	}
+}
+
+// stoppedRun starts the plan with a coder that fails.
+func (r *devRig) stoppedRun(args ...string) devReport {
+	r.t.Helper()
+	digest := r.digest()
+	work := r.coder
+	defer func() { r.coder = work }()
+	r.coder = func(context.Context, string) error { return errors.New("boom") }
+	out, err := r.start(append([]string{"--host-checks", "--approve", digest}, args...)...)
+	if err == nil {
+		r.t.Fatalf("approved: %s", out)
+	}
+	got := decodeReport(r.t, out)
+	if got.Outcome != "stopped" {
+		r.t.Fatalf("%s", out)
+	}
+	return got
+}
+
+func approvedText(id string) string {
+	return "run " + id + " is approved: publish it with `agency develop publish " + id +
+		"`, or, if it is published, merge it with `agency develop merge " + id + "`"
+}
+
+func TestDevelopStartAgain(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	first := approvedRun(r)
+	r.refused(approvedText(first.RunID), "--approve", digest)
+	r.refused(approvedText(first.RunID))
+	out, err := runCLI(t, "develop", "list")
+	var runs []map[string]any
+	if err != nil || json.Unmarshal([]byte(out), &runs) != nil || len(runs) != 1 {
+		t.Errorf("list: %v\n%s", err, out)
+	}
+
+	// Without its branch, the plan can be started again.
+	r.git("worktree", "remove", "--force", first.Worktree.Path)
+	r.git("branch", "-D", first.Worktree.Branch)
+	if second := approvedRun(r); second.Outcome != "approved" || second.RunID == first.RunID {
+		t.Errorf("%+v", second)
+	}
+}
+
+func TestDevelopStartOfAStoppedRun(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		r := newDevRig(t)
+		var args []string
+		suffix := ""
+		if named {
+			dir := filepath.Join(t.TempDir(), "journal")
+			args, suffix = []string{"--journal", dir}, " --journal '"+dir+"'"
+		}
+		got := r.stoppedRun(args...)
+		r.refused("run "+got.RunID+" ended as \"stopped\": go on with `agency develop resume "+got.RunID+suffix+"`", args...)
+	}
+}
+
+func TestDevelopStartWhileRunning(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	work := r.coder
+	var during error
+	var shown bytes.Buffer
+	r.coder = func(ctx context.Context, dir string) error {
+		var stderr bytes.Buffer
+		during = execute(ctx, []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks"}, &shown, &stderr)
+		return work(ctx, dir)
+	}
+	out, err := r.start("--host-checks", "--approve", digest)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	id := decodeReport(t, out).RunID
+	want := hasRun + "run " + id + " has not finished: if it is not still running, go on with `agency develop resume " + id + "`"
+	if during == nil || during.Error() != want || shown.Len() != 0 {
+		t.Errorf("%v\n%s\nwant %s", during, shown.String(), want)
+	}
+}
+
+func TestDevelopStartOfAnAbandonedRun(t *testing.T) {
+	r := newDevRig(t)
+	got := r.stoppedRun()
+	if out, err := runCLI(t, "develop", "abandon", got.RunID); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	r.refused("run " + got.RunID + " ended as \"abandoned\" and cannot be resumed: see `agency develop show " + got.RunID +
+		"`; to try again, change the plan")
+}
+
+// The branch alone does not tell of a run: without one in the journal, the
+// start fails as before.
+func TestDevelopStartWithABranchAndNoRun(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	approvedRun(r)
+	other := filepath.Join(t.TempDir(), "other")
+	if _, err := journal.Open(other); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.start("--host-checks", "--journal", other)
+	if err != nil || !strings.Contains(out, "--approve "+digest) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	out, err = r.start("--host-checks", "--journal", other, "--approve", digest)
+	if err == nil || !strings.Contains(err.Error(), "already exists") || out != "" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestDevelopStartAgainInATerminal(t *testing.T) {
+	r := newDevRig(t)
+	first := approvedRun(r)
+	// The answer is never read, so nothing was asked, wherever it would be.
+	answers(t, &hooked{func() { t.Error("asked for an answer") }, strings.NewReader("y\n")})
+	r.refused(approvedText(first.RunID))
+}
+
+func TestHasRunTextWithAnUnknownCost(t *testing.T) {
+	zero := 0.0
+	const no = " and cannot be resumed: see `agency develop show x`; to try again, change the plan"
+	for _, tt := range []struct {
+		report develop.Report
+		want   string
+	}{
+		{develop.Report{Outcome: develop.OutcomeLimit, MaxUSD: 1}, `run x ended as "limit"` + no},
+		{develop.Report{MaxUSD: 1}, "run x has not finished" + no},
+		{develop.Report{Outcome: develop.OutcomeLimit, MaxUSD: 1, MeteredUSD: &zero}, "run x ended as \"limit\": go on with `agency develop resume x`"},
+		{develop.Report{Outcome: develop.OutcomeApproved, MaxUSD: 1}, approvedText("x")},
+	} {
+		if got := (&developFlags{}).hasRunText(delivery.Run{ID: "x", Report: tt.report}); got != tt.want {
+			t.Errorf("%+v: %s", tt.report, got)
 		}
 	}
 }

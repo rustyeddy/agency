@@ -56,6 +56,16 @@ func (r *Repo) BranchIs(ctx context.Context, branch, sha string) error {
 	return nil
 }
 
+// HasBranch reports whether the checkout has the local branch. It is false
+// also if git could not tell.
+func (r *Repo) HasBranch(ctx context.Context, branch string) bool {
+	if !ValidBranch(branch) {
+		return false
+	}
+	_, err := r.git(ctx, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	return err == nil
+}
+
 // Commits returns the commits from base, not included, to head, oldest first.
 // It fails unless they form one line from base to head, each with exactly one
 // parent, and there are between 1 and 10 of them.

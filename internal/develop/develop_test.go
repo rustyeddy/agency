@@ -607,7 +607,7 @@ func TestStartChecksOriginInWorktree(t *testing.T) {
 	}}
 
 	run, err := Start(context.Background(), checkout, plan, approve(plan), coder, Options{Dir: dir})
-	branch := branchFor(plan)
+	branch := plan.Branch()
 	want := Run{Worktree: Worktree{Path: dir, Branch: branch, Base: base}, PlanDigest: plan.Digest()}
 	if err == nil || run != want {
 		t.Fatalf("run = %+v, err = %v, want %+v and an error", run, err, want)
@@ -808,7 +808,7 @@ func TestStartReportsFailedCheckout(t *testing.T) {
 
 	run, err := Start(context.Background(), checkout, plan, approve(plan), coder, Options{Dir: dir})
 	t.Setenv("PATH", path)
-	branch := branchFor(plan)
+	branch := plan.Branch()
 	want := Run{Worktree: Worktree{Path: dir, Branch: branch, Base: base}, PlanDigest: plan.Digest()}
 	if err == nil || run != want {
 		t.Fatalf("run = %+v, err = %v, want %+v and an error", run, err, want)

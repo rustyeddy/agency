@@ -1272,7 +1272,7 @@ func TestAbandonAndLoad(t *testing.T) {
 		got.RunID != id || got.Commit != "" || len(got.Rounds) != 2 || len(got.Calls) != 2 || got.PlanDigest != planFor(f.base).Digest() {
 		t.Fatalf("loaded %+v, %v", got, err)
 	}
-	session := Session{Path: opts.Dir, Branch: branchFor(planFor(f.base)), Start: f.base, Exists: true}
+	session := Session{Path: opts.Dir, Branch: planFor(f.base).Branch(), Start: f.base, Exists: true}
 	if !slices.Equal(got.Sessions, []Session{session}) || got.Worktree != (Worktree{Path: opts.Dir, Branch: session.Branch, Base: f.base}) {
 		t.Errorf("sessions %+v, worktree %+v", got.Sessions, got.Worktree)
 	}
