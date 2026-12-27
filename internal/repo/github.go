@@ -293,8 +293,9 @@ func (r *Repo) passedStatuses(ctx context.Context, commit string) (int, error) {
 		if status.Total == nil || status.Statuses == nil {
 			return 0, errors.New("GitHub returned an unexpected reply about the commit status")
 		}
-		// Without statuses the state is "pending".
-		if status.State == "success" || (*status.Total == 0 && len(status.Statuses) == 0 && seen == 0) {
+		// Without statuses the state is "pending". After a page that gave a
+		// failure, a later success does not count: all pages are searched for it.
+		if !failed && (status.State == "success" || (*status.Total == 0 && len(status.Statuses) == 0 && seen == 0)) {
 			return *status.Total, nil
 		}
 		failed = failed || status.State == "failure"
