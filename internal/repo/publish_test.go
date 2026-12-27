@@ -106,6 +106,22 @@ func TestCommitsAndBranchIs(t *testing.T) {
 	}
 }
 
+func TestHasBranch(t *testing.T) {
+	ctx := context.Background()
+	r, commit := lineRepo(t)
+	head := commit("base")
+	git(t, r.Root, "branch", "agency/there", head)
+	git(t, r.Root, "tag", "tagged", head)
+	for branch, want := range map[string]bool{
+		"main": true, "agency/there": true, "agency": false, "absent": false,
+		"tagged": false, "a..b": false, "main^": false, "": false,
+	} {
+		if got := r.HasBranch(ctx, branch); got != want {
+			t.Errorf("%q: %v", branch, got)
+		}
+	}
+}
+
 func TestChangedFiles(t *testing.T) {
 	ctx := context.Background()
 	r, commit := lineRepo(t)

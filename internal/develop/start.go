@@ -18,10 +18,10 @@ type Run struct {
 	Result     Result
 }
 
-// branchFor names the branch of a plan: agency/issue-<N>-<first 12 hex digits
+// Branch names the branch of a plan: agency/issue-<N>-<first 12 hex digits
 // of the plan digest>. The same plan always gets the same name, so starting it
 // twice in one checkout fails instead of doing the work again.
-func branchFor(p Plan) string {
+func (p Plan) Branch() string {
 	return fmt.Sprintf("agency/issue-%d-%s", p.Issue, p.Digest()[:12])
 }
 
@@ -58,7 +58,7 @@ func Start(ctx context.Context, checkout string, plan Plan, approval Approval, c
 
 // setup does everything Start does before the coder runs.
 func setup(ctx context.Context, checkout string, plan Plan, approval Approval, opts Options) (Run, error) {
-	branch := branchFor(plan)
+	branch := plan.Branch()
 	if _, err := precheck(ctx, checkout, plan, approval, plan.Base, branch, opts.Dir); err != nil {
 		return Run{}, fmt.Errorf("start issue %d: %w", plan.Issue, err)
 	}

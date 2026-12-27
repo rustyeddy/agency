@@ -209,8 +209,9 @@ func (f *developFlags) runOptions(paid *delivery.Paid, stderr io.Writer) deliver
 
 // runError says, for the command, what an error of a start or a resume means.
 // Errors that need nothing said of a flag are unchanged.
-func runError(err error) error {
+func (f *developFlags) runError(err error) error {
 	var (
+		hasRun   *delivery.HasRunError
 		key      *delivery.KeyError
 		trust    *delivery.NoTrustError
 		place    *delivery.NoCheckPlaceError
@@ -218,8 +219,14 @@ func runError(err error) error {
 		noPlan   *delivery.NoPlanError
 	)
 	switch {
+	case errors.As(err, &hasRun):
+		texts := make([]string, len(hasRun.Runs))
+		for i, run := range hasRun.Runs {
+			texts[i] = f.hasRunText(run)
+		}
+		return fmt.Errorf("this plan already has a run on this base, so it is not started again: %s", strings.Join(texts, "; "))
 	case errors.As(err, &noPlan):
-		return fmt.Errorf("%s has no plan: add a comment whose first line is %q, as an owner, member or collaborator of the repository, or pass --plan FILE", noPlan.URL, develop.PlanHeading)
+		return fmt.Errorf("%s has no plan: add a comment whose first line is %q, as an owner, member or collaborator of the repository. To use a file instead, pass --plan FILE", noPlan.URL, develop.PlanHeading)
 	case errors.Is(err, delivery.ErrNoCap):
 		return errors.New("--paid-fallback needs --max-usd")
 	case errors.Is(err, delivery.ErrNoKey):
@@ -234,6 +241,28 @@ func runError(err error) error {
 		return fmt.Errorf("%w; if the plan or the base changed, review it again without --approve", approval.Err)
 	}
 	return err
+}
+
+// hasRunText says how a run of a plan that is not started again ended, and what
+// to do next.
+func (f *developFlags) hasRunText(run delivery.Run) string {
+	r := run.Report
+	ended := fmt.Sprintf("ended as %q", string(r.Outcome))
+	if r.Outcome == "" {
+		ended = "has not finished"
+	}
+	switch {
+	case r.Outcome == develop.OutcomeApproved:
+		return fmt.Sprintf("run %s is approved: publish it with `%s`, or, if it is published, merge it with `%s`",
+			run.ID, f.command("publish", run.ID), f.command("merge", run.ID))
+	// As hintResume: a cap cannot be kept with a call of unknown cost.
+	case !r.Outcome.Resumable() || r.MaxUSD > 0 && r.MeteredUSD == nil:
+		return fmt.Sprintf("run %s %s and cannot be resumed: see `%s`; to try again, change the plan",
+			run.ID, ended, f.command("show", run.ID))
+	case r.Outcome == "":
+		return fmt.Sprintf("run %s %s: if it is not still running, go on with `%s`", run.ID, ended, f.command("resume", run.ID))
+	}
+	return fmt.Sprintf("run %s %s: go on with `%s`", run.ID, ended, f.command("resume", run.ID))
 }
 
 // paidNote says what the paid fallback of a run is; limit is zero without one.
@@ -267,7 +296,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	if !approved {
 		start, err := f.service().PlanStart(ctx, req)
 		if err != nil {
-			return runError(err)
+			return f.runError(err)
 		}
 		return preview(stdout, start, f.shown)
 	}
@@ -298,7 +327,7 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 
 // ran says how a start or a resume ended.
 func (f *developFlags) ran(stdout, stderr io.Writer, report develop.Report, err error) error {
-	err = printReport(stdout, report, runError(err))
+	err = printReport(stdout, report, f.runError(err))
 	f.hintResume(stderr, report, err)
 	return err
 }

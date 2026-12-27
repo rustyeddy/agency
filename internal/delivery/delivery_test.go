@@ -143,6 +143,15 @@ func TestApplyNeedsTheDigest(t *testing.T) {
 	if _, err := r.PlanMerge(ctx, run.RunID); !errors.As(err, &none) || none.Branch != run.Worktree.Branch {
 		t.Errorf("merge without a pull request: %v", err)
 	}
+
+	var has *delivery.HasRunError
+	_, err = r.PlanStart(ctx, r.req)
+	if !errors.As(err, &has) || len(has.Runs) != 1 || has.Runs[0].ID != run.RunID {
+		t.Fatalf("start again: %v", err)
+	}
+	if text := has.Error(); strings.Contains(text, "--") || strings.Contains(text, "agency develop") {
+		t.Errorf("the error names a command: %s", text)
+	}
 }
 
 func TestWithoutAJournal(t *testing.T) {
