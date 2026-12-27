@@ -23,9 +23,9 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 
 | Package | Role |
 | --- | --- |
-| `cmd/agency` | Composition root: loads the configuration, builds the runtime, journal, engine and service, and hands the service to a command or the HTTP transport. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `develop` does not use the engine or the service. |
+| `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `develop` does not use the engine or the service. |
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
-| `internal/service` | The application boundary for workflow use cases. It knows nothing about transports. |
+| `internal/service` | The application boundary for workflow use cases. `Open` builds the runtime, the tools, the journal and the engine from the configuration. It knows nothing about transports. |
 | `internal/transport` | HTTP handler over the service, and the HTTP server loop. Transports must not bypass the service. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). It also holds the GitHub reads that `agency develop` uses. Its `Push` and `CreateDraft`, used only by an approved `agency develop publish`, and `MarkReady` and `MergePull`, used only by an approved `agency develop merge`, are the module's only writes to GitHub; `PullFastForward`, of the same command, is its only write to the checkout. None of them is a tool. |
