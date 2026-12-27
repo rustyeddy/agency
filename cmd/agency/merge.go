@@ -25,26 +25,39 @@ func (f *developFlags) mergeCommand(stdout, stderr io.Writer) *cobra.Command {
 			"ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing, does\n" +
 			"exactly that: it marks the pull request ready, merges the reviewed commit, runs git pull\n" +
 			"--ff-only in the checkout if it is on the default branch, and removes the run's worktrees\n" +
-			"and branches. Without a yes or --approve, it only reads. See docs/develop.md.",
+			"and branches. Without a yes or --approve, it only reads. With --wait, checks that are\n" +
+			"not finished are waited for before the preview. See docs/develop.md.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if f.wait && cmd.Flags().Changed("approve") {
+				return errors.New("--wait and --approve are exclusive: the wait comes before the preview, whose digest --approve takes")
+			}
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)
 			if err != nil || id == "" {
 				return err
 			}
 			return f.approveOrAsk(cmd.Context(), cmd.Flags().Changed("approve"), stdout, "Merge this and clean up?", func(approved bool) error {
-				return f.merge(cmd.Context(), id, approved, stdout)
+				return f.merge(cmd.Context(), id, approved, stdout, stderr)
 			})
 		},
 	}
 	c.Flags().StringVar(&f.approve, "approve", "", "merge what the preview with this digest showed")
+	c.Flags().BoolVar(&f.wait, "wait", false, fmt.Sprintf("before the preview, wait for checks that are not finished, at most %s", delivery.CheckWait))
 	return c
 }
 
 // merge previews the merge of a run or, if approved, does it.
-func (f *developFlags) merge(ctx context.Context, runID string, approved bool, stdout io.Writer) error {
+func (f *developFlags) merge(ctx context.Context, runID string, approved bool, stdout, stderr io.Writer) error {
 	if !approved {
-		m, err := f.service().PlanMerge(ctx, runID)
+		plan := f.service().PlanMerge
+		if f.wait {
+			plan = func(ctx context.Context, runID string) (delivery.Merge, error) {
+				return f.service().WaitMerge(ctx, runID, func(why error) {
+					fmt.Fprintf(stderr, "waiting, at most %s in all (Ctrl-C stops it): %v\n", delivery.CheckWait, why)
+				})
+			}
+		}
+		m, err := plan(ctx, runID)
 		if err != nil {
 			return f.mergeError(runID, err)
 		}

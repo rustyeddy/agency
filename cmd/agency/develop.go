@@ -40,6 +40,7 @@ type developFlags struct {
 	hostChecks                                    bool
 	maxCalls                                      int
 	timeout                                       time.Duration
+	wait                                          bool
 	paidFallback                                  bool
 	maxUSD                                        float64
 	keyEnv                                        string

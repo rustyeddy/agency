@@ -468,6 +468,7 @@ GitHub's tip of the default branch.
 
 ```sh
 agency develop merge example 72                    # in a terminal: preview, then "Merge this and clean up?"
+agency develop merge example 72 --wait             # the same, once the checks are finished
 agency develop merge example 72 --approve DIGEST   # without a terminal
 ```
 
@@ -493,6 +494,17 @@ one.
 - the repository allows a merge commit or, failing that, a squash;
 - the run could be [cleaned up](#clean-up).
 
+**`--wait`** delays the preview while a check is not finished, or GitHub is still
+working out whether the pull request is mergeable. It looks every 15 seconds, for
+at most 30 minutes, and says on stderr what it waits for. A failed check, or any
+other reason to refuse, ends it at once. Just after `publish` there may be no
+checks yet: if none are reported for a minute, the preview shows `none reported`,
+so a repository without checks takes that minute. Ctrl-C stops the wait and
+changes nothing. It is only for the preview, so it cannot be given with
+`--approve`; after your yes everything is read again, without waiting. A check
+that GitHub adds only after all others have finished may be missed, as without
+`--wait`: look at the number of checks in the preview.
+
 **After your yes, or with `--approve`**, if nothing that the digest covers has
 changed, it:
 
@@ -512,8 +524,8 @@ pull request **is merged**, and names the command that finishes the work. Runnin
 head than the run's commit, the command stops, and pulls and removes nothing.
 Look at the pull request, then finish with the commands that the error names:
 `git pull --ff-only origin BRANCH` in the checkout, and
-[`cleanup`](#clean-up). Nothing is recorded in the journal. It does not wait for
-checks, turn on auto-merge, rebase or change branch protection.
+[`cleanup`](#clean-up). Nothing is recorded in the journal. It does not turn
+on auto-merge, rebase or change branch protection.
 
 ## Clean up
 

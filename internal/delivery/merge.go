@@ -117,6 +117,78 @@ func (s Service) PlanMerge(ctx context.Context, runID string) (Merge, error) {
 	return m, err
 }
 
+// CheckWait is how long WaitMerge waits at most.
+const CheckWait = 30 * time.Minute
+
+const (
+	// checkEvery is the time between two plans of WaitMerge. A plan is about
+	// seven requests to GitHub, which allows 5000 an hour.
+	checkEvery = 15 * time.Second
+	// noChecksWait is how long no checks at all may mean that GitHub has not made
+	// them yet: it does so some seconds after the pull request is opened.
+	noChecksWait = time.Minute
+)
+
+var errNoChecksYet = errors.New("no checks are reported yet")
+
+// WaitMerge is PlanMerge, but while GitHub is still working on the checks, or on
+// whether the pull request can be merged, it waits and plans again. Any other
+// error ends the wait. If no checks are reported for a minute, there are none, as
+// for PlanMerge. waiting is called with what is waited for, at first
+// and when that changes. It only reads.
+func (s Service) WaitMerge(ctx context.Context, runID string, waiting func(why error)) (Merge, error) {
+	// It cuts short a plan that is still reading when the time is up. It is made
+	// for the first plan, so that it does not end before the wait does.
+	var bounded context.Context
+	cancel := context.CancelFunc(func() {})
+	defer func() { cancel() }()
+	return waitMerge(ctx, func() (Merge, error) {
+		if bounded == nil {
+			bounded, cancel = context.WithTimeout(ctx, CheckWait)
+		}
+		return s.PlanMerge(bounded, runID)
+	}, waiting)
+}
+
+func waitMerge(ctx context.Context, plan func() (Merge, error), waiting func(why error)) (Merge, error) {
+	start, said := time.Now(), ""
+	var last error // What was last waited for.
+	gaveUp := func() (Merge, error) {
+		return Merge{}, fmt.Errorf("gave up after waiting %s, and nothing was changed: %w", CheckWait, last)
+	}
+	for {
+		m, err := plan()
+		waited := time.Since(start)
+		var unfinished *repo.UnfinishedError
+		switch {
+		case ctx.Err() != nil:
+			return Merge{}, fmt.Errorf("the wait was stopped, and nothing was changed: %w", ctx.Err())
+		case waited >= CheckWait && last != nil:
+			// The plan ended too late, whatever it found.
+			return gaveUp()
+		case err == nil && (m.Passed > 0 || waited >= noChecksWait):
+			return m, nil
+		case err == nil:
+			err = errNoChecksYet
+		case !errors.As(err, &unfinished):
+			return Merge{}, err
+		}
+		last = err
+		if why := err.Error(); why != said {
+			waiting(err)
+			said = why
+		}
+		select {
+		case <-ctx.Done(): // The next plan fails, and the wait ends.
+		case <-time.After(min(checkEvery, CheckWait-time.Since(start))):
+		}
+		// No plan is started once the time is up.
+		if ctx.Err() == nil && time.Since(start) >= CheckWait {
+			return gaveUp()
+		}
+	}
+}
+
 // ApplyMerge plans the merge again and, if digest is that of the plan, merges
 // the pull request, updates the checkout and removes what the plan holds.
 // Everything up to the comparison of the digests is read-only. Once the pull
@@ -226,7 +298,7 @@ func readMerge(ctx context.Context, local *repo.Repo, dir, name string, run deve
 	}
 	switch {
 	case m.Pull.Mergeable == nil:
-		return m, fmt.Errorf("GitHub is still working out whether pull request %s can be merged: try again shortly", m.Pull.URL)
+		return m, &repo.UnfinishedError{Err: fmt.Errorf("GitHub is still working out whether pull request %s can be merged: try again shortly", m.Pull.URL)}
 	case !*m.Pull.Mergeable:
 		return m, fmt.Errorf("GitHub says that pull request %s is not mergeable", m.Pull.URL)
 	}
