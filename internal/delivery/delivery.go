@@ -1,8 +1,7 @@
-// Package delivery holds the use cases of `agency develop`, so far cleanup,
-// publish and merge. A use case has a read-only Plan that returns data, and an
-// Apply that takes the digest of the approved plan and reads everything again.
-// The package prints nothing, asks nothing and takes no io.Writer: that is for
-// its caller.
+// Package delivery holds the use cases of `agency develop`. A use case that
+// needs approval has a read-only Plan that returns data, and an Apply that takes
+// the digest of the approved plan and reads everything again. The package prints
+// nothing, asks nothing and takes no io.Writer: that is for its caller.
 package delivery
 
 import (
@@ -30,6 +29,42 @@ type Service struct {
 	// PushURL is where the branch of the repository name is pushed. Nil means
 	// GitHub; for tests.
 	PushURL func(name string) string
+	// Agents builds the coder and the reviewer of a run, and PaidAgents its
+	// paid fallback. Nil means the real ones.
+	Agents     func(image, tokenEnv string) (develop.Coder, develop.Reviewer)       // For tests.
+	PaidAgents func(image, keyEnv string) (develop.PaidCoder, develop.PaidReviewer) // For tests.
+}
+
+// agents builds the coder and the reviewer of a run.
+func (s Service) agents(image, tokenEnv string) (develop.Coder, develop.Reviewer) {
+	if s.Agents != nil {
+		return s.Agents(image, tokenEnv)
+	}
+	return &develop.ClaudeCoder{Image: image, TokenEnv: tokenEnv}, develop.CodexReviewer{}
+}
+
+// paidAgents builds the paid fallback of a run.
+func (s Service) paidAgents(image, keyEnv string) (develop.PaidCoder, develop.PaidReviewer) {
+	if s.PaidAgents != nil {
+		return s.PaidAgents(image, keyEnv)
+	}
+	prices := &develop.Prices{}
+	return &develop.OpenRouterCoder{Image: image, KeyEnv: keyEnv, Prices: prices},
+		develop.OpenRouterReviewer{KeyEnv: keyEnv, Prices: prices}
+}
+
+// openJournal opens dir, which JournalPath named, for writing. The default one
+// is made, or looked at again, as a private directory; its resolved path is
+// returned.
+func (s Service) openJournal(dir string) (*journal.Files, string, error) {
+	if s.JournalDir == "" {
+		var err error
+		if dir, err = develop.StateDir("journal"); err != nil {
+			return nil, "", err
+		}
+	}
+	j, err := journal.Open(dir)
+	return j, dir, err
 }
 
 // JournalPath is the journal directory, absolute. It makes nothing.

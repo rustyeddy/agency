@@ -613,3 +613,59 @@ func TestNoResumeHintWithAnUnknownCost(t *testing.T) {
 		}
 	}
 }
+
+// The options reach the run, and the worktree is announced before the coder
+// starts, of a start and of a resume.
+func TestDevelopRunOptions(t *testing.T) {
+	r := newDevRig(t)
+	var agents [][2]string
+	fakes := newAgents // newDevRig restores it.
+	newAgents = func(image, tokenEnv string) (develop.Coder, develop.Reviewer) {
+		agents = append(agents, [2]string{image, tokenEnv})
+		return fakes(image, tokenEnv)
+	}
+	work := r.coder
+	digest := r.digest()
+	run := func(dir string, coderErr error, args ...string) (devReport, error) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		announced := false
+		r.coder = func(ctx context.Context, wt string) error {
+			announced = strings.HasPrefix(stderr.String(), "worktree "+dir+", journal "+filepath.Join(r.state, "agency", "journal")+";")
+			if coderErr != nil {
+				return coderErr
+			}
+			return work(ctx, wt)
+		}
+		err := execute(context.Background(), append(args, "--worktree", dir, "--coder-image", "an-image", "--claude-token-env", "A_TOKEN"), &stdout, &stderr)
+		if !announced {
+			t.Errorf("%s was not announced before the coder ran: %s", dir, stderr.String())
+		}
+		got := decodeReport(t, stdout.String())
+		if got.Worktree.Path != dir {
+			t.Errorf("the worktree is %s, not %s", got.Worktree.Path, dir)
+		}
+		return got, err
+	}
+
+	first, err := run(filepath.Join(t.TempDir(), "one"), errors.New("boom"),
+		"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approver", "Some One", "--approve", digest)
+	if err == nil || first.Outcome != "stopped" {
+		t.Fatalf("%s: %v", first.Outcome, err)
+	}
+	records := ""
+	for _, data := range fileBytes(t, filepath.Join(r.state, "agency", "journal")) {
+		records += data
+	}
+	if !strings.Contains(records, `"Some One"`) {
+		t.Error("the approver is not recorded")
+	}
+	second, err := run(filepath.Join(t.TempDir(), "two"), nil, "develop", "resume", first.RunID)
+	if err != nil || second.Outcome != "approved" {
+		t.Fatalf("%s: %v", second.Outcome, err)
+	}
+	want := [2]string{"an-image", "A_TOKEN"}
+	if !slices.Equal(agents, [][2]string{want, want}) {
+		t.Errorf("the agents were made with %q", agents)
+	}
+}

@@ -11,7 +11,6 @@ import (
 	"unicode"
 
 	"github.com/rustyeddy/agency/internal/develop"
-	"github.com/rustyeddy/agency/internal/target"
 )
 
 // terminal returns the operator's input, if both it and stdout are terminals. A
@@ -129,41 +128,22 @@ func (f *developFlags) runID(ctx context.Context, args []string, stdout, stderr 
 	if len(args) == 1 && !strings.ContainsFunc(text, unicode.IsSpace) {
 		return text, nil
 	}
-	m, err := target.LoadMap()
+	found, err := f.service().RunsOf(text)
 	if err != nil {
 		return "", err
 	}
-	ref, err := m.Parse(text)
-	if err != nil {
-		return "", err
-	}
-	if ref.Kind == target.PR {
-		return "", fmt.Errorf("%q is a pull request: name a run by its issue or its ID", text)
-	}
-	dir, j, err := f.service().ExistingJournal()
-	if err != nil {
-		return "", err
-	}
-	all, err := develop.Runs(j)
-	if err != nil {
-		return "", err
+	for _, r := range found.Unreadable {
+		fmt.Fprintf(stderr, "passed over run %s, which cannot be read: %v\n", r.ID, r.Err)
 	}
 	var ids []string
 	var outcomes []develop.Outcome
-	for _, id := range all {
-		r, err := develop.Load(j, id)
-		if err != nil {
-			fmt.Fprintf(stderr, "passed over run %s, which cannot be read: %v\n", id, err)
-			continue
-		}
-		if strings.EqualFold(r.Plan.Repo, ref.Repo.GitHub) && r.Plan.Issue == ref.Number {
-			ids, outcomes = append(ids, id), append(outcomes, r.Outcome)
-		}
+	for _, r := range found.Runs {
+		ids, outcomes = append(ids, r.ID), append(outcomes, r.Report.Outcome)
 	}
-	of := fmt.Sprintf("%s issue #%d", ref.Repo.GitHub, ref.Number)
+	of := fmt.Sprintf("%s issue #%d", found.Repo, found.Issue)
 	switch len(ids) {
 	case 0:
-		return "", fmt.Errorf("no run of %s in the journal %s", of, dir)
+		return "", fmt.Errorf("no run of %s in the journal %s", of, found.Journal)
 	case 1:
 		fmt.Fprintf(stderr, "run %s\n", ids[0])
 		return ids[0], nil
