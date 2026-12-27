@@ -1,0 +1,348 @@
+package delivery
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/rustyeddy/agency/internal/develop"
+	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/internal/target"
+)
+
+// Paid asks for the paid fallback of a run.
+type Paid struct {
+	MaxUSD float64 // The dollar cap; zero means the one a resumed run has.
+	KeyEnv string  // The name of the variable holding the OpenRouter key.
+}
+
+// RunOptions are those of a start and of a resume.
+type RunOptions struct {
+	MaxCalls    int           // Zero means the default, or as recorded.
+	Timeout     time.Duration // As MaxCalls.
+	CoderImage  string
+	TokenEnv    string // The name of the variable holding a Claude token.
+	WorktreeDir string // Empty means a new name in the state directory.
+	Paid        *Paid  // Nil means no paid fallback.
+	// Begun, if not nil, is called once, when all checks have passed and
+	// just before the work starts.
+	Begun func(Begun)
+}
+
+// Begun is where a run that starts keeps its work.
+type Begun struct {
+	Worktree, Journal string
+	MaxUSD            float64 // The cap of the paid fallback; zero without one.
+}
+
+// StartRequest is a start as the operator asks for it.
+type StartRequest struct {
+	Target     string // As target.Map.Parse takes it.
+	PlanFile   string
+	CheckImage string // Empty means the map's container.
+	HostChecks bool
+	RunOptions
+}
+
+// Start is what would be started.
+type Start struct {
+	Target       target.Target
+	Plan         develop.Plan
+	BaseBranch   string
+	Checks       [][]string
+	ChecksFrom   string // The file that names the checks.
+	Format       [][]string
+	CheckOptions develop.CheckOptions
+	MaxCalls     int // The defaults filled in, as Timeout.
+	Timeout      time.Duration
+	MaxUSD       float64 // The cap of the paid fallback; zero without one.
+}
+
+// ErrNoCap is that of a paid fallback without a dollar cap.
+var ErrNoCap = errors.New("the paid fallback has no dollar cap")
+
+// ErrNoKey is that of a paid fallback whose key variable gives nothing.
+var ErrNoKey = errors.New("the variable named for the key is empty or not set")
+
+// KeyError is that of a key that develop.CheckKey refused.
+type KeyError struct {
+	Err error
+}
+
+func (e *KeyError) Error() string { return fmt.Sprintf("paid fallback: %v", e.Err) }
+
+func (e *KeyError) Unwrap() error { return e.Err }
+
+// NoTrustError is that of checks on the host that were asked for, where the map
+// does not trust them for the repository.
+type NoTrustError struct {
+	Repo string
+}
+
+func (e *NoTrustError) Error() string {
+	return fmt.Sprintf("checks on the host were asked for, and the repository map does not trust them for %s", e.Repo)
+}
+
+// NoCheckPlaceError is that of a start where nothing says where the checks run.
+type NoCheckPlaceError struct {
+	Repo string
+}
+
+func (e *NoCheckPlaceError) Error() string {
+	return fmt.Sprintf("nothing says where the checks of %s run", e.Repo)
+}
+
+// ApprovalError is that of an approval that develop.Verify refused. It is an
+// ErrNotApproved.
+type ApprovalError struct {
+	Err error
+}
+
+func (e *ApprovalError) Error() string { return e.Err.Error() }
+
+func (e *ApprovalError) Unwrap() error { return e.Err }
+
+// Is reports whether target is ErrNotApproved.
+func (e *ApprovalError) Is(target error) bool { return target == ErrNotApproved }
+
+// PlanStart returns what a start would do. It only reads.
+func (s Service) PlanStart(ctx context.Context, req StartRequest) (Start, error) {
+	start, _, err := s.planStart(ctx, req)
+	return start, err
+}
+
+// ApplyStart plans the start again and, if digest is that of the plan, delivers
+// it. An error before the delivery comes with an empty report.
+func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, approver string) (develop.Report, error) {
+	var none develop.Report
+	start, local, err := s.planStart(ctx, req)
+	if err != nil {
+		return none, err
+	}
+	t, plan := start.Target, start.Plan
+
+	// The digest as given, never the plan's own: that is what was reviewed.
+	approval := develop.Approval{PlanDigest: digest, Approver: approver, ApprovedAt: time.Now().UTC()}
+	if err := develop.Verify(plan, approval); err != nil {
+		return none, &ApprovalError{Err: err}
+	}
+	dir, err := s.JournalPath()
+	if err != nil {
+		return none, err
+	}
+	if err := local.CheckJournal(dir); err != nil {
+		return none, err
+	}
+	worktree, err := newWorktreeDir(req.WorktreeDir, t.Shortcut, t.Number)
+	if err != nil {
+		return none, err
+	}
+	j, dir, err := s.openJournal(dir)
+	if err != nil {
+		return none, err
+	}
+	coder, reviewer := s.agents(req.CoderImage, req.TokenEnv)
+	opts := develop.DeliverOptions{
+		Dir: worktree, Checks: asChecks(start.Checks), Format: asChecks(start.Format), CheckOptions: start.CheckOptions, Journal: j,
+		MaxCalls: req.MaxCalls, Timeout: req.Timeout, MaxUSD: start.MaxUSD,
+	}
+	if req.Paid != nil {
+		opts.PaidCoder, opts.PaidReviewer = s.paidAgents(req.CoderImage, req.Paid.KeyEnv)
+	}
+	if req.Begun != nil {
+		req.Begun(Begun{Worktree: worktree, Journal: dir, MaxUSD: start.MaxUSD})
+	}
+	return develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, opts)
+}
+
+// Resume goes on with a run. An error before develop.Resume comes with an empty
+// report.
+func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (develop.Report, error) {
+	var none develop.Report
+	dir, ro, err := s.ExistingJournal()
+	if err != nil {
+		return none, err
+	}
+	run, err := develop.Load(ro, runID)
+	if err != nil {
+		return none, err
+	}
+	limit, err := paidCap(opts.Paid, run.MaxUSD)
+	if err != nil {
+		return none, err
+	}
+	m, err := target.LoadMap()
+	if err != nil {
+		return none, err
+	}
+	r, err := m.LookupGitHub(run.Plan.Repo)
+	if err != nil {
+		return none, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	t, err := target.Resolve(rctx, target.Ref{Repo: r, Number: run.Plan.Issue, Kind: target.Issue})
+	if err != nil {
+		return none, err
+	}
+	if run.HostChecks && !r.TrustHostChecks {
+		return none, fmt.Errorf("run %s runs its checks on the host, and the map no longer says trust_host_checks for %s", runID, r.GitHub)
+	}
+	local, err := repo.Open(rctx, t.Checkout)
+	if err != nil {
+		return none, err
+	}
+	if err := local.CheckJournal(dir); err != nil {
+		return none, err
+	}
+	worktree, err := newWorktreeDir(opts.WorktreeDir, r.Shortcut, t.Number)
+	if err != nil {
+		return none, err
+	}
+	j, dir, err := s.openJournal(dir)
+	if err != nil {
+		return none, err
+	}
+	coder, reviewer := s.agents(opts.CoderImage, opts.TokenEnv)
+	resume := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: opts.MaxCalls, Timeout: opts.Timeout}
+	if opts.Paid != nil {
+		resume.MaxUSD = opts.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
+		resume.PaidCoder, resume.PaidReviewer = s.paidAgents(opts.CoderImage, opts.Paid.KeyEnv)
+	}
+	if opts.Begun != nil {
+		opts.Begun(Begun{Worktree: worktree, Journal: dir, MaxUSD: limit})
+	}
+	return develop.Resume(ctx, t.Checkout, runID, coder, reviewer, resume)
+}
+
+// planStart is PlanStart, which also returns the opened checkout.
+func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.Repo, error) {
+	var none Start
+	limit, err := paidCap(req.Paid, 0)
+	if err != nil {
+		return none, nil, err
+	}
+	m, err := target.LoadMap()
+	if err != nil {
+		return none, nil, err
+	}
+	ref, err := m.Parse(req.Target)
+	if err != nil {
+		return none, nil, err
+	}
+	options, err := checkOptions(ref.Repo, req.CheckImage, req.HostChecks)
+	if err != nil {
+		return none, nil, err
+	}
+	body, err := develop.ReadPlan(req.PlanFile)
+	if err != nil {
+		return none, nil, err
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	t, err := target.Resolve(rctx, ref)
+	if err != nil {
+		return none, nil, err
+	}
+	if t.Kind != target.Issue {
+		return none, nil, fmt.Errorf("%s is a pull request: develop takes an open issue", t.URL)
+	}
+	local, err := repo.Open(rctx, t.Checkout)
+	if err != nil {
+		return none, nil, err
+	}
+	branch, base, err := local.DefaultTip(rctx, t.GitHub)
+	if err != nil {
+		return none, nil, err
+	}
+	commands, source, err := local.ChecksAt(rctx, base, branch)
+	if err != nil {
+		return none, nil, err
+	}
+	formats, err := local.FormatAt(rctx, base, branch)
+	if err != nil {
+		return none, nil, err
+	}
+	plan := develop.Plan{Repo: t.GitHub, Issue: t.Number, Base: base, Body: body}
+	calls, timeout := req.MaxCalls, req.Timeout
+	if calls == 0 {
+		calls = develop.DefaultMaxCalls
+	}
+	if timeout == 0 {
+		timeout = develop.DefaultTimeout
+	}
+	return Start{Target: t, Plan: plan, BaseBranch: branch, Checks: commands, ChecksFrom: source, Format: formats,
+		CheckOptions: options, MaxCalls: calls, Timeout: timeout, MaxUSD: limit}, local, nil
+}
+
+// paidCap checks the paid fallback; recorded is the cap a resumed run already
+// has. It returns the run's cap, or zero without the fallback, in which case no
+// key is read.
+func paidCap(p *Paid, recorded float64) (float64, error) {
+	if p == nil {
+		return 0, nil
+	}
+	limit := p.MaxUSD
+	if limit == 0 {
+		limit = recorded
+	}
+	if !(limit > 0) {
+		return 0, ErrNoCap
+	}
+	// The name is not echoed: a key given in its place must not be printed.
+	if p.KeyEnv == "" || os.Getenv(p.KeyEnv) == "" {
+		return 0, ErrNoKey
+	}
+	if err := develop.CheckKey(os.Getenv(p.KeyEnv)); err != nil {
+		return 0, &KeyError{Err: err}
+	}
+	return limit, nil
+}
+
+// newWorktreeDir is dir, or, if that is empty, a new name in the state
+// directory, whose parent is made.
+func newWorktreeDir(dir, shortcut string, issue int) (string, error) {
+	if dir != "" {
+		return filepath.Abs(dir)
+	}
+	parent, err := develop.StateDir("worktrees")
+	if err != nil {
+		return "", err
+	}
+	b := make([]byte, 4)
+	_, _ = rand.Read(b) // It never fails.
+	return filepath.Join(parent, fmt.Sprintf("%s-%d-%s", shortcut, issue, hex.EncodeToString(b))), nil
+}
+
+// checkOptions says where the checks of r run. Trust alone never selects the
+// host.
+func checkOptions(r target.Repo, image string, host bool) (develop.CheckOptions, error) {
+	if host {
+		if !r.TrustHostChecks {
+			return develop.CheckOptions{}, &NoTrustError{Repo: r.GitHub}
+		}
+		return develop.CheckOptions{Host: true}, nil
+	}
+	if image == "" {
+		image = r.Container
+	}
+	if image == "" {
+		return develop.CheckOptions{}, &NoCheckPlaceError{Repo: r.GitHub}
+	}
+	return develop.CheckOptions{Image: image}, nil
+}
+
+// asChecks is the commands as develop runs them; nil if there are none.
+func asChecks(commands [][]string) []develop.Check {
+	var out []develop.Check
+	for _, argv := range commands {
+		out = append(out, develop.Check{Argv: argv})
+	}
+	return out
+}

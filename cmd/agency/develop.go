@@ -3,17 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
-	"os"
 	"os/user"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -23,23 +18,17 @@ import (
 
 	"github.com/rustyeddy/agency/internal/delivery"
 	"github.com/rustyeddy/agency/internal/develop"
-	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
-	"github.com/rustyeddy/agency/internal/target"
 )
 
-// newAgents builds the coder and the reviewer of a run. A variable for tests.
-var newAgents = func(image, tokenEnv string) (develop.Coder, develop.Reviewer) {
-	return &develop.ClaudeCoder{Image: image, TokenEnv: tokenEnv}, develop.CodexReviewer{}
-}
+// newAgents builds the coder and the reviewer of a run; nil means the real ones.
+// A variable for tests.
+var newAgents func(image, tokenEnv string) (develop.Coder, develop.Reviewer)
 
-// newPaidAgents builds the paid fallback of a run. A variable for tests.
-var newPaidAgents = func(image, keyEnv string) (develop.PaidCoder, develop.PaidReviewer) {
-	prices := &develop.Prices{}
-	return &develop.OpenRouterCoder{Image: image, KeyEnv: keyEnv, Prices: prices},
-		develop.OpenRouterReviewer{KeyEnv: keyEnv, Prices: prices}
-}
+// newPaidAgents builds the paid fallback of a run; nil means the real one. A
+// variable for tests.
+var newPaidAgents func(image, keyEnv string) (develop.PaidCoder, develop.PaidReviewer)
 
 const defaultKeyEnv = "OPENROUTER_API_KEY"
 
@@ -134,15 +123,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil || id == "" {
 				return err
 			}
-			dir, _, err := f.service().ExistingJournal()
-			if err != nil {
-				return err
-			}
-			j, _, err := f.openJournal(dir)
-			if err != nil {
-				return err
-			}
-			report, err := develop.Abandon(j, id)
+			report, err := f.service().Abandon(id)
 			if err != nil {
 				return err
 			}
@@ -159,11 +140,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil || id == "" {
 				return err
 			}
-			_, j, err := f.service().ExistingJournal()
-			if err != nil {
-				return err
-			}
-			report, err := develop.Load(j, id)
+			report, err := f.service().Show(id)
 			if err != nil {
 				return err
 			}
@@ -184,21 +161,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 
 // service is the service on the journal of the flags.
 func (f *developFlags) service() delivery.Service {
-	return delivery.Service{JournalDir: f.journalDir, PushURL: pushURL}
-}
-
-// openJournal opens dir, which JournalPath named, for writing. The default one
-// is made, or looked at again, as a private directory; its resolved path is
-// returned.
-func (f *developFlags) openJournal(dir string) (*journal.Files, string, error) {
-	if f.journalDir == "" {
-		var err error
-		if dir, err = develop.StateDir("journal"); err != nil {
-			return nil, "", err
-		}
-	}
-	j, err := journal.Open(dir)
-	return j, dir, err
+	return delivery.Service{JournalDir: f.journalDir, PushURL: pushURL, Agents: newAgents, PaidAgents: newPaidAgents}
 }
 
 func (f *developFlags) checkLimits() error {
@@ -213,34 +176,58 @@ func (f *developFlags) given(cmd *cobra.Command) {
 	f.maxUSDSet, f.keyEnvSet = cmd.Flags().Changed("max-usd"), cmd.Flags().Changed("openrouter-key-env")
 }
 
-// checkPaid checks the paid fallback's flags; recorded is the cap a resumed run
-// already has. It returns the run's cap, or zero without the fallback, in which
-// case no key is read.
-func (f *developFlags) checkPaid(recorded float64) (float64, error) {
+// paid is the paid fallback that the flags ask for, nil without one. It checks
+// what needs only the flags.
+func (f *developFlags) paid() (*delivery.Paid, error) {
 	if !f.paidFallback {
 		if f.maxUSDSet || f.keyEnvSet {
-			return 0, errors.New("--max-usd and --openrouter-key-env need --paid-fallback")
+			return nil, errors.New("--max-usd and --openrouter-key-env need --paid-fallback")
 		}
-		return 0, nil
+		return nil, nil
 	}
-	limit := recorded
+	p := &delivery.Paid{KeyEnv: f.keyEnv}
 	if f.maxUSDSet {
 		if !(f.maxUSD > 0) || math.IsInf(f.maxUSD, 0) {
-			return 0, errors.New("--max-usd must be a positive number")
+			return nil, errors.New("--max-usd must be a positive number")
 		}
-		limit = f.maxUSD
+		p.MaxUSD = f.maxUSD
 	}
-	if limit <= 0 {
-		return 0, errors.New("--paid-fallback needs --max-usd")
+	return p, nil
+}
+
+// runOptions are those of the flags; what begins is announced on stderr.
+func (f *developFlags) runOptions(paid *delivery.Paid, stderr io.Writer) delivery.RunOptions {
+	return delivery.RunOptions{
+		MaxCalls: f.maxCalls, Timeout: f.timeout, CoderImage: f.coderImage, TokenEnv: f.tokenEnv,
+		WorktreeDir: f.worktreeDir, Paid: paid,
+		Begun: func(b delivery.Begun) { announce(stderr, b.Worktree, b.Journal, b.MaxUSD) },
 	}
-	// The name is not echoed: a key given in its place must not be printed.
-	if f.keyEnv == "" || os.Getenv(f.keyEnv) == "" {
-		return 0, errors.New("--paid-fallback: the variable named by --openrouter-key-env is empty or not set")
+}
+
+// runError says, for the command, what an error of a start or a resume means.
+// Errors that need nothing said of a flag are unchanged.
+func runError(err error) error {
+	var (
+		key      *delivery.KeyError
+		trust    *delivery.NoTrustError
+		place    *delivery.NoCheckPlaceError
+		approval *delivery.ApprovalError
+	)
+	switch {
+	case errors.Is(err, delivery.ErrNoCap):
+		return errors.New("--paid-fallback needs --max-usd")
+	case errors.Is(err, delivery.ErrNoKey):
+		return errors.New("--paid-fallback: the variable named by --openrouter-key-env is empty or not set")
+	case errors.As(err, &key):
+		return fmt.Errorf("--paid-fallback: %w", key.Err)
+	case errors.As(err, &trust):
+		return fmt.Errorf("--host-checks: the repository map does not say trust_host_checks for %s", trust.Repo)
+	case errors.As(err, &place):
+		return fmt.Errorf("say where the checks of %s run: --check-image IMAGE, \"container\" in the repository map, or --host-checks (needs trust_host_checks)", place.Repo)
+	case errors.As(err, &approval):
+		return fmt.Errorf("%w; if the plan or the base changed, review it again without --approve", approval.Err)
 	}
-	if err := develop.CheckKey(os.Getenv(f.keyEnv)); err != nil {
-		return 0, fmt.Errorf("--paid-fallback: %w", err)
-	}
-	return limit, nil
+	return err
 }
 
 // paidNote says what the paid fallback of a run is; limit is zero without one.
@@ -253,21 +240,6 @@ func paidNote(limit float64) string {
 		limit, math.Round(limit*110*1e4)/1e6)
 }
 
-// newWorktreeDir is --worktree, or a new name in the state directory, whose
-// parent is made.
-func (f *developFlags) newWorktreeDir(shortcut string, issue int) (string, error) {
-	if f.worktreeDir != "" {
-		return filepath.Abs(f.worktreeDir)
-	}
-	parent, err := develop.StateDir("worktrees")
-	if err != nil {
-		return "", err
-	}
-	b := make([]byte, 4)
-	_, _ = rand.Read(b) // It never fails.
-	return filepath.Join(parent, fmt.Sprintf("%s-%d-%s", shortcut, issue, hex.EncodeToString(b))), nil
-}
-
 func (f *developFlags) start(ctx context.Context, text string, approved bool, stdout, stderr io.Writer) error {
 	if err := f.checkLimits(); err != nil {
 		return err
@@ -275,63 +247,19 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 	if f.hostChecks && f.checkImage != "" {
 		return errors.New("--check-image and --host-checks are exclusive")
 	}
-	limit, err := f.checkPaid(0)
+	paid, err := f.paid()
 	if err != nil {
 		return err
 	}
-	m, err := target.LoadMap()
-	if err != nil {
-		return err
-	}
-	ref, err := m.Parse(text)
-	if err != nil {
-		return err
-	}
-	options, err := checkOptions(ref.Repo, f.checkImage, f.hostChecks)
-	if err != nil {
-		return err
-	}
-	body, err := develop.ReadPlan(f.planFile)
-	if err != nil {
-		return err
-	}
-
-	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-	defer cancel()
-	t, err := target.Resolve(rctx, ref)
-	if err != nil {
-		return err
-	}
-	if t.Kind != target.Issue {
-		return fmt.Errorf("%s is a pull request: develop takes an open issue", t.URL)
-	}
-	local, err := repo.Open(rctx, t.Checkout)
-	if err != nil {
-		return err
-	}
-	branch, base, err := local.DefaultTip(rctx, t.GitHub)
-	if err != nil {
-		return err
-	}
-	commands, source, err := local.ChecksAt(rctx, base, branch)
-	if err != nil {
-		return err
-	}
-	formats, err := local.FormatAt(rctx, base, branch)
-	if err != nil {
-		return err
-	}
-	plan := develop.Plan{Repo: t.GitHub, Issue: t.Number, Base: base, Body: body}
-	calls, timeout := f.maxCalls, f.timeout
-	if calls == 0 {
-		calls = develop.DefaultMaxCalls
-	}
-	if timeout == 0 {
-		timeout = develop.DefaultTimeout
-	}
+	req := delivery.StartRequest{Target: text, PlanFile: f.planFile, CheckImage: f.checkImage, HostChecks: f.hostChecks,
+		RunOptions: f.runOptions(paid, stderr)}
 
 	if !approved {
-		return preview(stdout, t, plan, branch, commands, source, formats, options, calls, timeout, limit, f.shown)
+		start, err := f.service().PlanStart(ctx, req)
+		if err != nil {
+			return runError(err)
+		}
+		return preview(stdout, start, f.shown)
 	}
 
 	approver := f.approver
@@ -342,98 +270,25 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 		}
 		approver = u.Username
 	}
-	// The digest as given, never the plan's own: that is what was reviewed.
-	approval := develop.Approval{PlanDigest: f.approve, Approver: approver, ApprovedAt: time.Now().UTC()}
-	if err := develop.Verify(plan, approval); err != nil {
-		return fmt.Errorf("%w; if the plan or the base changed, review it again without --approve", err)
-	}
-	dir, err := f.service().JournalPath()
-	if err != nil {
-		return err
-	}
-	if err := local.CheckJournal(dir); err != nil {
-		return err
-	}
-	worktree, err := f.newWorktreeDir(t.Shortcut, t.Number)
-	if err != nil {
-		return err
-	}
-	j, dir, err := f.openJournal(dir)
-	if err != nil {
-		return err
-	}
-	coder, reviewer := newAgents(f.coderImage, f.tokenEnv)
-	opts := develop.DeliverOptions{
-		Dir: worktree, Checks: asChecks(commands), Format: asChecks(formats), CheckOptions: options, Journal: j,
-		MaxCalls: f.maxCalls, Timeout: f.timeout, MaxUSD: limit,
-	}
-	if f.paidFallback {
-		opts.PaidCoder, opts.PaidReviewer = newPaidAgents(f.coderImage, f.keyEnv)
-	}
-	announce(stderr, worktree, dir, limit)
-	report, err := develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, opts)
-	err = printReport(stdout, report, err)
-	f.hintResume(stderr, report, err)
-	return err
+	report, err := f.service().ApplyStart(ctx, req, f.approve, approver)
+	return f.ran(stdout, stderr, report, err)
 }
 
 func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr io.Writer) error {
 	if err := f.checkLimits(); err != nil {
 		return err
 	}
-	dir, ro, err := f.service().ExistingJournal()
+	paid, err := f.paid()
 	if err != nil {
 		return err
 	}
-	run, err := develop.Load(ro, runID)
-	if err != nil {
-		return err
-	}
-	limit, err := f.checkPaid(run.MaxUSD)
-	if err != nil {
-		return err
-	}
-	m, err := target.LoadMap()
-	if err != nil {
-		return err
-	}
-	r, err := m.LookupGitHub(run.Plan.Repo)
-	if err != nil {
-		return err
-	}
-	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-	defer cancel()
-	t, err := target.Resolve(rctx, target.Ref{Repo: r, Number: run.Plan.Issue, Kind: target.Issue})
-	if err != nil {
-		return err
-	}
-	if run.HostChecks && !r.TrustHostChecks {
-		return fmt.Errorf("run %s runs its checks on the host, and the map no longer says trust_host_checks for %s", runID, r.GitHub)
-	}
-	local, err := repo.Open(rctx, t.Checkout)
-	if err != nil {
-		return err
-	}
-	if err := local.CheckJournal(dir); err != nil {
-		return err
-	}
-	worktree, err := f.newWorktreeDir(r.Shortcut, t.Number)
-	if err != nil {
-		return err
-	}
-	j, dir, err := f.openJournal(dir)
-	if err != nil {
-		return err
-	}
-	coder, reviewer := newAgents(f.coderImage, f.tokenEnv)
-	opts := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: f.maxCalls, Timeout: f.timeout}
-	if f.paidFallback {
-		opts.MaxUSD = f.maxUSD // Zero, if not given, keeps the recorded cap.
-		opts.PaidCoder, opts.PaidReviewer = newPaidAgents(f.coderImage, f.keyEnv)
-	}
-	announce(stderr, worktree, dir, limit)
-	report, err := develop.Resume(ctx, t.Checkout, runID, coder, reviewer, opts)
-	err = printReport(stdout, report, err)
+	report, err := f.service().Resume(ctx, runID, f.runOptions(paid, stderr))
+	return f.ran(stdout, stderr, report, err)
+}
+
+// ran says how a start or a resume ended.
+func (f *developFlags) ran(stdout, stderr io.Writer, report develop.Report, err error) error {
+	err = printReport(stdout, report, runError(err))
 	f.hintResume(stderr, report, err)
 	return err
 }
@@ -491,82 +346,47 @@ type unreadable struct {
 }
 
 func (f *developFlags) list(stdout io.Writer) error {
-	_, j, err := f.service().ExistingJournal()
-	// No journal where it is by default just means that nothing has run.
-	if f.journalDir == "" && errors.Is(err, fs.ErrNotExist) {
-		return printJSON(stdout, []any{})
-	}
-	if err != nil {
-		return err
-	}
-	ids, err := develop.Runs(j)
+	runs, err := f.service().Runs()
 	if err != nil {
 		return err
 	}
 	out := []any{}
-	for _, id := range ids {
-		r, err := develop.Load(j, id)
-		if err != nil {
-			out = append(out, unreadable{id, err.Error()})
+	for _, run := range runs {
+		if run.Err != nil {
+			out = append(out, unreadable{run.ID, run.Err.Error()})
 			continue
 		}
+		r := run.Report
 		last := r.Sessions[len(r.Sessions)-1]
-		out = append(out, listed{id, r.Plan.Repo, r.Plan.Issue, r.Outcome, r.Reason, last.Path, last.Exists})
+		out = append(out, listed{run.ID, r.Plan.Repo, r.Plan.Issue, r.Outcome, r.Reason, last.Path, last.Exists})
 	}
 	return printJSON(stdout, out)
 }
 
-// checkOptions says where the checks of r run. Trust alone never selects the
-// host.
-func checkOptions(r target.Repo, image string, host bool) (develop.CheckOptions, error) {
-	if host {
-		if !r.TrustHostChecks {
-			return develop.CheckOptions{}, fmt.Errorf("--host-checks: the repository map does not say trust_host_checks for %s", r.GitHub)
-		}
-		return develop.CheckOptions{Host: true}, nil
-	}
-	if image == "" {
-		image = r.Container
-	}
-	if image == "" {
-		return develop.CheckOptions{}, fmt.Errorf("say where the checks of %s run: --check-image IMAGE, \"container\" in the repository map, or --host-checks (needs trust_host_checks)", r.GitHub)
-	}
-	return develop.CheckOptions{Image: image}, nil
-}
-
-// asChecks is the commands as develop runs them; nil if there are none.
-func asChecks(commands [][]string) []develop.Check {
-	var out []develop.Check
-	for _, argv := range commands {
-		out = append(out, develop.Check{Argv: argv})
-	}
-	return out
-}
-
 // preview prints what an approval would be of. The plan is prefixed line by
 // line, so that nothing in it can pass for the text around it.
-func preview(w io.Writer, t target.Target, plan develop.Plan, branch string, checks [][]string, source string,
-	formats [][]string, options develop.CheckOptions, calls int, timeout time.Duration, limit float64, shown *string) error {
+func preview(w io.Writer, start delivery.Start, shown *string) error {
+	t, plan := start.Target, start.Plan
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %s\nIssue:      #%d %q\n            %s\n", plan.Repo, plan.Issue, t.Title, t.URL)
-	fmt.Fprintf(&b, "Base:       %s at %s\n", branch, plan.Base)
-	fmt.Fprintf(&b, "Checks (from %s at the base):\n", source)
-	for _, argv := range checks {
+	fmt.Fprintf(&b, "Base:       %s at %s\n", start.BaseBranch, plan.Base)
+	fmt.Fprintf(&b, "Checks (from %s at the base):\n", start.ChecksFrom)
+	for _, argv := range start.Checks {
 		fmt.Fprintf(&b, "  %q\n", strings.Join(argv, " "))
 	}
-	if len(formats) > 0 {
+	if len(start.Format) > 0 {
 		fmt.Fprintf(&b, "Format (from %s at the base, before each commit):\n", repo.SettingsFile)
-		for _, argv := range formats {
+		for _, argv := range start.Format {
 			fmt.Fprintf(&b, "  %q\n", strings.Join(argv, " "))
 		}
 	}
-	if options.Host {
+	if start.CheckOptions.Host {
 		b.WriteString("Checks run: on this host, with NO isolation\n")
 	} else {
-		fmt.Fprintf(&b, "Checks run: in Podman, image %q, no network\n", options.Image)
+		fmt.Fprintf(&b, "Checks run: in Podman, image %q, no network\n", start.CheckOptions.Image)
 	}
-	fmt.Fprintf(&b, "Limits:     %d model calls, %s\n", calls, timeout)
-	fmt.Fprintf(&b, "Paid:       %s\n\n----- plan -----\n", paidNote(limit))
+	fmt.Fprintf(&b, "Limits:     %d model calls, %s\n", start.MaxCalls, start.Timeout)
+	fmt.Fprintf(&b, "Paid:       %s\n\n----- plan -----\n", paidNote(start.MaxUSD))
 	for _, line := range strings.Split(strings.TrimSuffix(plan.Body, "\n"), "\n") {
 		fmt.Fprintf(&b, "| %s\n", line)
 	}
