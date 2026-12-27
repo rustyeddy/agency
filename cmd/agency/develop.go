@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -29,8 +28,6 @@ import (
 	"github.com/rustyeddy/agency/internal/repo"
 	"github.com/rustyeddy/agency/internal/target"
 )
-
-var fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // newAgents builds the coder and the reviewer of a run. A variable for tests.
 var newAgents = func(image, tokenEnv string) (develop.Coder, develop.Reviewer) {

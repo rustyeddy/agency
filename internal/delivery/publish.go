@@ -67,7 +67,7 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 		return Published{}, ErrNotApproved
 	}
 	if pr := remote.Pull; pr != nil {
-		if err := Usable(pr, proposal); err != nil {
+		if err := usable(pr, proposal); err != nil {
 			return Published{}, err
 		}
 		if !remote.Branch {
@@ -78,7 +78,7 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 	// A context of its own, so that the reads' time cannot cut a write short.
 	wctx, wcancel := context.WithTimeout(ctx, publishTimeout)
 	defer wcancel()
-	now, err := BaseStill(wctx, local, t.GitHub, proposal.Base)
+	now, err := baseStill(wctx, local, t.GitHub, proposal.Base)
 	if err != nil {
 		return Published{}, err
 	}
@@ -124,7 +124,7 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	if err != nil {
 		return none, nil, err
 	}
-	baseBranch, err := BaseStill(rctx, local, t.GitHub, run.Plan.Base)
+	baseBranch, err := baseStill(rctx, local, t.GitHub, run.Plan.Base)
 	if err != nil {
 		return none, nil, err
 	}
@@ -168,11 +168,9 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	return Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings}, local, nil
 }
 
-// BaseStill returns the name of the default branch of the repository, and fails
+// baseStill returns the name of the default branch of the repository, and fails
 // unless it is still at base.
-//
-// It is exported only because merge, still in cmd/agency, calls it.
-func BaseStill(ctx context.Context, local *repo.Repo, name, base string) (string, error) {
+func baseStill(ctx context.Context, local *repo.Repo, name, base string) (string, error) {
 	branch, tip, err := local.DefaultTip(ctx, name)
 	// A moved default branch is said as such, whether or not it was fetched.
 	var stale *repo.OriginError
@@ -252,7 +250,7 @@ func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publ
 	if pr == nil || pr.Number != number || !repo.IsPullURL(pr.URL, name, number) {
 		return nil, "", fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", url)
 	}
-	if err := Usable(pr, p); err != nil {
+	if err := usable(pr, p); err != nil {
 		return nil, "", err
 	}
 	switch {
@@ -264,11 +262,9 @@ func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publ
 	return pr, how, nil
 }
 
-// Usable fails, naming the pull request's URL, unless pr can stand for the
+// usable fails, naming the pull request's URL, unless pr can stand for the
 // proposal p.
-//
-// It is exported only because merge, still in cmd/agency, calls it.
-func Usable(pr *repo.PullRequest, p publish.Proposal) error {
+func usable(pr *repo.PullRequest, p publish.Proposal) error {
 	first, _, _ := strings.Cut(pr.Body, "\n")
 	issueLine := fmt.Sprintf("Closes #%d", p.Issue)
 	var why string

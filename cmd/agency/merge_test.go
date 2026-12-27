@@ -385,3 +385,49 @@ func TestDevelopMergePullFails(t *testing.T) {
 	}
 	p.cleanedUp()
 }
+
+// The merge is done when the cleanup fails, and the error says both.
+func TestDevelopMergeCleanupFails(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	// The pull runs the operator's hooks, after the plan was made.
+	hook := filepath.Join(p.checkout, ".git", "hooks", "post-merge")
+	script := "#!/bin/sh\necho x > '" + filepath.Join(p.run.Worktree.Path, "new.txt") + "'\n"
+	if err := os.WriteFile(hook, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := p.merge("--approve", digest)
+	if err == nil {
+		t.Fatalf("no error\n%s", out)
+	}
+	for _, want := range []string{"pull request " + pullURL + " is merged, but the cleanup was not finished", "changes or untracked",
+		"finish with `agency develop cleanup " + p.run.RunID + "`"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error lacks %q: %v", want, err)
+		}
+	}
+	if !strings.Contains(out, "Merged:       #3") || !strings.Contains(out, "Checkout:     updated") || strings.Contains(out, "Removed:") {
+		t.Errorf("%s", out)
+	}
+	if p.git("rev-parse", "HEAD") != p.remoteMain() {
+		t.Error("the checkout was not updated")
+	}
+	p.stillThere()
+}
+
+func TestDevelopMergeOutputFails(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	var errOut strings.Builder
+	err := execute(context.Background(), []string{"develop", "merge", p.run.RunID, "--approve", digest}, failingWriter{}, &errOut)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	for _, want := range []string{"pull request " + pullURL + " is merged, but what was done could not be printed", "stdout is closed",
+		"`agency develop cleanup " + p.run.RunID + "` shows what is left"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error lacks %q: %v", want, err)
+		}
+	}
+	p.cleanedUp()
+}
