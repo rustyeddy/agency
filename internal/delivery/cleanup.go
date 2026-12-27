@@ -46,7 +46,7 @@ func (s Service) PlanCleanup(ctx context.Context, runID string) (Cleanup, error)
 	}
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	r, local, err := RunCheckout(rctx, run)
+	r, local, err := runCheckout(rctx, run)
 	if err != nil {
 		return Cleanup{}, err
 	}
@@ -54,7 +54,7 @@ func (s Service) PlanCleanup(ctx context.Context, runID string) (Cleanup, error)
 	if err != nil {
 		return Cleanup{}, err
 	}
-	plan, err := CleanupFor(ctx, local.Root, dir, run, defaultBranch, pr.Head.SHA, pr.Number)
+	plan, err := cleanupFor(ctx, local.Root, dir, run, defaultBranch, pr.Head.SHA, pr.Number)
 	if err != nil {
 		return Cleanup{}, err
 	}
@@ -76,12 +76,10 @@ func (s Service) ApplyCleanup(ctx context.Context, runID, digest string) (Cleanu
 	return plan, plan.Remove(ctx)
 }
 
-// CleanupFor plans the cleanup of run, whose pull request number has the head
+// cleanupFor plans the cleanup of run, whose pull request number has the head
 // commit head. It refuses one that would remove the journal in dir, with a
 // *JournalInsideError.
-//
-// It is exported only because merge, still in cmd/agency, calls it.
-func CleanupFor(ctx context.Context, checkout, dir string, run develop.Report, defaultBranch, head string, number int) (develop.Cleanup, error) {
+func cleanupFor(ctx context.Context, checkout, dir string, run develop.Report, defaultBranch, head string, number int) (develop.Cleanup, error) {
 	plan, err := develop.PlanCleanup(ctx, checkout, run, defaultBranch, head)
 	if err != nil {
 		return plan, fmt.Errorf("run %s cannot be cleaned up: %w", run.RunID, err)
