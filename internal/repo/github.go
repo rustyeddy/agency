@@ -1,14 +1,71 @@
 package repo
 
-// Reads of GitHub's API about branches, pull requests and checks.
+// Reads of GitHub's API about branches, pull requests, checks and issue
+// comments.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 )
+
+// IssueComment is one as GitHub has it.
+type IssueComment struct {
+	ID   int64  `json:"id"`
+	Body string `json:"body"`
+	User *struct {
+		Login string `json:"login"`
+	} `json:"user"` // Null if the account was deleted.
+	Association string    `json:"author_association"`
+	Updated     time.Time `json:"updated_at"`
+}
+
+// Trusted reports whether GitHub says that the author is the repository's owner,
+// a member of its organization or a collaborator.
+func (c IssueComment) Trusted() bool {
+	if c.User == nil || c.User.Login == "" {
+		return false
+	}
+	switch c.Association {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return true
+	}
+	return false
+}
+
+// IssueComments returns the comments of issue number, oldest first.
+func (r *Repo) IssueComments(ctx context.Context, name string, number int) ([]IssueComment, error) {
+	const perPage = 100
+	var all []IssueComment
+	for page := 1; ; page++ {
+		var got []*IssueComment
+		path := fmt.Sprintf("repos/%s/issues/%d/comments?per_page=%d&page=%d", name, number, perPage, page)
+		if err := r.ReadGitHub(ctx, path, &got); err != nil {
+			return nil, err
+		}
+		if got == nil { // "null".
+			return nil, errUnexpectedComments
+		}
+		for _, c := range got {
+			if c == nil || c.ID <= 0 {
+				return nil, errUnexpectedComments
+			}
+			all = append(all, *c)
+		}
+		if len(got) < perPage {
+			break
+		}
+	}
+	slices.SortFunc(all, func(a, b IssueComment) int { return cmp.Compare(a.ID, b.ID) })
+	return all, nil
+}
+
+var errUnexpectedComments = errors.New("GitHub returned an unexpected reply about the issue's comments")
 
 // PullRequest is one as GitHub has it.
 type PullRequest struct {

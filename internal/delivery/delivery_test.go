@@ -59,6 +59,7 @@ func newRig(t *testing.T) rig {
 	write(filepath.Join(bin, "gh"), `#!/bin/sh
 case "$4" in
 */matching-refs/*|*/pulls\?*) echo '[]' ;;
+*/issues/*/comments\?*) echo '[]' ;;
 */issues/*) echo '{"number":7,"state":"open","title":"Sum up","html_url":"https://github.com/acme/tiny/issues/7"}' ;;
 */git/ref/*) echo '{"ref":"refs/heads/main","object":{"sha":"`+git("rev-parse", "HEAD")+`"}}' ;;
 *) echo '{"default_branch":"main"}' ;;
@@ -158,6 +159,19 @@ func TestWithoutAJournal(t *testing.T) {
 	if _, err := r.Runs(); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a named journal: %v", err)
 	}
+}
+
+// The caller may have no flags, so the error names none.
+func TestStartWithoutAPlan(t *testing.T) {
+	r := newRig(t)
+	req := r.req
+	req.PlanFile = ""
+	_, err := r.PlanStart(context.Background(), req)
+	var none *delivery.NoPlanError
+	if !errors.As(err, &none) || none.URL != "https://github.com/acme/tiny/issues/7" || strings.Contains(err.Error(), "--") {
+		t.Errorf("%v", err)
+	}
+	r.nothingWritten(t)
 }
 
 func TestStartRefusals(t *testing.T) {

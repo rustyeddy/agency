@@ -44,7 +44,7 @@ type developFlags struct {
 	maxUSD                                        float64
 	keyEnv                                        string
 	// Whether the flags of the same names were given.
-	maxUSDSet, keyEnvSet bool
+	planSet, maxUSDSet, keyEnvSet bool
 	// Set while a preview is followed by a question: see approveOrAsk.
 	shown *string
 }
@@ -68,13 +68,16 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	group.PersistentFlags().StringVar(&f.journalDir, "journal", "", "journal directory (default agency/journal under $XDG_STATE_HOME or ~/.local/state)")
 
 	start := &cobra.Command{
-		Use:   "start TARGET --plan FILE",
+		Use:   "start TARGET [--plan FILE]",
 		Short: "Preview a plan for an issue and, once approved, implement it",
-		Long: "Without --approve, print what would be approved and its digest, and then, in a terminal,\n" +
+		Long: "The plan is that of --plan FILE or, without it, of the newest comment on the issue that\n" +
+			"starts with a \"## Plan\" line and is by an owner, member or collaborator of the repository;\n" +
+			"see docs/develop.md.\n" +
+			"Without --approve, print what would be approved and its digest, and then, in a terminal,\n" +
 			"ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing,\n" +
 			"implements exactly that. Without a yes or --approve, nothing is written. TARGET is as for\n" +
 			"`agency resolve`.",
-		Example: "  agency develop start example 72 --plan plan.md\n  agency develop start example 72 --plan plan.md --approve DIGEST",
+		Example: "  agency develop start example 72\n  agency develop start example 72 --approve DIGEST\n  agency develop start example 72 --plan plan.md",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			f.given(cmd)
@@ -83,12 +86,11 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			})
 		},
 	}
-	start.Flags().StringVar(&f.planFile, "plan", "", "file holding the plan (required)")
+	start.Flags().StringVar(&f.planFile, "plan", "", "file holding the plan (default: the newest comment on the issue that starts with a \"## Plan\" line)")
 	start.Flags().StringVar(&f.approve, "approve", "", "approve the plan with this digest and implement it")
 	start.Flags().StringVar(&f.approver, "approver", "", "who approves (default: your user name)")
 	start.Flags().StringVar(&f.checkImage, "check-image", "", "local container image for the checks (default: the map's container)")
 	start.Flags().BoolVar(&f.hostChecks, "host-checks", false, "run the checks on this host, with no isolation; needs trust_host_checks in the map")
-	_ = start.MarkFlagRequired("plan")
 
 	resume := &cobra.Command{
 		Use:   "resume {RUN_ID | SHORTCUT NUMBER}",
@@ -173,6 +175,7 @@ func (f *developFlags) checkLimits() error {
 
 // given notes which of the flags whose presence matters were given.
 func (f *developFlags) given(cmd *cobra.Command) {
+	f.planSet = cmd.Flags().Changed("plan")
 	f.maxUSDSet, f.keyEnvSet = cmd.Flags().Changed("max-usd"), cmd.Flags().Changed("openrouter-key-env")
 }
 
@@ -212,8 +215,11 @@ func runError(err error) error {
 		trust    *delivery.NoTrustError
 		place    *delivery.NoCheckPlaceError
 		approval *delivery.ApprovalError
+		noPlan   *delivery.NoPlanError
 	)
 	switch {
+	case errors.As(err, &noPlan):
+		return fmt.Errorf("%s has no plan: add a comment whose first line is %q, as an owner, member or collaborator of the repository, or pass --plan FILE", noPlan.URL, develop.PlanHeading)
 	case errors.Is(err, delivery.ErrNoCap):
 		return errors.New("--paid-fallback needs --max-usd")
 	case errors.Is(err, delivery.ErrNoKey):
@@ -243,6 +249,10 @@ func paidNote(limit float64) string {
 func (f *developFlags) start(ctx context.Context, text string, approved bool, stdout, stderr io.Writer) error {
 	if err := f.checkLimits(); err != nil {
 		return err
+	}
+	// An unset shell variable must not select the comment of the issue.
+	if f.planSet && f.planFile == "" {
+		return errors.New("--plan names no file")
 	}
 	if f.hostChecks && f.checkImage != "" {
 		return errors.New("--check-image and --host-checks are exclusive")
@@ -370,6 +380,9 @@ func preview(w io.Writer, start delivery.Start, shown *string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %s\nIssue:      #%d %q\n            %s\n", plan.Repo, plan.Issue, t.Title, t.URL)
 	fmt.Fprintf(&b, "Base:       %s at %s\n", start.BaseBranch, plan.Base)
+	if c := start.Comment; c != nil {
+		fmt.Fprintf(&b, "Plan:       comment by %q, last changed %s\n            %s\n", c.Author, c.Updated.UTC().Format("2006-01-02 15:04 UTC"), c.URL)
+	}
 	fmt.Fprintf(&b, "Checks (from %s at the base):\n", start.ChecksFrom)
 	for _, argv := range start.Checks {
 		fmt.Fprintf(&b, "  %q\n", strings.Join(argv, " "))
