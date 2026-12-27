@@ -149,14 +149,14 @@ func (f *developFlags) readMerge(ctx context.Context, local *repo.Repo, dir, nam
 				m.pull.URL, f.command("cleanup", run.RunID))
 		}
 	}
-	if m.branch, err = baseStill(ctx, local, name, m.base); err != nil {
+	if m.branch, err = delivery.BaseStill(ctx, local, name, m.base); err != nil {
 		return m, err
 	}
 	if m.pull == nil {
 		return m, fmt.Errorf("GitHub has no pull request for branch %s: publish the run first with `%s`", branch, f.command("publish", run.RunID))
 	}
 	proposal := publish.Proposal{Repo: name, Issue: run.Plan.Issue, BaseBranch: m.branch, Branch: branch, Commit: m.commit}
-	if err := usable(&m.pull.PullRequest, proposal); err != nil {
+	if err := delivery.Usable(&m.pull.PullRequest, proposal); err != nil {
 		return m, err
 	}
 	switch {

@@ -13,12 +13,8 @@ import (
 
 var fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-var (
-	// ErrNoOutcome is that of a run without an outcome.
-	ErrNoOutcome = errors.New("the run has no outcome, so it may still be running")
-	// ErrNotApproved is that of an Apply whose digest is not the plan's.
-	ErrNotApproved = errors.New("what would be done is not what was approved")
-)
+// ErrNoOutcome is that of a run without an outcome.
+var ErrNoOutcome = errors.New("the run has no outcome, so it may still be running")
 
 // JournalInsideError is that of a cleanup that would remove the journal.
 type JournalInsideError struct {

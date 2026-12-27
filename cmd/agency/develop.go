@@ -187,7 +187,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 
 // service is the service on the journal of the flags.
 func (f *developFlags) service() delivery.Service {
-	return delivery.Service{JournalDir: f.journalDir}
+	return delivery.Service{JournalDir: f.journalDir, PushURL: pushURL}
 }
 
 // openJournal opens dir, which JournalPath named, for writing. The default one

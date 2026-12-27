@@ -1,11 +1,12 @@
-// Package delivery holds the use cases of `agency develop`, so far cleanup. A
-// use case has a read-only Plan that returns data, and an Apply that takes the
-// digest of the approved plan and reads everything again. The package prints
-// nothing, asks nothing and takes no io.Writer: that is for its caller.
+// Package delivery holds the use cases of `agency develop`, so far cleanup and
+// publish. A use case has a read-only Plan that returns data, and an Apply that
+// takes the digest of the approved plan and reads everything again. The package
+// prints nothing, asks nothing and takes no io.Writer: that is for its caller.
 package delivery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
@@ -19,9 +20,15 @@ import (
 // readTimeout bounds the few git and gh reads of one run.
 const readTimeout = 30 * time.Second
 
+// ErrNotApproved is that of an Apply whose digest is not the plan's.
+var ErrNotApproved = errors.New("what would be done is not what was approved")
+
 // Service runs the use cases on the runs of one journal.
 type Service struct {
 	JournalDir string // Empty means the default one.
+	// PushURL is where the branch of the repository name is pushed. Nil means
+	// GitHub; for tests.
+	PushURL func(name string) string
 }
 
 // JournalPath is the journal directory, absolute. It makes nothing.

@@ -345,6 +345,9 @@ func TestDevelopPublishApprovedRefuses(t *testing.T) {
 			if strings.Contains(err.Error(), "cannot be used") && !strings.Contains(err.Error(), pullURL) {
 				t.Errorf("no URL: %v", err)
 			}
+			if strings.Contains(err.Error(), "may now have branch") {
+				t.Errorf("nothing was written: %v", err)
+			}
 			if got := p.refs(); got != before || len(p.posts()) != 0 {
 				t.Errorf("written: %d posts, refs:\n%s", len(p.posts()), got)
 			}
