@@ -77,7 +77,8 @@ This prints the issue, the base commit, for a plan from a comment its author,
 time and URL, the checks and where they run, the limits, the plan and a digest.
 Until you approve, it writes nothing. In a terminal it then asks
 `Start this run? [y/N]`. Without one, to approve and run it, give the same
-command with the digest:
+command with the digest. If you previewed a file, give the same `--plan FILE`
+when approving; without it the plan is taken from the issue.
 
 ```sh
 agency develop start example 72 --check-image localhost/checks --approve DIGEST
@@ -99,7 +100,8 @@ The target is written as for `agency resolve`. It must be an open issue.
 **Plan.** At most 64 KiB of UTF-8. Control characters other than newline and
 tab (a carriage return too) and Unicode format characters, such as bidirectional
 overrides and zero-width spaces, are refused, so that nothing you approve is
-hidden from you. This holds for a file and for a comment.
+hidden from you. This holds for a file, and for a comment's plan after it was
+[normalized](#the-plan-comment), so CRLF line endings are accepted in a comment.
 
 **Checks** come from the base commit, never your working tree: `checks` in
 `.agency.json`, or, if it names none, `make check` when the Makefile has a
@@ -168,6 +170,9 @@ Only the `## Plan` line is required. The `# ` line after it becomes the
 The coder sees the plan and the repository but not the issue, and has no shell,
 so the plan must stand alone. A plan on a public repository is public: it must
 hold nothing private.
+
+The skill [`skills/sdlc-planner`](../skills/sdlc-planner/SKILL.md) describes how
+an agent writes and posts such a plan.
 
 ## What is and is not isolated
 

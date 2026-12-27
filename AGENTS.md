@@ -14,7 +14,7 @@ Repository shortcuts (shortcut, GitHub repository, local checkout) live in the o
 
 The main agent coordinates code changes and delegates the coding and the review:
 
-1. **Brief:** the coordinator reads the issue and code, settles open design choices with the operator, and writes a precise brief. Subagents start with no context, so the brief must stand alone. A plan for `agency develop start` goes into a comment on the issue that starts with a `## Plan` line; the format is in [docs/develop.md, "The plan comment"](docs/develop.md#the-plan-comment).
+1. **Brief:** the coordinator reads the issue and code, settles open design choices with the operator, and writes a precise brief. Subagents start with no context, so the brief must stand alone. A plan for `agency develop start` goes into a comment on the issue that starts with a `## Plan` line; the format is in [docs/develop.md, "The plan comment"](docs/develop.md#the-plan-comment). [`skills/sdlc-planner/SKILL.md`](skills/sdlc-planner/SKILL.md) is the procedure for writing and posting it.
 2. **Code:** a Claude Sonnet subagent writes the code and tests. It does not commit, push, open pull requests or touch credentials.
 3. **Verify:** the coordinator reads the diff and runs the checks below before asking for a review.
 4. **Review:** a GPT Sol subagent, always a new one and never the coder, reviews the diff against the requirements. It is read-only and ends with `APPROVE` or `BLOCKED`, marking each finding as blocking or non-blocking.
