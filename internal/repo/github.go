@@ -216,8 +216,19 @@ type PullRecord struct {
 	Mergeable *bool `json:"mergeable"` // Null while GitHub is working it out.
 }
 
+// UnfinishedError is that of a read that found something GitHub is still working
+// on, such as a check that is not finished. A later read may find it done.
+type UnfinishedError struct {
+	Err error
+}
+
+func (e *UnfinishedError) Error() string { return e.Err.Error() }
+
+func (e *UnfinishedError) Unwrap() error { return e.Err }
+
 // PassedChecks returns how many checks GitHub reports of the commit sha, and
-// fails unless all of them passed.
+// fails unless all of them passed. The error is an *UnfinishedError only if none
+// of them failed.
 func (r *Repo) PassedChecks(ctx context.Context, name, sha string) (int, error) {
 	var runs struct {
 		Total *int `json:"total_count"`
@@ -234,10 +245,13 @@ func (r *Repo) PassedChecks(ctx context.Context, name, sha string) (int, error) 
 	if runs.Total == nil || runs.Runs == nil {
 		return 0, errors.New("GitHub returned an unexpected reply about the check runs")
 	}
+	var unfinished error // The first one.
 	for _, c := range runs.Runs {
 		switch {
 		case c.Status != "completed":
-			return 0, fmt.Errorf("check %q is not finished (its status is %q)", c.Name, c.Status)
+			if unfinished == nil {
+				unfinished = &UnfinishedError{fmt.Errorf("check %q is not finished (its status is %q)", c.Name, c.Status)}
+			}
 		case c.Conclusion != "success" && c.Conclusion != "neutral" && c.Conclusion != "skipped":
 			return 0, fmt.Errorf("check %q did not pass (its conclusion is %q)", c.Name, c.Conclusion)
 		}
@@ -247,6 +261,10 @@ func (r *Repo) PassedChecks(ctx context.Context, name, sha string) (int, error) 
 	}
 
 	statuses, err := r.passedStatuses(ctx, commit)
+	var pending *UnfinishedError
+	if unfinished != nil && (err == nil || errors.As(err, &pending)) {
+		return 0, unfinished
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -258,6 +276,7 @@ func (r *Repo) PassedChecks(ctx context.Context, name, sha string) (int, error) 
 // to name may be on a later page.
 func (r *Repo) passedStatuses(ctx context.Context, commit string) (int, error) {
 	seen := 0
+	var pending error // The first one.
 	for page := 1; ; page++ {
 		var status struct {
 			State    string `json:"state"`
@@ -278,12 +297,22 @@ func (r *Repo) passedStatuses(ctx context.Context, commit string) (int, error) {
 			return *status.Total, nil
 		}
 		for _, s := range status.Statuses {
-			if s.State != "success" {
-				return 0, fmt.Errorf("check %q did not pass (its state is %q)", s.Context, s.State)
+			if s.State == "success" {
+				continue
+			}
+			err := fmt.Errorf("check %q did not pass (its state is %q)", s.Context, s.State)
+			if s.State != "pending" {
+				return 0, err
+			}
+			if pending == nil {
+				pending = &UnfinishedError{err}
 			}
 		}
 		seen += len(status.Statuses)
 		if len(status.Statuses) == 0 || seen >= *status.Total {
+			if pending != nil {
+				return 0, pending
+			}
 			return 0, fmt.Errorf("the commit's combined status is %q, not success", status.State)
 		}
 	}
