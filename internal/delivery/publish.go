@@ -1,0 +1,336 @@
+package delivery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/rustyeddy/agency/internal/develop"
+	"github.com/rustyeddy/agency/internal/publish"
+	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/internal/target"
+)
+
+// publishTimeout bounds the writes of publish and the reads between them.
+const publishTimeout = 3 * time.Minute
+
+// Publication is what would be published of an approved run.
+type Publication struct {
+	Target   target.Target // The run's issue.
+	Proposal publish.Proposal
+	Remote   repo.OnRemote     // What GitHub has already.
+	Findings []develop.Finding // Of the approving review; no part of the proposal.
+}
+
+// Published is what ApplyPublish did.
+type Published struct {
+	Proposal publish.Proposal
+	Pull     *repo.PullRequest // As read back.
+	Pushed   bool              // False if GitHub had the branch already.
+	How      string            // How the pull request was come by, in words.
+}
+
+// UnfinishedPublishError is that of a publish that failed once its writes could
+// have begun.
+type UnfinishedPublishError struct {
+	Branch string
+	Err    error
+}
+
+func (e *UnfinishedPublishError) Error() string {
+	return fmt.Sprintf("%v\nGitHub may now have branch %s, and perhaps a pull request for it", e.Err, e.Branch)
+}
+
+func (e *UnfinishedPublishError) Unwrap() error { return e.Err }
+
+// PlanPublish returns what a publish of the run would do. It only reads.
+func (s Service) PlanPublish(ctx context.Context, runID string) (Publication, error) {
+	plan, _, err := s.planPublish(ctx, runID)
+	return plan, err
+}
+
+// ApplyPublish plans the publish again and, if digest is that of the proposal,
+// publishes it. Everything up to the comparison of the digests is read-only. An
+// error from the writes on is an *UnfinishedPublishError.
+func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Published, error) {
+	plan, local, err := s.planPublish(ctx, runID)
+	if err != nil {
+		return Published{}, err
+	}
+	t, proposal, remote := plan.Target, plan.Proposal, plan.Remote
+
+	// The digest as given, never only the proposal's: that is what was reviewed.
+	if digest != proposal.Digest() {
+		return Published{}, ErrNotApproved
+	}
+	if pr := remote.Pull; pr != nil {
+		if err := Usable(pr, proposal); err != nil {
+			return Published{}, err
+		}
+		if !remote.Branch {
+			return Published{}, fmt.Errorf("pull request %s cannot be used: GitHub does not have its branch %s", pr.URL, proposal.Branch)
+		}
+	}
+
+	// A context of its own, so that the reads' time cannot cut a write short.
+	wctx, wcancel := context.WithTimeout(ctx, publishTimeout)
+	defer wcancel()
+	now, err := BaseStill(wctx, local, t.GitHub, proposal.Base)
+	if err != nil {
+		return Published{}, err
+	}
+	if now != proposal.BaseBranch {
+		return Published{}, fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, proposal.BaseBranch)
+	}
+	pr, how, err := s.send(wctx, local, t.GitHub, proposal, remote)
+	if err != nil {
+		return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: err}
+	}
+	return Published{Proposal: proposal, Pull: pr, Pushed: !remote.Branch, How: how}, nil
+}
+
+// planPublish is PlanPublish, which also returns the opened checkout.
+func (s Service) planPublish(ctx context.Context, runID string) (Publication, *repo.Repo, error) {
+	var none Publication
+	_, j, err := s.ExistingJournal()
+	if err != nil {
+		return none, nil, err
+	}
+	run, err := develop.Load(j, runID)
+	if err != nil {
+		return none, nil, err
+	}
+	if run.Outcome != develop.OutcomeApproved {
+		return none, nil, fmt.Errorf("run %s is not approved (outcome %q): only an approved run can be published", runID, run.Outcome)
+	}
+	m, err := target.LoadMap()
+	if err != nil {
+		return none, nil, err
+	}
+	r, err := m.LookupGitHub(run.Plan.Repo)
+	if err != nil {
+		return none, nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	t, err := target.Resolve(rctx, target.Ref{Repo: r, Number: run.Plan.Issue, Kind: target.Issue})
+	if err != nil {
+		return none, nil, err
+	}
+	local, err := repo.Open(rctx, t.Checkout)
+	if err != nil {
+		return none, nil, err
+	}
+	baseBranch, err := BaseStill(rctx, local, t.GitHub, run.Plan.Base)
+	if err != nil {
+		return none, nil, err
+	}
+	required, _, err := local.ChecksAt(rctx, run.Plan.Base, baseBranch)
+	if err != nil {
+		return none, nil, err
+	}
+	if err := publish.Evidence(run, required); err != nil {
+		return none, nil, fmt.Errorf("run %s cannot be published: %w", runID, err)
+	}
+	branch := run.Worktree.Branch
+	if err := local.BranchIs(rctx, branch, run.Commit); err != nil {
+		return none, nil, err
+	}
+	line, err := local.Commits(rctx, run.Plan.Base, run.Commit)
+	if err != nil {
+		return none, nil, err
+	}
+	changed, err := local.ChangedFiles(rctx, run.Plan.Base, run.Commit)
+	if err != nil {
+		return none, nil, err
+	}
+	commits := make([]publish.Commit, len(line))
+	for i, c := range line {
+		commits[i] = publish.Commit(c)
+	}
+	files := make([]publish.File, len(changed))
+	for i, c := range changed {
+		files[i] = publish.File(c)
+	}
+	if err := scanCommits(rctx, local, run.Plan.Base, line); err != nil {
+		return none, nil, fmt.Errorf("run %s cannot be published: %w", runID, err)
+	}
+	remote, err := local.ReadRemote(rctx, t.GitHub, branch, run.Commit)
+	if err != nil {
+		return none, nil, err
+	}
+	proposal := publish.New(run, baseBranch, commits, files)
+	// Evidence has seen that the last round has an approving verdict.
+	findings := run.Rounds[len(run.Rounds)-1].Verdict.Findings
+	return Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings}, local, nil
+}
+
+// BaseStill returns the name of the default branch of the repository, and fails
+// unless it is still at base.
+//
+// It is exported only because merge, still in cmd/agency, calls it.
+func BaseStill(ctx context.Context, local *repo.Repo, name, base string) (string, error) {
+	branch, tip, err := local.DefaultTip(ctx, name)
+	// A moved default branch is said as such, whether or not it was fetched.
+	var stale *repo.OriginError
+	if errors.As(err, &stale) && stale.GitHubTip != base {
+		branch, tip, err = stale.Branch, stale.GitHubTip, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if tip != base {
+		return "", fmt.Errorf("the default branch %q has moved from %s to %q: the change was checked and reviewed on an older base and must be developed again on the new one",
+			branch, base, tip)
+	}
+	return branch, nil
+}
+
+// How send came by the pull request.
+const (
+	pullOpened = "opened"
+	pullReused = "reused"
+	// Another invocation may have made it.
+	pullFound = "found after the request to open it failed"
+)
+
+// send pushes the proposal's branch, unless remote has it, and opens its draft
+// pull request, unless remote has one. It returns the pull request as read back,
+// and how it came by it.
+func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote) (*repo.PullRequest, string, error) {
+	if !remote.Branch {
+		url := "https://github.com/" + name + ".git"
+		if s.PushURL != nil {
+			url = s.PushURL(name)
+		}
+		if err := local.Push(ctx, url, p.Commit, p.Branch); err != nil {
+			return nil, "", err
+		}
+	}
+	there, err := local.ReadBranch(ctx, name, p.Branch, p.Commit)
+	if err != nil {
+		return nil, "", err
+	}
+	if !there {
+		return nil, "", fmt.Errorf("GitHub does not show branch %s at %s", p.Branch, p.Commit)
+	}
+
+	number, how := 0, pullOpened
+	if remote.Pull != nil {
+		number, how = remote.Pull.Number, pullReused
+	} else {
+		var made repo.PullRequest
+		out, err := local.CreateDraft(ctx, name, p.BaseBranch, p.Branch, p.Title, p.Body)
+		if err == nil {
+			err = json.Unmarshal([]byte(out), &made)
+		}
+		if err == nil && made.Number <= 0 {
+			err = errors.New("GitHub returned an unexpected reply")
+		}
+		number = made.Number
+		if err != nil {
+			// A failed answer can follow a successful write: look, never retry.
+			found, findErr := local.ReadPull(ctx, name, p.Branch)
+			switch {
+			case findErr != nil:
+				return nil, "", fmt.Errorf("open the pull request: %w; then look for it: %w", err, findErr)
+			case found == nil:
+				return nil, "", fmt.Errorf("open the pull request: %w", err)
+			}
+			number, how = found.Number, pullFound
+		}
+	}
+
+	url := fmt.Sprintf("https://github.com/%s/pull/%d", name, number)
+	var pr *repo.PullRequest
+	if err := local.ReadGitHub(ctx, fmt.Sprintf("repos/%s/pulls/%d", name, number), &pr); err != nil {
+		return nil, "", fmt.Errorf("check pull request %s: %w", url, err)
+	}
+	if pr == nil || pr.Number != number || !repo.IsPullURL(pr.URL, name, number) {
+		return nil, "", fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", url)
+	}
+	if err := Usable(pr, p); err != nil {
+		return nil, "", err
+	}
+	switch {
+	case how != pullReused && !pr.Draft:
+		return nil, "", fmt.Errorf("pull request %s was %s, but is not a draft", url, how)
+	case how != pullReused && pr.Title != p.Title:
+		return nil, "", fmt.Errorf("pull request %s was %s, but its title is %q, not %q", url, how, pr.Title, p.Title)
+	}
+	return pr, how, nil
+}
+
+// Usable fails, naming the pull request's URL, unless pr can stand for the
+// proposal p.
+//
+// It is exported only because merge, still in cmd/agency, calls it.
+func Usable(pr *repo.PullRequest, p publish.Proposal) error {
+	first, _, _ := strings.Cut(pr.Body, "\n")
+	issueLine := fmt.Sprintf("Closes #%d", p.Issue)
+	var why string
+	switch {
+	case pr.State != "open":
+		why = fmt.Sprintf("its state is %q, not open", pr.State)
+	case pr.Base.Ref != p.BaseBranch:
+		why = fmt.Sprintf("its base is %q, not %q", pr.Base.Ref, p.BaseBranch)
+	case pr.Head.Ref != p.Branch:
+		why = fmt.Sprintf("its head is %q, not %q", pr.Head.Ref, p.Branch)
+	case pr.Head.SHA != p.Commit:
+		why = fmt.Sprintf("its head is at %q, not at %s", pr.Head.SHA, p.Commit)
+	case !pr.Head.In(p.Repo) || !pr.Base.In(p.Repo):
+		why = "its head or base is not in " + p.Repo
+	case strings.TrimSuffix(first, "\r") != issueLine:
+		why = fmt.Sprintf("the first line of its body is not %q", issueLine)
+	default:
+		return nil
+	}
+	return fmt.Errorf("pull request %s cannot be used: %s", pr.URL, why)
+}
+
+// maxShownProblems is how many problems of a scan the error lists.
+const maxShownProblems = 10
+
+// scanCommits searches what a push would send: each commit of line, oldest
+// first, against the one before it, the first against base. It fails if there is
+// a problem, or if a commit cannot be read.
+func scanCommits(ctx context.Context, local *repo.Repo, base string, line []repo.Commit) error {
+	scanned := make([]publish.Scanned, len(line))
+	parent := base
+	for i, c := range line {
+		changes, err := local.Changes(ctx, parent, c.SHA)
+		if err != nil {
+			return fmt.Errorf("scan the commits: %w", err)
+		}
+		message, err := local.Message(ctx, c.SHA)
+		if err != nil {
+			return fmt.Errorf("scan the commits: %w", err)
+		}
+		scanned[i] = publish.Scanned{SHA: c.SHA, Message: message}
+		for _, ch := range changes {
+			out := publish.Change{Status: ch.Status, Mode: ch.Mode, Path: ch.Path, Size: ch.Size, Binary: ch.Binary}
+			for _, l := range ch.Lines {
+				out.Lines = append(out.Lines, publish.Line(l))
+			}
+			scanned[i].Changes = append(scanned[i].Changes, out)
+		}
+		parent = c.SHA
+	}
+	problems := publish.Scan(scanned)
+	if len(problems) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "the scan of its commits found %d problem(s)", len(problems))
+	if len(problems) > maxShownProblems {
+		fmt.Fprintf(&b, ", the first %d of them", maxShownProblems)
+	}
+	b.WriteString(":")
+	for _, p := range problems[:min(len(problems), maxShownProblems)] {
+		fmt.Fprintf(&b, "\n  %.12s %q line %d: %s", p.Commit, p.Path, p.Line, p.What)
+	}
+	return errors.New(b.String())
+}
