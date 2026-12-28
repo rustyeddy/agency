@@ -1,5 +1,9 @@
 # Architecture
 
+This page describes the current implementation. For the planned public Go
+packages and deployment options, see [SDK architecture](sdk-architecture.md)
+and the [architecture decision records](adr/README.md).
+
 The `agency` command loads a JSON workflow configuration and runs ordered
 agent workflows. The transport collects configuration and request parameters,
 calls a transport-neutral service and formats the result.
