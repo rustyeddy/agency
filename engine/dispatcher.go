@@ -61,13 +61,17 @@ var (
 // Create one with [NewDispatcher].
 type Dispatcher struct {
 	capacity int
-	ready    chan struct{}
+	ready    chan struct{} // closed, never sent on
 
 	// mu guards the fields below and those of every dispatchTarget. It is
 	// never held while waiting or while calling a handler.
 	mu      sync.Mutex
 	targets map[string]*dispatchTarget
-	runCtx  context.Context // nil until Run
+	started bool // Run has been called
+
+	// done is the Done channel of Run's context. It is nil before Run, and
+	// stays nil if that context can never be cancelled.
+	done    <-chan struct{}
 	stopped bool
 }
 
@@ -77,8 +81,8 @@ type dispatchTarget struct {
 	// queue is sent to only with mu held, and is never closed.
 	queue chan Event
 
-	// space is closed to wake producers waiting on a full queue. It is nil
-	// when none are waiting.
+	// space is closed, never sent on, to wake all producers waiting on a full
+	// queue. It is nil when none are waiting.
 	space chan struct{}
 
 	accepted int // events enqueued
@@ -120,7 +124,7 @@ func (d *Dispatcher) Subscribe(target string, handler Handler) error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.runCtx != nil {
+	if d.started {
 		return fmt.Errorf("engine: subscribe target %q: dispatcher already run", target)
 	}
 	if _, ok := d.targets[target]; ok {
@@ -166,10 +170,10 @@ func (d *Dispatcher) admit(ctx context.Context, event Event) (space, stop <-chan
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.runCtx == nil {
+	if !d.started {
 		return nil, nil, ErrDispatcherNotRunning
 	}
-	if d.stopped || d.runCtx.Err() != nil {
+	if d.stopped || d.runDone() {
 		return nil, nil, ErrDispatcherStopped
 	}
 	t, ok := d.targets[event.Target]
@@ -188,7 +192,7 @@ func (d *Dispatcher) admit(ctx context.Context, event Event) (space, stop <-chan
 		queued := copyEvent(event)
 		// Copying a large payload takes time: either context may have been
 		// cancelled meanwhile.
-		if d.runCtx.Err() != nil {
+		if d.runDone() {
 			return nil, nil, ErrDispatcherStopped
 		}
 		if err := ctx.Err(); err != nil {
@@ -201,7 +205,18 @@ func (d *Dispatcher) admit(ctx context.Context, event Event) (space, stop <-chan
 	if t.space == nil {
 		t.space = make(chan struct{})
 	}
-	return t.space, d.runCtx.Done(), nil
+	return t.space, d.done, nil
+}
+
+// runDone reports whether Run's context has been cancelled. The dispatcher's mu
+// must be held.
+func (d *Dispatcher) runDone() bool {
+	select {
+	case <-d.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // Run delivers events until ctx is cancelled. It then stops accepting events,
@@ -214,11 +229,12 @@ func (d *Dispatcher) Run(ctx context.Context) (DispatchReport, error) {
 	var workers sync.WaitGroup
 
 	d.mu.Lock()
-	if d.runCtx != nil {
+	if d.started {
 		d.mu.Unlock()
 		return DispatchReport{}, errors.New("engine: dispatcher already run")
 	}
-	d.runCtx = ctx
+	done := ctx.Done()
+	d.started, d.done = true, done
 	for _, t := range d.targets {
 		workers.Go(func() { d.work(ctx, t) })
 	}
@@ -227,7 +243,7 @@ func (d *Dispatcher) Run(ctx context.Context) (DispatchReport, error) {
 	}
 	d.mu.Unlock()
 
-	<-ctx.Done()
+	<-done
 
 	d.mu.Lock()
 	d.stopped = true

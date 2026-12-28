@@ -490,6 +490,35 @@ func TestDispatcherRunWithCancelledContext(t *testing.T) {
 	}
 }
 
+// A context that can never be cancelled has a nil Done channel, which must not
+// be taken to mean that Run was never called. Run cannot return here, so its
+// goroutines last until the test binary exits.
+func TestDispatcherRunWithNoncancelableContext(t *testing.T) {
+	ctx := deadline(t)
+	d := newDispatcher(t, 1)
+	handled := make(chan string, 1)
+	subscribe(t, d, "a", func(_ context.Context, e engine.Event) error {
+		handled <- e.ID
+		return nil
+	})
+	go func() {
+		report, err := d.Run(context.Background())
+		t.Errorf("Run returned: %+v, %v", report, err)
+	}()
+	receive(t, ctx, d.Ready())
+
+	emit(t, ctx, d, message("1", "a"))
+	if id := receive(t, ctx, handled); id != "1" {
+		t.Errorf("handled %q", id)
+	}
+	if err := d.Subscribe("b", ignore); err == nil {
+		t.Error("late subscription accepted")
+	}
+	if _, err := d.Run(ctx); err == nil {
+		t.Error("concurrent Run accepted")
+	}
+}
+
 // observedContext announces the first Err check made after it is armed.
 type observedContext struct {
 	context.Context
