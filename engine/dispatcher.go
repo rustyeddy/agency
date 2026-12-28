@@ -131,6 +131,7 @@ func (d *Dispatcher) Subscribe(target string, handler Handler) error {
 }
 
 // Ready returns a channel that is closed once [Dispatcher.Run] accepts events.
+// It is never closed if the context given to Run is already cancelled.
 func (d *Dispatcher) Ready() <-chan struct{} {
 	return d.ready
 }
@@ -184,7 +185,16 @@ func (d *Dispatcher) admit(ctx context.Context, event Event) (space, stop <-chan
 
 	// Only admit sends, with mu held, so a send with room cannot block.
 	if len(t.queue) < cap(t.queue) {
-		t.queue <- copyEvent(event)
+		queued := copyEvent(event)
+		// Copying a large payload takes time: either context may have been
+		// cancelled meanwhile.
+		if d.runCtx.Err() != nil {
+			return nil, nil, ErrDispatcherStopped
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, fmt.Errorf("engine: emit to target %q: %w", event.Target, err)
+		}
+		t.queue <- queued
 		t.accepted++
 		return nil, nil, nil
 	}
@@ -212,7 +222,9 @@ func (d *Dispatcher) Run(ctx context.Context) (DispatchReport, error) {
 	for _, t := range d.targets {
 		workers.Go(func() { d.work(ctx, t) })
 	}
-	close(d.ready)
+	if ctx.Err() == nil {
+		close(d.ready)
+	}
 	d.mu.Unlock()
 
 	<-ctx.Done()
@@ -253,7 +265,11 @@ func (d *Dispatcher) work(ctx context.Context, t *dispatchTarget) {
 			// Read the ID first: the handler owns the event it is given.
 			id := event.ID
 			if err := t.handler(ctx, event); err != nil {
-				d.fail(ctx, t, DeliveryFailure{EventID: id, Err: err})
+				// Decide this as the handler returns, not once mu is held:
+				// shutdown during that wait must not discard the failure.
+				if ctx.Err() == nil {
+					d.fail(t, DeliveryFailure{EventID: id, Err: err})
+				}
 				// Either the target has failed or the dispatcher is stopping.
 				return
 			}
@@ -275,13 +291,10 @@ func (d *Dispatcher) claim(ctx context.Context, t *dispatchTarget) bool {
 	return true
 }
 
-// fail fails a target, unless the dispatcher is stopping.
-func (d *Dispatcher) fail(ctx context.Context, t *dispatchTarget, failure DeliveryFailure) {
+// fail fails a target and wakes its producers.
+func (d *Dispatcher) fail(t *dispatchTarget, failure DeliveryFailure) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if ctx.Err() != nil {
-		return
-	}
 	t.failure = &failure
 	t.wake()
 }

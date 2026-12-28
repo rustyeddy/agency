@@ -438,6 +438,137 @@ func TestDispatcherShutdown(t *testing.T) {
 	}
 }
 
+// cancelledAfterCheck passes its first Err check and reports cancellation from
+// then on, like a context cancelled while the payload is being copied.
+type cancelledAfterCheck struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *cancelledAfterCheck) Err() error {
+	if c.checks.Add(1) == 1 {
+		return nil
+	}
+	return context.Canceled
+}
+
+func TestDispatcherCancelledDuringAdmission(t *testing.T) {
+	ctx := deadline(t)
+	d := newDispatcher(t, 1)
+	handled := make(chan string, 2)
+	subscribe(t, d, "a", func(_ context.Context, e engine.Event) error {
+		handled <- e.ID
+		return nil
+	})
+	stop := runDispatcher(t, ctx, d)
+
+	err := d.Emit(&cancelledAfterCheck{Context: ctx}, message("cancelled", "a"))
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Emit: %v", err)
+	}
+	emit(t, ctx, d, message("next", "a"))
+	if id := receive(t, ctx, handled); id != "next" {
+		t.Errorf("handled %q", id)
+	}
+	if report := stop(); len(report.Undelivered) != 0 {
+		t.Errorf("undelivered = %v", report.Undelivered)
+	}
+}
+
+func TestDispatcherRunWithCancelledContext(t *testing.T) {
+	d := newDispatcher(t, 1)
+	subscribe(t, d, "a", ignore)
+	ctx, cancel := context.WithCancel(deadline(t))
+	cancel()
+	if _, err := d.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case <-d.Ready():
+		t.Error("ready although admission never opened")
+	default:
+	}
+}
+
+// observedContext announces the first Err check made after it is armed.
+type observedContext struct {
+	context.Context
+	armed   atomic.Bool
+	checked chan struct{}
+}
+
+func (c *observedContext) Err() error {
+	err := c.Context.Err()
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.checked)
+	}
+	return err
+}
+
+// heldContext blocks in Err, which Emit calls with the dispatcher's lock held.
+type heldContext struct {
+	context.Context
+	once          sync.Once
+	held, release chan struct{}
+}
+
+func (c *heldContext) Err() error {
+	c.once.Do(func() {
+		close(c.held)
+		<-c.release
+	})
+	return c.Context.Err()
+}
+
+func TestDispatcherKeepsFailureFromBeforeShutdown(t *testing.T) {
+	ctx := deadline(t)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	runCtx := &observedContext{Context: cancelCtx, checked: make(chan struct{})}
+
+	d := newDispatcher(t, 1)
+	boom := errors.New("boom")
+	g := newGate()
+	subscribe(t, d, "a", func(ctx context.Context, e engine.Event) error {
+		if err := g.handle(ctx, e); err != nil {
+			return err
+		}
+		return boom
+	})
+	subscribe(t, d, "b", ignore)
+
+	done := make(chan engine.DispatchReport, 1)
+	go func() {
+		report, err := d.Run(runCtx)
+		if err != nil {
+			t.Errorf("Run: %v", err)
+		}
+		done <- report
+	}()
+	receive(t, ctx, d.Ready())
+	emit(t, ctx, d, message("a1", "a"))
+	receive(t, ctx, g.started)
+
+	// Hold the lock with an emission to b while a's handler fails.
+	held := &heldContext{Context: ctx, held: make(chan struct{}), release: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- d.Emit(held, message("b1", "b")) }()
+	receive(t, ctx, held.held)
+	runCtx.armed.Store(true)
+	g.finish(t, ctx)
+	receive(t, ctx, runCtx.checked)
+	cancel()
+	close(held.release)
+
+	if err := receive(t, ctx, result); !errors.Is(err, engine.ErrDispatcherStopped) {
+		t.Errorf("Emit during shutdown: %v", err)
+	}
+	report := receive(t, ctx, done)
+	if failure := report.Failures["a"]; failure.EventID != "a1" || !errors.Is(failure.Err, boom) {
+		t.Errorf("failures = %+v", report.Failures)
+	}
+}
+
 func TestDispatcherConcurrentShutdown(t *testing.T) {
 	ctx := deadline(t)
 	d := newDispatcher(t, 2)
