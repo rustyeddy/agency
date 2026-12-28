@@ -9,6 +9,7 @@ examples and evolving implementation plans in the [design docs](../sdk-architect
 | [0001](0001-sdk-first.md) | Accepted | Build the CLI and daemon from the public Go SDK |
 | [0002](0002-event-processing.md) | Accepted | Separate event delivery, transition decisions and execution |
 | [0003](0003-durable-actions.md) | Accepted | Commit workflow decisions before executing actions |
+| [0004](0004-state-machine-api.md) | Proposed | Publish a state machine API with staged decisions |
 
 ## Recording a decision
 

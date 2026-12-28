@@ -155,6 +155,12 @@ deadline heap and a single wake-up timer for all targets.
 
 ## 4. State machine API
 
+The `machine`, `event` and `action` packages now implement this decision API,
+with the shared `Definition` and per-instance `Machine` split described in
+[ADR 0004](adr/0004-state-machine-api.md). The Go excerpts below are the
+original proposal and differ from the code. The event engine and runner remain
+proposals.
+
 The table is an ordered collection for display and inspection. Build an
 index by `(From, Event)` at registration. Transitions with the same key
 must have mutually exclusive guards.
