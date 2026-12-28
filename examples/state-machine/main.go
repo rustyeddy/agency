@@ -54,13 +54,15 @@ func run() error {
 		}
 		// Actions are only printed; nothing executes them.
 		for _, a := range d.Actions {
-			fmt.Printf("%s -> %s: %s\n", d.From, d.To, a.Type)
+			if _, err := fmt.Printf("%s -> %s: %s\n", d.From, d.To, a.Type); err != nil {
+				return err
+			}
 		}
 	}
 
 	s := m.Snapshot()
-	fmt.Printf("%s at revision %d\n", s.State, s.Revision)
-	return nil
+	_, err = fmt.Printf("%s at revision %d\n", s.State, s.Revision)
+	return err
 }
 
 func main() {

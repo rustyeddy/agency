@@ -304,6 +304,10 @@ func TestIndependentInstances(t *testing.T) {
 	commit(t, a, d)
 	checkSnapshot(t, a, engine.Snapshot[data]{State: "t", Data: initial(), Revision: 1})
 	checkSnapshot(t, b, engine.Snapshot[data]{State: "s", Data: initial()})
+
+	commit(t, b, decide(t, b, "go"))
+	checkSnapshot(t, b, engine.Snapshot[data]{State: "t", Data: initial(), Revision: 1})
+	checkSnapshot(t, a, engine.Snapshot[data]{State: "t", Data: initial(), Revision: 1})
 }
 
 func TestTableOwnership(t *testing.T) {
