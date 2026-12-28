@@ -153,19 +153,23 @@ func runCycle(ctx context.Context, events []engine.Event) ([]engine.Action, erro
 
 	deliverErr := deliver(ctx, dispatcher, handled, events)
 
+	// Run is always joined. It returns once the handler has, and the handler
+	// never blocks: it does no I/O and handled has room for its one result.
 	stop()
+	<-stopped
+
+	// If deliver gave up at the deadline, a handler error may still be waiting.
+	// The report omits an error returned after that deadline.
+	var handlerErr error
 	select {
-	case <-stopped:
-	case <-time.After(timeout):
-		// The handler may still be running, so the recorder is not read.
-		return nil, errors.Join(deliverErr, errors.New("dispatcher did not stop"))
+	case handlerErr = <-handled:
+	default:
 	}
 
-	// A handler error has already arrived through deliver; the report is
-	// checked so that nothing else goes unnoticed.
-	errs := []error{deliverErr, runErr}
-	if deliverErr == nil {
-		for name, f := range report.Failures {
+	errs := []error{deliverErr, handlerErr, runErr}
+	for name, f := range report.Failures {
+		// Add only a failure that did not already arrive through handled.
+		if !errors.Is(errors.Join(errs...), f.Err) {
 			errs = append(errs, fmt.Errorf("target %q failed on event %q: %w", name, f.EventID, f.Err))
 		}
 	}

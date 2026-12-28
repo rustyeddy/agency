@@ -28,7 +28,7 @@ func TestExternalModule(t *testing.T) {
 // TestGardenerExample runs the tests and the program of the Gardener example,
 // another nested module.
 func TestGardenerExample(t *testing.T) {
-	run := func(args ...string) string {
+	run := func(args ...string) (string, string) {
 		t.Helper()
 		cmd := exec.Command("go", args...)
 		cmd.Dir = "../examples/gardener"
@@ -39,13 +39,13 @@ func TestGardenerExample(t *testing.T) {
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("%s: %v\nstdout:\n%s\nstderr:\n%s", cmd, err, stdout.String(), stderr.String())
 		}
-		return stdout.String()
+		return stdout.String(), stderr.String()
 	}
 
 	run("test", "-race", "-count=1", "./...")
 
 	want := "normal cycle alerts: 0\nineffective cycle alerts: 1\n"
-	if got := run("run", "."); got != want {
-		t.Fatalf("go run . output = %q, want %q", got, want)
+	if got, stderr := run("run", "."); got != want {
+		t.Fatalf("go run . output = %q, want %q\nstderr:\n%s", got, want, stderr)
 	}
 }
