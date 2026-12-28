@@ -23,7 +23,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 
 | Package | Role |
 | --- | --- |
-| `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `develop` does not use the engine or the service. |
+| `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `develop` does not use the engine or the service. `plan TARGET` uses `internal/planner` to write a plan and `internal/delivery` to post it. |
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
 | `internal/service` | The application boundary for workflow use cases. `Open` builds the runtime, the tools, the journal and the engine from the configuration. It knows nothing about transports. |
 | `internal/transport` | HTTP handler over the service, and the HTTP server loop. Transports must not bypass the service. |
@@ -31,7 +31,8 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). It also holds the GitHub reads that `agency develop` uses. Its `Push` and `CreateDraft`, used only by an approved `agency develop publish`, and `MarkReady` and `MergePull`, used only by an approved `agency develop merge`, are the module's only writes to GitHub; `PullFastForward`, of the same command, is its only write to the checkout. None of them is a tool. |
 | `internal/target` | The operator's repository map (`~/.config/agency/repos.json`) and resolving `example 72` or a GitHub URL to one confirmed target. Read-only. |
 | `internal/develop` | From an approved plan to a reviewed commit in a git worktree, journaled and resumable. It reads the plan file. It deletes only a merged run's worktrees and branches, on request. Run by [`agency develop`](develop.md). |
-| `internal/delivery` | The use cases of `agency develop`; it returns data and typed errors, and the command does the asking and printing. |
+| `internal/delivery` | The use cases of `agency develop`, and the posting of a plan comment for `agency plan`; it returns data and typed errors, and the command does the asking and printing. |
+| `internal/planner` | Has a model write the development plan of an open issue, on the Claude Code subscription only, over a snapshot of the default branch. It writes only the journal and, on request, a new plan file. |
 | `internal/publish` | What publishing an approved run puts on GitHub: the evidence it needs, the scan, title, body and digest. No network, git or `gh`; sends nothing. Used by [`agency develop publish`](develop.md#publish). |
 | `internal/tool` | The command tool: executable resolution, environment, process handling and output limits. |
 | `internal/proc` | Running external programs: no shell, minimal environment, bounded output, process-group kill. Shared by command tools and the plan providers. |

@@ -36,7 +36,7 @@ const defaultKeyEnv = "OPENROUTER_API_KEY"
 // those that apply to it.
 type developFlags struct {
 	planFile, approve, approver, checkImage       string
-	planFrom                                      string // The file that plan posts.
+	planFrom                                      string // The file that `plan --from` posts.
 	coderImage, tokenEnv, worktreeDir, journalDir string
 	hostChecks                                    bool
 	maxCalls                                      int
@@ -58,12 +58,12 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "develop",
 		Short: "Take an approved plan for an issue to a reviewed commit on a new branch",
 		Long: "Have a model implement an approved plan in a new git worktree, run the repository's\n" +
-			"checks and have another model review the commit. `plan` posts a written plan on the\n" +
-			"issue. `start` and `resume` push and merge nothing. `publish` pushes an approved run's new\n" +
+			"checks and have another model review the commit. `agency plan` writes and posts plans.\n" +
+			"`start` and `resume` push and merge nothing. `publish` pushes an approved run's new\n" +
 			"branch and opens a draft pull request. `merge` merges it, updates the checkout and cleans\n" +
 			"up. `cleanup` removes a merged run's local worktrees and branches. Without --approve,\n" +
-			"`plan`, `start`, `publish`, `merge` and `cleanup` first show a preview; they act only\n" +
-			"after a yes in a terminal or with --approve. A run is named by its ID or by its issue, as\n" +
+			"`start`, `publish`, `merge` and `cleanup` first show a preview; they act only after a\n" +
+			"yes in a terminal or with --approve. A run is named by its ID or by its issue, as\n" +
 			"SHORTCUT NUMBER. See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
@@ -160,7 +160,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		RunE:  func(*cobra.Command, []string) error { return f.list(stdout) },
 	}
 
-	group.AddCommand(f.planCommand(stdout, stderr), start, resume, abandon, show, list, f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
+	group.AddCommand(start, resume, abandon, show, list, f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
 	return group
 }
 

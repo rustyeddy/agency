@@ -24,6 +24,7 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
+| `internal/planner/` | Has a model write the development plan of an issue, for `agency plan`; it posts nothing. |
 | `internal/develop/` | Takes an approved plan to a reviewed commit on a new branch: coder, commit, checks and review in a git worktree. Its progress is journaled, so an unfinished run can be resumed or abandoned. It never pushes or merges, and deletes only a merged run's worktrees and branches, on request. [`agency develop`](docs/develop.md) runs it. |
 | `internal/delivery/` | The use cases of `agency develop`; it returns data and typed errors, and the command does the asking and printing. |
 | `internal/publish/` | What publishing an approved run puts on GitHub: the evidence it needs, the scan, title, body and digest. It sends nothing itself; `agency develop publish` does, once approved, through `internal/repo`. |
@@ -45,6 +46,8 @@ build/agency plan --workflow review
 build/agency run --workflow review --objective "Review the release notes" --journal /tmp/agency-journal
 build/agency serve --listen 127.0.0.1:8090
 build/agency resolve example 72   # needs a repository map, see below
+build/agency plan example 72      # have a model write the issue's plan: preview, then asks before posting it
+build/agency plan example 72 --from plan.md   # post a plan you wrote, after a preview and a yes
 build/agency develop start example 72 --check-image IMAGE   # plan from an issue comment: preview, then asks in a terminal; see docs/develop.md
 build/agency develop merge example 72     # merge a published run after a yes; read its pull request first
 build/agency develop cleanup example 72   # remove a merged run's worktrees and branches after a yes

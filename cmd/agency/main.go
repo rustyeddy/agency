@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustyeddy/agency/internal/planner"
 	"github.com/rustyeddy/agency/internal/service"
 	"github.com/rustyeddy/agency/internal/transport"
 	"github.com/rustyeddy/agency/internal/version"
@@ -94,11 +95,34 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		},
 	}
 
+	var planFile string
+	var post developFlags
 	plan := &cobra.Command{
-		Use:   "plan",
-		Short: "Print the ordered agents of a workflow",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "plan [SHORTCUT NUMBER | ISSUE_URL]",
+		Short: "Print a workflow's agents, or write or post the development plan of an issue",
+		Long: "Without an argument, print the ordered agents of a workflow.\n\n" +
+			"With an open issue of a mapped repository, have " + planner.Model + " write a standalone development\n" +
+			"plan for it, on the Claude Code subscription only. The plan is shown and, after a yes in the\n" +
+			"terminal, posted as a new \"## Plan\" comment on the issue. Without a yes, the plan is saved\n" +
+			"to a new private file in the journal directory, to edit, and its path is printed. With --file\n" +
+			"it is written to a new file instead, for `agency develop start --plan`, and nothing is posted.\n\n" +
+			"With --from FILE, post the plan of that file instead; no model is called. The file holds the\n" +
+			"plan without the \"## Plan\" line. Without --approve, print the comment, its digest and whether\n" +
+			"the repository is public, and then, in a terminal, ask. A yes there, or --approve DIGEST,\n" +
+			"which shows no preview and asks nothing, posts exactly that, with one attempt. No comment is\n" +
+			"edited or deleted. See docs/develop.md.",
+		Example: "  agency plan --workflow review\n  agency plan example 72\n  agency plan example 72 --file plan.md\n" +
+			"  agency plan example 72 --from plan.md\n  agency plan example 72 --from plan.md --approve DIGEST",
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return issuePlan(cmd, args, &post, planFile, journalDir, stdout, stderr)
+			}
+			for _, name := range []string{"file", "from", "approve", "journal"} {
+				if cmd.Flags().Changed(name) {
+					return fmt.Errorf("--%s needs an issue: agency plan SHORTCUT NUMBER", name)
+				}
+			}
 			app, err := open(cmd.Context(), false, false)
 			if err != nil {
 				return err
@@ -115,6 +139,10 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		},
 	}
 	plan.Flags().StringVar(&workflowID, "workflow", "review", "workflow ID")
+	plan.Flags().StringVar(&planFile, "file", "", "with an issue: write the plan to this new file instead of posting it")
+	plan.Flags().StringVar(&post.planFrom, "from", "", "with an issue: post the plan in this file; no model is called")
+	plan.Flags().StringVar(&post.approve, "approve", "", "with --from: post what the preview with this digest showed")
+	plan.Flags().StringVar(&journalDir, "journal", "", "with an issue: journal directory (default agency/plan-journal under $XDG_STATE_HOME or ~/.local/state)")
 
 	run := &cobra.Command{
 		Use:   "run",
