@@ -1,7 +1,8 @@
 # Workflow state machine
 
-Status: proposed design. The launcher scripts it mentions were removed in December
-2026, replaced by [`agency develop`](develop.md) (#33). This document defines what a workflow becomes: a
+Status: proposed design. See [SDK architecture](sdk-architecture.md),
+[event and state machine engines](event-state-engine.md) and
+[architecture decisions](adr/README.md). This document defines a
 durable, idempotent state machine over an external source of truth (GitHub
 first), with write-capable deterministic verbs, bounded model sub-runs, and
 authorization as explicit events. It supersedes the narrow "one bounded run"
@@ -19,14 +20,11 @@ Related: [architecture.md](architecture.md), [sdlc.md](sdlc.md),
 
 ## Why
 
-The SDLC launcher scripts (`launcher/`) already implement an implicit state
-machine: `sdlc_develop.py` persists checkpoints and resumes by exact session;
-`sdlc_publish.py` gates every write behind a preview digest; `sdlc_cleanup.py`
-refuses inputs that changed since preview; `sdlc_launch.py` re-pins the PR head
-after review and discards the result on movement. That machinery is correct but
-hand-rolled per script and invisible to the engine. Formalizing it:
+[`agency develop`](develop.md) already checkpoints work, resumes runs and
+gates publishing and merging on approval. Those operations live in the Go
+development workflow. Moving common lifecycle behavior into the SDK:
 
-- removes duplicated checkpoint/pin/resume logic from every script,
+- lets other applications reuse checkpoint, verification and resume logic,
 - makes the lifecycle (issue → develop → review → respond → merge → cleanup)
   explicit, auditable, and resumable,
 - lets different agents and providers own different states of the same pipeline,
@@ -36,8 +34,8 @@ hand-rolled per script and invisible to the engine. Formalizing it:
 
 - **Workflow** — a durable state machine definition: states, events, and
   guarded transitions, plus the sub-runs and verbs each state may use.
-- **Instance** — one concrete run of a workflow, keyed by its target (for the
-  SDLC: repository + issue/PR number). One active instance per target.
+- **Instance** — one run with a stable ID used for event routing. The SDLC
+  also reserves a target key (repository + issue/PR number) while active.
 - **Target** — the external artifact the machine acts on (a GitHub repo's
   issue/PR, a website checkout, a trading system's API resource). The
   target's source of truth, reached through its adapter, is authoritative;
@@ -55,8 +53,9 @@ hand-rolled per script and invisible to the engine. Formalizing it:
 
 ## Core rules
 
-1. **Reconcile, do not own.** Every transition begins by re-reading the
-   target's actual state from the source of truth. If the world disagrees with
+1. **Reconcile before deciding.** The runner obtains a fresh observation from
+   the adapter before a target-dependent decision. Guards and callbacks use
+   that captured input without I/O. If the world disagrees with
    the machine's expectation (PR merged out-of-band, head moved, issue closed
    by hand), the machine transitions on the *world's* state and journals the
    divergence. The machine's stored state is a cache of the last verified
@@ -74,9 +73,9 @@ hand-rolled per script and invisible to the engine. Formalizing it:
    the exact SHA) recorded in the journal. Approvals are SHA-pinned; a
    superseded or dismissed approval does not satisfy a later transition. Never
    infer authority from issue text, a model verdict, or a green rollup.
-5. **One active instance per target.** A second start for the same target is
-   refused. Instances serialize their transitions; there is no concurrent
-   mutation of one target by two runs.
+5. **Serialize per instance.** The SDLC refuses a second active run for the
+   same target. Where multiple instances share a resource, the adapter must
+   enforce resource-level constraints and revalidate pins at execution.
 6. **Fail closed.** Any unverified input (missing commit, changed pin,
    oversized evidence, malformed model answer) stops the transition with an
    error state. The machine never "does its best"; it stops and reports what
@@ -192,7 +191,16 @@ unchanged.
 
 ## Persistence
 
-- **Journal (append-only, as today).** Every event, transition, verb call,
+- **Admission.** Persist accepted inputs before acknowledging them. Deduplicate
+  by instance and event ID. Each instance has one execution owner.
+- **Commit.** Following [ADR 0003](adr/0003-durable-actions.md), atomically
+  record the consumed event ID, definition version, next revision, state,
+  application data, timer changes and pending actions with stable IDs.
+  Reject a stale base revision. Only committed work can reach an executor.
+- **Completion.** Save result evidence and enqueue the corresponding event
+  atomically. Restore timers from absolute deadlines. Reconcile pending
+  actions by ID and external evidence; pause on ambiguous outcomes.
+- **Journal (append-only).** Every event, transition, verb call,
   pin, and model verdict is journaled with digests. The journal remains the
   evidence store; old journals must stay readable (the
   `internal/journal/testdata/old-engine` fixture rule).
@@ -203,10 +211,12 @@ unchanged.
 - **The target's source of truth is authoritative.** On resume, reconcile
   first: re-read the target and transition on what is actually true.
 
-## Configuration sketch
+## Definition and configuration
 
-Additive to the current JSON schema (strict decoding is preserved; unknown
-keys remain errors):
+Start with versioned Go transition tables and registered guards, callbacks
+and executors. Keep existing JSON for bounded agent runs. The following is
+a possible future description of the graph for inspection. It omits guards
+and cannot authorize execution. It is outside the current strict JSON schema.
 
 ```json
 {
@@ -227,46 +237,36 @@ keys remain errors):
 }
 ```
 
-(Detail level deliberately shown as a sketch; the exact schema is part of the
-implementation plan.)
+An embedded host registers definitions in process. A remote client selects
+an installed version by name. If the recorded version is unavailable on
+resume, pause until it is restored or an explicit migration is approved.
 
 ## Authorization and transport
 
 - Write verbs require the authorization events their guard names; the guard
   evaluation is deterministic code, not a model.
-- `agency serve` stays read-only and unauthenticated on loopback until a
-  separate authorization design exists for write-capable endpoints; write
-  verbs are CLI-gated first, HTTP later.
+- The SDK validates the principal, approval scope and current pins before
+  execution. A caller-supplied event name cannot establish identity or grant
+  authority. The CLI collects operator input; embedded hosts provide their
+  own approval interface.
+- `agency serve` stays dry-run only, unauthenticated and loopback by default.
+  Remote execution requires a separate authorization design.
 
-## Migration from the launcher
+## Migration from the current Go implementation
 
-The launcher scripts become the verb implementations and the reference
-behavior; almost no logic is wasted:
-
-| Launcher today                                                    | Becomes                                                                   |
-|-------------------------------------------------------------------|---------------------------------------------------------------------------|
-| `sdlc_launch.py` target resolution + review pinning               | reconcile + `in-review` guards                                            |
-| `sdlc_develop.py` checkpoints, file scope, checks, Podman or trusted host | `developing`/`candidate` transitions + `create_worktree`, resume pointers |
-| `sdlc_publish.py` preview/apply, diff digest, draft PR            | `commit_candidate`, `push_topic`, `open_pr`                               |
-| review prompt + `sdlc-reviewer`                                   | `in-review`/`revising` sub-runs                                           |
-| `gh-pr-merge.py`                                                  | `merge_pr` verb                                                           |
-| `sdlc_cleanup.py` / `sdlc_finalize.py`                            | `cleanup_worktrees` verb + `cleaned` guard                                |
-| (new)                                                             | `post_issue` verb + `proposed` state                                      |
-
-### Phases
-
-1. **Engine groundwork.** Event/transition types and instance snapshots in
-   `internal/workflow` (no engine dependency inversion); journal extensions
-   behind the existing interface; CLI `agency instance` read-only commands.
-2. **Read-only states first.** `proposed` (reconcile only) and `in-review`
-   (existing plan/review sub-runs), no verbs. Prove reconciliation and resume
-   against live targets with zero writes.
-3. **Write verbs behind preview/apply.** Implement verbs as typed tools with
-   pins; drive them from the CLI only. Keep the launcher scripts functional
-   in parallel.
-4. **Loop states.** `revising` with comment-response sub-runs and re-review
-   until approval.
-5. **Merge/cleanup + retire the duplicated launcher paths.**
+1. Build the public event, machine and runner packages. Exercise an embedded
+   document review with a fake executor, including pause, revision and resume.
+2. Wrap `internal/workflow` as a bounded agent executor. Keep its strict
+   configuration and existing journal readers. Test recovery offline before
+   introducing consequential writes.
+3. Use `internal/delivery` and `internal/develop` as the behavior reference.
+   Move observation and read-only review first. Keep existing runs resumable
+   through their original implementation until migration is verified.
+4. Adapt publication, merge and cleanup one operation at a time. Preserve
+   `internal/publish` evidence checks and the CLI's separate approvals.
+   Test a crash after each write and before recording its result.
+5. Expose supported operations through the shared SDK service. Verify CLI
+   compatibility and compare embedded and remote behavior using fake adapters.
 
 ## What must not change
 
@@ -275,6 +275,5 @@ behavior; almost no logic is wasted:
 - Preview-before-apply for every irreversible write; readback over retry.
 - Per-run model limits and the dry-run default.
 - Separation of authorization per phase (merge authority is never inferred).
-- The engine's package boundaries: state-machine types live in
-  `internal/workflow` and depend on nothing new; verbs and providers build on
-  it, not inside it.
+- The existing `internal/workflow` engine stays independent of providers
+  and transport. Public machine types remain usable without an agent runtime.
