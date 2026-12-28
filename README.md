@@ -21,6 +21,8 @@ Workflows can live in other repositories: pass their file with `--config`.
 | Path | Contents |
 | --- | --- |
 | `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. |
+| `engine/` | Public Go package: an in-process state machine with event and action types. It delivers no events and executes no actions. |
+| `examples/state-machine/` | A separate Go module that drives `engine` through a document review. |
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
