@@ -2,8 +2,8 @@
 // reads its settings and instruction files from the base commit (never from the
 // working tree), resolves the pull request being reviewed, and checks the
 // result when the run ends. Only PullFastForward writes to the checkout, and
-// only Push, CreateDraft, MarkReady and MergePull write to GitHub: they publish
-// and merge for the operator, and are not tools.
+// only Push, CreateDraft, MarkReady, MergePull and PostComment write to GitHub:
+// they publish, merge and post for the operator, and are not tools.
 //
 // All reads go through git objects at pinned commits, so they cannot leave the
 // repository (a symlink is a blob holding its target, never followed) and do
@@ -94,7 +94,8 @@ func (r *Repo) OnlyOrigin(ctx context.Context, want string) error {
 
 // GitHub runs gh, with the operator's login and the fixed environment every
 // other process gets, and returns its output. It is for reads: the only writes
-// made through it are those of CreateDraft, MarkReady and MergePull.
+// made through it are those of CreateDraft, MarkReady, MergePull and
+// PostComment.
 func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
 	gh, err := exec.LookPath("gh")
 	if err != nil {

@@ -67,6 +67,33 @@ func (r *Repo) IssueComments(ctx context.Context, name string, number int) ([]Is
 
 var errUnexpectedComments = errors.New("GitHub returned an unexpected reply about the issue's comments")
 
+// ReadComment returns the issue comment id of the repository name.
+func (r *Repo) ReadComment(ctx context.Context, name string, id int64) (IssueComment, error) {
+	var c *IssueComment
+	if err := r.ReadGitHub(ctx, fmt.Sprintf("repos/%s/issues/comments/%d", name, id), &c); err != nil {
+		return IssueComment{}, err
+	}
+	if c == nil || c.ID != id {
+		return IssueComment{}, errUnexpectedComments
+	}
+	return *c, nil
+}
+
+// Public reports whether the repository name is public. A reply that does not
+// say is an error, never taken as private.
+func (r *Repo) Public(ctx context.Context, name string) (bool, error) {
+	var meta struct {
+		Private *bool `json:"private"`
+	}
+	if err := r.ReadGitHub(ctx, "repos/"+name, &meta); err != nil {
+		return false, err
+	}
+	if meta.Private == nil {
+		return false, fmt.Errorf("GitHub did not say whether %s is private", name)
+	}
+	return !*meta.Private, nil
+}
+
 // PullRequest is one as GitHub has it.
 type PullRequest struct {
 	Number int      `json:"number"`

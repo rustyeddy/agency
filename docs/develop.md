@@ -3,8 +3,9 @@
 Takes a plan you approved for an open issue to a reviewed commit on a new
 branch: a model writes the code in a new git worktree, the repository's checks
 run, and another model reviews the commit, with at most two fix rounds.
-`start` and `resume` push nothing. Only two commands, which you run yourself,
+`start` and `resume` push nothing. Only three commands, which you run yourself,
 write to GitHub, each only after your [yes or `--approve`](#asking-and-naming-a-run):
+[`plan`](#the-plan-comment) posts a written plan as a comment on the issue,
 [`publish`](#publish) pushes the run's new branch and opens a draft pull request,
 and [`merge`](#merge) marks that pull request ready and merges it. **Nothing is
 merged except by `merge`, and nothing is deleted** except by it and
@@ -32,8 +33,8 @@ wrong results in normal use, could lose data or money, or weakens security.
 
 ## Asking, and naming a run
 
-**In a terminal**, `start`, `publish`, `merge` and `cleanup` without `--approve`
-show their preview and then ask for a yes. `y` or `yes` goes on; Enter or
+**In a terminal**, `plan`, `start`, `publish`, `merge` and `cleanup` without
+`--approve` show their preview and then ask for a yes. `y` or `yes` goes on; Enter or
 anything else does nothing. After a yes, everything is read and checked again
 against the digest of the preview you saw, so a plan, base or pull request that
 changed meanwhile is refused. Without a terminal (standard input or output
@@ -160,6 +161,31 @@ What must be covered.
 ```
 
 To post a file as the plan comment:
+
+```sh
+agency develop plan example 72 --from plan.md
+```
+
+The file must not contain the `## Plan` line: the command adds it. The file is
+checked as that of `start --plan`, and normalized as above. The preview shows the
+issue, whether the repository is **public**, the whole comment and a digest.
+**Without `--approve` or your yes it sends nothing.** In a terminal it then asks
+`Post this plan?`. Without one, give the digest the preview printed:
+
+```sh
+agency develop plan example 72 --from plan.md --approve DIGEST
+```
+
+If the repository, the issue number or the plan no longer has that digest,
+nothing is posted. **Every run that posts makes a new comment**, also if the same
+plan is already there; no comment is ever edited or deleted. A failed post is not
+retried: the comment may be on the issue all the same, so look there before you
+run the command again. After posting, the comment is read back, and its link and
+the `start` command are printed. If GitHub does not say that you are an owner,
+member or collaborator of the repository, the command fails and says that `start`
+will pass the comment over. No model is called, and nothing is written locally.
+
+`gh` alone does the same, without the checks and the preview:
 
 ```sh
 { printf '## Plan\n\n'; cat plan.md; } | gh issue comment 72 -R acme/example --body-file -

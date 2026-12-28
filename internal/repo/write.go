@@ -1,13 +1,14 @@
 package repo
 
-// Push, CreateDraft, MarkReady and MergePull are the only code of this module
-// that writes to GitHub, and PullFastForward the only code of this package that
-// writes to the checkout. They are for the operator's own commands: no model and
+// Push, CreateDraft, MarkReady, MergePull and PostComment are the only code of
+// this module that writes to GitHub, and PullFastForward the only code of this
+// package that writes to the checkout. They are for the operator's own commands: no model and
 // no tool a model can call may reach them.
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -134,6 +135,24 @@ func (r *Repo) MergePull(ctx context.Context, name string, number int, method, s
 	_, err := r.GitHub(ctx, "api", "--hostname", "github.com", fmt.Sprintf("repos/%s/pulls/%d/merge", name, number),
 		"--method", "PUT", "-f", "merge_method="+method, "-f", "sha="+sha)
 	return err
+}
+
+// PostComment adds a comment holding body to issue number of the repository
+// name, and returns its ID. It makes one attempt.
+func (r *Repo) PostComment(ctx context.Context, name string, number int, body string) (int64, error) {
+	// -f takes the text as it is, as in CreateDraft.
+	out, err := r.GitHub(ctx, "api", "--hostname", "github.com", fmt.Sprintf("repos/%s/issues/%d/comments", name, number),
+		"--method", "POST", "-f", "body="+body)
+	if err != nil {
+		return 0, err
+	}
+	var made struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(out), &made); err != nil || made.ID <= 0 {
+		return 0, errors.New("GitHub returned an unexpected reply to the new comment")
+	}
+	return made.ID, nil
 }
 
 // PullFastForward runs "git pull --ff-only origin <branch>" in the checkout. It
