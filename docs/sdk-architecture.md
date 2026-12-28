@@ -1,8 +1,9 @@
 # Agency SDK architecture
 
-**Design direction:** [ADR 0001](adr/0001-sdk-first.md). The package names
-and interfaces below are proposals. See [architecture](architecture.md) for
-what ships today and the [ADR index](adr/README.md) for accepted decisions.
+**Design direction:** [ADR 0001](adr/0001-sdk-first.md). Apart from the
+`engine` package, the package names and interfaces below are proposals. See
+[architecture](architecture.md) for what ships today and the
+[ADR index](adr/README.md) for decisions and their status.
 
 An application can run Agency inside its own process or connect to a daemon
 built from the same Go packages. The smallest embedding is a state machine
@@ -43,24 +44,33 @@ stays with its owner. Switching clients does not transfer state or execution.
 
 ## Public package boundaries
 
-Proposed imports are relative to `github.com/rustyeddy/agency`.
+Imports are relative to `github.com/rustyeddy/agency`.
+
+One package is implemented:
 
 | Package | Responsibility |
 | --- | --- |
-| `event` | Event envelopes, sources, subscriptions and ordered dispatch |
-| `machine` | Typed transition tables, guards and staged decisions; callable without a dispatcher |
-| `action`, `timer` | Action descriptions, executor registration and clock-driven deadlines |
-| `runner` | Instance lifecycle, commit, recovery and executor coordination |
+| `engine` | Typed transition tables, guards and staged decisions, with event envelopes and action descriptions; callable without a dispatcher ([ADR 0004](adr/0004-state-machine-api.md)) |
+
+The rest are future components and not part of the SDK yet. Their package
+boundaries and names remain open.
+
+| Future component | Responsibility |
+| --- | --- |
+| Event delivery | Sources, subscriptions and ordered dispatch |
+| Executors | Executor registration and execution of described actions |
+| Timers | Clock-driven deadlines |
+| Runner | Instance lifecycle, commit, recovery and executor coordination |
 | `store` | Commit and recovery contracts with interchangeable implementations |
 | `agency` (module root) | High-level construction and shared service types |
 | `client`, `server` | Remote service implementation and HTTP adapter |
 
-Keep message types independent of execution. The machine can import event
-and action value types; those packages must not import the machine. The
-runner composes these packages. The root package must not import the client
-or server. Model execution is an optional adapter. Keep implementation details
-private and ensure external callers can construct every required public type.
-Existing `internal/workflow` remains the bounded agent engine behind an adapter.
+Keep message types and decisions independent of execution: `engine` imports
+only the standard library, and the runner composes it with the other
+components. The root package must not import the client or server. Model
+execution is an optional adapter. Keep implementation details private and
+ensure external callers can construct every required public type. Existing
+`internal/workflow` remains the bounded agent engine behind an adapter.
 
 ## Shared management contract
 
@@ -106,8 +116,11 @@ abandon can undo an external write.
 
 ## Delivery and verification
 
-1. Exercise the [event and machine packages](event-state-engine.md) from an
-   external Go module with a fake clock, no network and no model provider.
+1. Exercise the [`engine` package](event-state-engine.md#4-state-machine-api),
+   which implements the state machine, event envelopes and action
+   descriptions, from an external Go module with no network and no model
+   provider: [`examples/state-machine`](../examples/state-machine/main.go).
+   Event delivery and timers, tested with a fake clock, are still to come.
 2. Add the [durable runner](workflow-state-machine.md#persistence). Test
    recovery before dispatch and after a write whose result was lost.
 3. Adapt bounded agent runs and existing CLI flows incrementally. Preserve
