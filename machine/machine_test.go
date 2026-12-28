@@ -178,20 +178,23 @@ func TestAmbiguous(t *testing.T) {
 		called = true
 		return nil, nil
 	}
-	m := define(t,
-		machine.Transition[data]{From: "a", Event: "go", Guard: always, To: "b", Callback: callback},
-		machine.Transition[data]{From: "a", Event: "go", To: "c", Callback: callback},
-	).New("a", initial())
+	// A nil guard also always matches, so it overlaps a matching guard.
+	for name, second := range map[string]machine.Guard[data]{"two guards": always, "nil guard": nil} {
+		m := define(t,
+			machine.Transition[data]{From: "a", Event: "go", Guard: always, To: "b", Callback: callback},
+			machine.Transition[data]{From: "a", Event: "go", Guard: second, To: "c", Callback: callback},
+		).New("a", initial())
 
-	d, err := m.Decide(event.Event{Type: "go"}, 0)
-	if !errors.Is(err, machine.ErrAmbiguous) {
-		t.Fatalf("Decide error = %v", err)
+		d, err := m.Decide(event.Event{Type: "go"}, 0)
+		if !errors.Is(err, machine.ErrAmbiguous) {
+			t.Fatalf("%s: Decide error = %v", name, err)
+		}
+		wantZero(t, d)
+		if called {
+			t.Fatalf("%s: a callback ran", name)
+		}
+		wantSnapshot(t, m, "a", initial(), 0)
 	}
-	wantZero(t, d)
-	if called {
-		t.Fatal("a callback ran")
-	}
-	wantSnapshot(t, m, "a", initial(), 0)
 }
 
 func TestStaleRevision(t *testing.T) {
