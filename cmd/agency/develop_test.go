@@ -88,6 +88,11 @@ case "$4" in
 	fi ;;
 */pulls\?*) exec cat pulls ;;
 */pulls/*) exec cat pull ;;
+*/issues/comments/*) exec cat comment ;;
+*/issues/*/comments)
+	record comment-post "$@"
+	[ -f fail-comment ] && { echo "boom comment" >&2; exit 1; }
+	exec cat posted ;;
 */pulls)
 	n=1
 	while [ -f "post.$n" ]; do n=$((n+1)); done
