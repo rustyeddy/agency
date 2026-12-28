@@ -100,57 +100,88 @@ raw traffic into higher-level protocol events before queueing.
 
 ## 3. Event engine API
 
+> **Implemented:** the [`engine`](../engine/dispatcher.go) package provides this
+> in-memory dispatcher. See [ADR 0005](adr/0005-event-dispatcher.md). It
+> delivers events and does not execute actions.
+
 ```go
-type Emit func(context.Context, Event) error
 type Handler func(context.Context, Event) error
+
+type DeliveryFailure struct {
+    EventID string
+    Err     error
+}
+
+type DispatchReport struct {
+    Failures    map[string]DeliveryFailure
+    Undelivered map[string]int
+}
+
+func NewDispatcher(queueCapacity int) (*Dispatcher, error)
+func (d *Dispatcher) Subscribe(target string, handler Handler) error
+func (d *Dispatcher) Ready() <-chan struct{}
+func (d *Dispatcher) Emit(ctx context.Context, event Event) error
+func (d *Dispatcher) Run(ctx context.Context) (DispatchReport, error)
+```
+
+A subscriber can be a plain handler or an adapter that invokes a machine and
+commits its decision. Register every handler, call `Run`, and emit once
+`Ready` is closed. A dispatcher is used once.
+
+- **Routing.** One handler per target, chosen by `Event.Target` alone.
+  Duplicate registrations and unknown targets are rejected, and there is no
+  default route. IDs are not deduplicated and payloads are not interpreted.
+- **Acceptance.** A successful `Emit` means the event was queued, not handled.
+  The queue holds `queueCapacity` waiting events per target, in addition to
+  the one being handled. A full queue waits for room, caller cancellation,
+  shutdown or target failure. `Event.Data` is copied on acceptance. In-memory
+  acceptance provides no crash recovery.
+- **Ordering.** One event at a time per target, in acceptance order. Different
+  targets run concurrently. A handler must not make a blocking `Emit` call on
+  its own dispatcher, since a full queue may depend on that handler returning.
+  Return follow-up work through actions.
+- **Errors.** A handler error stops delivery and admission for its target and
+  is reported with the event ID. There is no retry or resume. Other targets
+  continue. Handler panics are not recovered.
+- **Shutdown.** Cancelling the `Run` context closes admission and cancels
+  running handlers, which must cooperate. `Run` waits for them, then reports
+  the failures and the number of accepted events per target that no handler
+  was called for.
+
+Errors from `Emit` match `ErrUnknownTarget`, `ErrTargetFailed`,
+`ErrDispatcherNotRunning`, `ErrDispatcherStopped` or the caller's context
+error with `errors.Is`.
+
+### Internal structure
+
+A registry keyed by target holds each handler, a buffered channel and one
+worker goroutine. A mutex guards admission and lifecycle bookkeeping. It is
+never held while waiting or while calling application code.
+
+### Future work
+
+The following are proposals and are not implemented.
+
+- A shared ready queue served by a worker pool, in place of a worker per
+  target.
+- Removing subscriptions while running: stop new admissions and drain accepted
+  work before releasing the target.
+- Sources managed by the dispatcher, cancelled on shutdown. A source receives
+  only the function it needs to submit an event.
+- Pausing a failed target until the caller resolves it, then resuming.
+- Fan-out, through a separate API.
+
+```go
+// Proposed; not implemented.
+type Emit func(context.Context, Event) error
 
 type Source interface {
     Run(ctx context.Context, emit Emit) error
 }
-
-type Engine interface {
-    AddSource(Source) error
-    Subscribe(target string, handler Handler) error
-    Unsubscribe(target string) error
-    Emit(ctx context.Context, event Event) error
-    Run(ctx context.Context) error
-}
 ```
 
-A source receives only the function it needs to submit an event. A subscriber
-can be a plain handler or an adapter that invokes a machine and commits its
-decision. Go's `context.Context` controls cancellation and deadlines. The
-machine's type parameter `C` holds application data across transitions.
-
-For the first implementation, use these rules.
-
-- **Routing.** Allow one handler per target. Reject duplicate registrations
-  and unknown targets. Unsubscribe stops new admissions and drains accepted
-  work before releasing the target. Reserve fan-out for a separate API.
-- **Acceptance.** A successful `Emit` means the queue accepted the event.
-  A full queue waits for capacity or caller cancellation. In-memory acceptance
-  provides no crash recovery.
-- **Ordering.** Process one event at a time per target, in acceptance order.
-  Different targets may run concurrently. Return follow-up work through
-  actions to avoid recursively dispatching or blocking on the same queue.
-- **Shutdown.** On cancellation, stop intake, cancel sources and report
-  unfinished work. A durable implementation must preserve pending work.
-- **Errors.** Report a failed delivery with its target and event ID. Pause
-  that target on a processing error until the caller resolves it. Other
-  targets can continue.
-
-### Internal structure
-
-Keep a registry keyed by target. Each entry holds the handler, a bounded
-FIFO queue and a flag indicating whether a worker already owns that target.
-When an idle target receives an event, put its key on a shared ready queue.
-A worker claims the target, handles one event and requeues the key if more
-work remains. Synchronize enqueue and worker release so an arrival during
-release cannot strand an event. Never hold a registry lock while calling
-application code.
-
-Keep blocking I/O in a separate executor pool. An instance awaiting a result
-retains its state without occupying a worker. A timer service can use a
+Keep blocking I/O in a separate executor pool, so that an instance awaiting a
+result retains its state without occupying a worker. A timer service can use a
 deadline heap and a single wake-up timer for all targets.
 
 ## 4. State machine API
