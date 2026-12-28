@@ -5,7 +5,7 @@ branch: a model writes the code in a new git worktree, the repository's checks
 run, and another model reviews the commit, with at most two fix rounds.
 `start` and `resume` push nothing. Only three commands, which you run yourself,
 write to GitHub, each only after your [yes or `--approve`](#asking-and-naming-a-run):
-[`plan`](#the-plan-comment) posts a written plan as a comment on the issue,
+[`agency plan`](#writing-and-posting-a-plan) posts a plan as a comment on the issue,
 [`publish`](#publish) pushes the run's new branch and opens a draft pull request,
 and [`merge`](#merge) marks that pull request ready and merges it. **Nothing is
 merged except by `merge`, and nothing is deleted** except by it and
@@ -33,8 +33,8 @@ wrong results in normal use, could lose data or money, or weakens security.
 
 ## Asking, and naming a run
 
-**In a terminal**, `plan`, `start`, `publish`, `merge` and `cleanup` without
-`--approve` show their preview and then ask for a yes. `y` or `yes` goes on; Enter or
+**In a terminal**, `agency plan --from`, `start`, `publish`, `merge` and `cleanup`
+without `--approve` show their preview and then ask for a yes. `y` or `yes` goes on; Enter or
 anything else does nothing. After a yes, everything is read and checked again
 against the digest of the preview you saw, so a plan, base or pull request that
 changed meanwhile is refused. Without a terminal (standard input or output
@@ -160,10 +160,28 @@ The files, names and behavior.
 What must be covered.
 ```
 
-To post a file as the plan comment:
+### Writing and posting a plan
+
+`agency plan` can have a model write the plan, on the Claude Code subscription
+only:
 
 ```sh
-agency develop plan example 72 --from plan.md
+agency plan example 72                  # write, preview, then ask
+agency plan example 72 --file plan.md   # write to a new file; nothing is posted
+```
+
+Without `--file` it needs a terminal. It shows the comment and asks
+`Post this plan?`; a yes posts exactly what was shown, without writing it again.
+Any other answer, or end of input, saves the plan to a new private file in the
+journal directory and prints its path, so you can edit it and post it with
+`--from`. `--file` never overwrites a file. A generated plan that appears to
+hold a secret is not posted. `--journal` names the journal directory (default
+`agency/plan-journal` in the state directory).
+
+To post a file as the plan comment, with no model:
+
+```sh
+agency plan example 72 --from plan.md
 ```
 
 The file must not contain the `## Plan` line: the command adds it. The file is
@@ -173,7 +191,7 @@ issue, whether the repository is **public**, the whole comment and a digest.
 `Post this plan?`. Without one, give the digest the preview printed:
 
 ```sh
-agency develop plan example 72 --from plan.md --approve DIGEST
+agency plan example 72 --from plan.md --approve DIGEST
 ```
 
 If the repository, the issue number or the plan no longer has that digest,
@@ -183,7 +201,8 @@ retried: the comment may be on the issue all the same, so look there before you
 run the command again. After posting, the comment is read back, and its link and
 the `start` command are printed. If GitHub does not say that you are an owner,
 member or collaborator of the repository, the command fails and says that `start`
-will pass the comment over. No model is called, and nothing is written locally.
+will pass the comment over. With `--from`, no model is called, and nothing is
+written locally.
 
 `gh` alone does the same, without the checks and the preview:
 

@@ -10,37 +10,20 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/spf13/cobra"
-
 	"github.com/rustyeddy/agency/internal/delivery"
 )
 
-func (f *developFlags) planCommand(stdout, stderr io.Writer) *cobra.Command {
-	c := &cobra.Command{
-		Use:   "plan TARGET --from FILE",
-		Short: "Preview a written plan and, once approved, post it on the issue",
-		Long: "Post the plan of --from FILE as a new \"## Plan\" comment on the issue; no model is\n" +
-			"called. The file holds the plan without that line. Without --approve, print the comment\n" +
-			"and its digest and whether the repository is public, and then, in a terminal, ask. A yes\n" +
-			"there, or --approve DIGEST, which shows no preview and asks nothing, posts exactly that,\n" +
-			"with one attempt. Without a yes or --approve, it only reads. No comment is edited or\n" +
-			"deleted. TARGET is as for `agency resolve`. See docs/develop.md.",
-		Example: "  agency develop plan example 72 --from plan.md\n  agency develop plan example 72 --from plan.md --approve DIGEST",
-		Args:    cobra.MinimumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			// Also an unset shell variable.
-			if f.planFrom == "" {
-				return errors.New("--from names no file")
-			}
-			req := delivery.PostRequest{Target: strings.Join(args, " "), File: f.planFrom}
-			return f.approveOrAsk(cmd.Context(), cmd.Flags().Changed("approve"), stdout, "Post this plan?", func(approved bool) error {
-				return f.post(cmd.Context(), req, approved, stdout)
-			})
-		},
+// postFile is `plan TARGET --from FILE`: it previews the posting of the file's
+// plan and, once approved, posts it. No model is called.
+func (f *developFlags) postFile(ctx context.Context, target string, approved bool, stdout io.Writer) error {
+	// Also an unset shell variable.
+	if f.planFrom == "" {
+		return errors.New("--from names no file")
 	}
-	c.Flags().StringVar(&f.planFrom, "from", "", "file holding the plan")
-	c.Flags().StringVar(&f.approve, "approve", "", "post what the preview with this digest showed")
-	return c
+	req := delivery.PostRequest{Target: target, File: f.planFrom}
+	return f.approveOrAsk(ctx, approved, stdout, "Post this plan?", func(approved bool) error {
+		return f.post(ctx, req, approved, stdout)
+	})
 }
 
 // post previews the posting of a plan or, if approved, posts it.

@@ -35,10 +35,10 @@ func (r *devRig) readBack(association, body string) {
 	r.write(filepath.Join(r.gh, "comment"), string(comment(r.t, 99, association, "alice", body)))
 }
 
-// post is `develop plan` of the rig's plan file.
+// post is `plan --from` of the rig's plan file.
 func (r *devRig) post(args ...string) (string, error) {
 	r.t.Helper()
-	return runCLI(r.t, append([]string{"develop", "plan", "tiny", "7", "--from", r.plan}, args...)...)
+	return runCLI(r.t, append([]string{"plan", "tiny", "7", "--from", r.plan}, args...)...)
 }
 
 // commentPosts are the arguments of each POST of a comment.
@@ -192,9 +192,12 @@ func TestDevelopPlanRefuses(t *testing.T) {
 		args  []string // Nil means --from the rig's plan.
 		want  string
 	}{
-		"no --from":    {func(*devRig) {}, []string{}, "--from names no file"},
-		"empty --from": {func(*devRig) {}, []string{"--from", ""}, "--from names no file"},
-		"blank":        {func(r *devRig) { r.write(r.plan, " \n\n") }, nil, "blank"},
+		"with --file":    {func(*devRig) {}, []string{"--from", "plan.md", "--file", "out.md"}, "--file does not apply with --from"},
+		"with --journal": {func(*devRig) {}, []string{"--from", "plan.md", "--journal", "j"}, "--journal does not apply with --from"},
+		"with --config":  {func(*devRig) {}, []string{"--from", "plan.md", "--config", "c.json"}, "--config does not apply"},
+		"approve alone":  {func(*devRig) {}, []string{"--approve", "x"}, "--approve needs --from"},
+		"empty --from":   {func(*devRig) {}, []string{"--from", ""}, "--from names no file"},
+		"blank":          {func(r *devRig) { r.write(r.plan, " \n\n") }, nil, "blank"},
 		"hidden character": {func(r *devRig) { r.write(r.plan, "ok\nsee\u200bthis\n") }, nil,
 			"line 2 holds the hidden character U+200B"},
 		"large":        {func(r *devRig) { r.write(r.plan, strings.Repeat("a", develop.MaxPlanBytes+1)) }, nil, "larger"},
@@ -207,7 +210,7 @@ func TestDevelopPlanRefuses(t *testing.T) {
 			if args == nil {
 				args = []string{"--from", r.plan}
 			}
-			out, err := runCLI(t, append([]string{"develop", "plan", "tiny", "7"}, args...)...)
+			out, err := runCLI(t, append([]string{"plan", "tiny", "7"}, args...)...)
 			if err == nil || !strings.Contains(err.Error(), c.want) || out != "" {
 				t.Fatalf("%v\n%s", err, out)
 			}
@@ -244,6 +247,18 @@ func TestDevelopPlanUnfinished(t *testing.T) {
 				t.Errorf("posted: %q", posts)
 			}
 		})
+	}
+}
+
+func TestDevelopPlanIsGone(t *testing.T) {
+	r := newPlanRig(t)
+	for _, args := range [][]string{{"develop", "plan", "tiny", "7"}, {"develop", "plan", "tiny", "7", "--from", r.plan}} {
+		if out, err := runCLI(t, args...); err == nil {
+			t.Errorf("%q: %s", args, out)
+		}
+	}
+	if posts := r.commentPosts(); len(posts) != 0 {
+		t.Errorf("posted: %q", posts)
 	}
 }
 

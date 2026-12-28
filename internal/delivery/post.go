@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 
 	"github.com/rustyeddy/agency/internal/develop"
+	"github.com/rustyeddy/agency/internal/publish"
 	"github.com/rustyeddy/agency/internal/repo"
 	"github.com/rustyeddy/agency/internal/target"
 )
@@ -19,6 +21,9 @@ import (
 type PostRequest struct {
 	Target string // As target.Map.Parse takes it.
 	File   string // Holds the plan.
+	// Body is a generated plan held in memory, used instead of File. No one has
+	// read it yet, so one that appears to hold a secret is refused.
+	Body string
 }
 
 // Posting is what would be posted.
@@ -117,14 +122,23 @@ func (s Service) planPost(ctx context.Context, req PostRequest) (Posting, *repo.
 	if err != nil {
 		return none, nil, err
 	}
-	raw, err := develop.ReadPlan(req.File)
+	name, raw := "of the planner", req.Body
+	if raw == "" {
+		name = req.File
+		if raw, err = develop.ReadPlan(req.File); err != nil {
+			return none, nil, err
+		}
+	}
+	// As a start will read it from the comment.
+	body, _, err := develop.CommentPlan(name, develop.PlanHeading+"\n"+raw)
 	if err != nil {
 		return none, nil, err
 	}
-	// As a start will read it from the comment.
-	body, _, err := develop.CommentPlan(req.File, develop.PlanHeading+"\n"+raw)
-	if err != nil {
-		return none, nil, err
+	if req.Body != "" {
+		comment := Posting{Body: body}.Comment()
+		if p := publish.Scan([]publish.Scanned{{Message: comment}}); len(p) > 0 {
+			return none, nil, fmt.Errorf("the plan is not posted: it appears to hold %s", strings.TrimSuffix(p[0].What, " in the commit message"))
+		}
 	}
 
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
