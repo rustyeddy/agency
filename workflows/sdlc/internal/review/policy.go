@@ -81,7 +81,7 @@ var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // checkHead reports whether a reply of a Reader is about pr and usable.
 func checkHead(h github.Head, pr github.PullRequestID) error {
-	if h.PR != pr || !fullSHA.MatchString(h.SHA) ||(h.State != github.StateOpen && h.State != github.StateClosed) {
+	if h.PR != pr || !fullSHA.MatchString(h.SHA) || (h.State != github.StateOpen && h.State != github.StateClosed) {
 		return fmt.Errorf("the reader returned an unusable head for %s", pr)
 	}
 	return nil

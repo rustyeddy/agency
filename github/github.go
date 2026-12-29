@@ -76,7 +76,7 @@ type Head struct {
 
 // The values GitHub documents. A reply with any other is refused.
 var (
-	submittedStates    = []string{"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"}
+	submittedStates = []string{"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"}
 	// The statuses of a check run that is not completed.
 	unfinishedStatuses = []string{"queued", "in_progress", "waiting", "requested", "pending"}
 	conclusions        = []string{"action_required", "cancelled", "failure", "neutral", "skipped", "stale", "startup_failure", "success", "timed_out"}
