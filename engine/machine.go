@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 )
 
 // State names a state of a machine.
@@ -71,6 +72,7 @@ type Machine[C any] struct {
 	state    State
 	data     C
 	revision uint64
+	attached atomic.Bool // set once a Runtime owns the machine
 }
 
 // Snapshot is a copy of a machine at one revision.

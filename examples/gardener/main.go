@@ -165,22 +165,31 @@ func runCycle(ctx context.Context, events []engine.Event) ([]engine.Action, erro
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	var report engine.RuntimeReport
-	var runErr error
-	stopped := make(chan struct{})
+	type runResult struct {
+		report engine.RuntimeReport
+		err    error
+	}
+	stopped := make(chan runResult, 1)
 	go func() {
-		defer close(stopped)
-		report, runErr = runtime.Run(runCtx)
+		report, err := runtime.Run(runCtx)
+		stopped <- runResult{report, err}
 	}()
 
 	driveErr := drive(ctx, runtime, clock, handled, events)
 
-	// Run is always joined. It returns once the handler and executor have, and
-	// neither blocks.
+	// Run is joined even if ctx has expired, so this wait has its own bound.
 	stop()
-	<-stopped
+	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancelStop()
+	var result runResult
+	select {
+	case result = <-stopped:
+	case <-stopCtx.Done():
+		return r.recorded(), errors.Join(driveErr, fmt.Errorf("waiting for the runtime to stop: %w", stopCtx.Err()))
+	}
+	report := result.report
 
-	errs := []error{driveErr, runErr}
+	errs := []error{driveErr, result.err}
 	// If drive gave up early, a handling may still be waiting.
 	for len(handled) > 0 {
 		if err := check(<-handled); err != nil {

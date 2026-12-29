@@ -95,7 +95,6 @@ type Runtime struct {
 	started     bool
 	executors   map[string]Executor
 	queues      map[string]*actionQueue
-	machines    map[any]bool // the attached *Machine values
 	observer    func(Handling)
 	unhandled   map[string]int
 	failures    []ActionFailure
@@ -155,7 +154,6 @@ func NewRuntime(queueCapacity int, clock Clock) (*Runtime, error) {
 		dispatcher:  dispatcher,
 		executors:   make(map[string]Executor),
 		queues:      make(map[string]*actionQueue),
-		machines:    make(map[any]bool),
 		unhandled:   make(map[string]int),
 		undelivered: make(map[string]int),
 	}
@@ -191,8 +189,8 @@ func (r *Runtime) Register(actionType string, ex Executor) error {
 }
 
 // Attach makes m the machine of a target. It must be called before
-// [Runtime.Run], and a machine can be attached only once. The runtime owns m
-// until Run returns: the caller must not use it meanwhile.
+// [Runtime.Run], and a machine can be attached only once, to one runtime. The
+// runtime owns m until Run returns: the caller must not use it meanwhile.
 //
 // An event that matches no transition is counted and ignored. A decision error,
 // an action that cannot be scheduled or a commit error fails the target, and
@@ -207,7 +205,8 @@ func Attach[C any](r *Runtime, target string, m *Machine[C]) error {
 	if r.started {
 		return fmt.Errorf("engine: attach target %q: runtime already run", target)
 	}
-	if r.machines[m] {
+	// Claimed on the machine itself, because another runtime may be attaching it.
+	if !m.attached.CompareAndSwap(false, true) {
 		return fmt.Errorf("engine: attach target %q: machine already attached", target)
 	}
 	q := &actionQueue{signal: make(chan struct{}, 1)}
@@ -215,10 +214,10 @@ func Attach[C any](r *Runtime, target string, m *Machine[C]) error {
 		return handleEvent(r, q, m, e)
 	})
 	if err != nil {
+		m.attached.Store(false)
 		return err
 	}
 	r.queues[target] = q
-	r.machines[m] = true
 	return nil
 }
 
@@ -358,8 +357,14 @@ func (r *Runtime) validate(actions []Action) ([]TimerExpiry, error) {
 		switch a.Type {
 		case ActionStartTimer, ActionCancelTimer:
 			p, err := decodeTimer(a.Data)
-			if err == nil && a.Type == ActionStartTimer && p.Deadline.IsZero() {
-				err = errors.New("zero deadline")
+			if err == nil && a.Type == ActionStartTimer {
+				if p.Deadline.IsZero() {
+					err = errors.New("zero deadline")
+				} else {
+					// Some timestamps decode but cannot be encoded again, as
+					// Timers.Start must do for the expiry.
+					_, err = json.Marshal(p)
+				}
 			}
 			if err != nil {
 				return nil, fmt.Errorf("engine: action %d (%q): %w", i, a.Type, err)
@@ -393,19 +398,28 @@ func (r *Runtime) work(ctx context.Context, q *actionQueue) {
 			}
 			continue
 		}
-		r.execute(ctx, a)
+		if !r.execute(ctx, a) {
+			q.push(a) // never begun, so counted as abandoned
+		}
 	}
 }
 
-// execute performs one action and emits its result.
-func (r *Runtime) execute(ctx context.Context, a ScheduledAction) {
-	result, err := r.executors[a.Action.Type](ctx, copyScheduled(a))
+// execute performs one action and emits its result. It reports false, without
+// calling the executor, if ctx is cancelled.
+func (r *Runtime) execute(ctx context.Context, a ScheduledAction) bool {
+	ex, arg := r.executors[a.Action.Type], copyScheduled(a)
+	// Checked last: shutdown may have begun since the action was queued or
+	// while it was being taken and copied.
+	if ctx.Err() != nil {
+		return false
+	}
+	result, err := ex(ctx, arg)
 	if err != nil {
 		r.fail(a, err)
-		return
+		return true
 	}
 	if result.Type == "" {
-		return
+		return true
 	}
 	err = r.dispatcher.Emit(ctx, Event{
 		ID:        a.ID + "/result",
@@ -419,6 +433,7 @@ func (r *Runtime) execute(ctx context.Context, a ScheduledAction) {
 	if err != nil {
 		r.fail(a, fmt.Errorf("engine: emit result of action %q: %w", a.ID, err))
 	}
+	return true
 }
 
 func (r *Runtime) fail(a ScheduledAction, err error) {

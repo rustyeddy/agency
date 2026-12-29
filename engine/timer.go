@@ -159,21 +159,16 @@ func NewTimers(clock Clock, emit func(context.Context, Event) error) (*Timers, e
 // generation. It does nothing if the generation is not above the latest one
 // started, or was cancelled. It never blocks on emit.
 func (t *Timers) Start(target, name string, generation uint64, deadline time.Time) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return ErrTimersStopped
+	}
 	if err := checkTimer(target, name, generation); err != nil {
 		return err
 	}
 	if deadline.IsZero() {
 		return fmt.Errorf("engine: timer %q of target %q: zero deadline", name, target)
-	}
-	payload, err := json.Marshal(TimerExpiry{Name: name, Generation: generation, Deadline: deadline})
-	if err != nil {
-		return fmt.Errorf("engine: timer %q of target %q: %w", name, target, err)
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		return ErrTimersStopped
 	}
 	s := t.state(target, name)
 	if generation <= s.latest {
@@ -181,6 +176,12 @@ func (t *Timers) Start(target, name string, generation uint64, deadline time.Tim
 	}
 	if _, ok := s.cancelled[generation]; ok {
 		return nil
+	}
+	// Encoded only now, so that an ignored start never fails, and before any
+	// change, so that a failed one leaves the older generation armed.
+	payload, err := json.Marshal(TimerExpiry{Name: name, Generation: generation, Deadline: deadline})
+	if err != nil {
+		return fmt.Errorf("engine: timer %q of target %q: %w", name, target, err)
 	}
 	if s.cancel != nil {
 		s.cancel()
@@ -224,14 +225,13 @@ func (t *Timers) Start(target, name string, generation uint64, deadline time.Tim
 // No other generation is affected. It also withdraws an expiry still waiting in
 // emit. It never blocks on emit.
 func (t *Timers) Cancel(target, name string, generation uint64) error {
-	if err := checkTimer(target, name, generation); err != nil {
-		return err
-	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
 		return ErrTimersStopped
+	}
+	if err := checkTimer(target, name, generation); err != nil {
+		return err
 	}
 	s := t.state(target, name)
 	switch {

@@ -256,12 +256,38 @@ func TestTimersArguments(t *testing.T) {
 		t.Error("zero deadline accepted")
 	}
 
-	closeAndCheckEmpty(t, timers, events)
-	if err := timers.Start("a", "x", 1, epoch); !errors.Is(err, engine.ErrTimersStopped) {
-		t.Errorf("Start after Close: %v", err)
+	// A start that is ignored succeeds even if its deadline cannot be encoded;
+	// otherwise it fails and leaves the older generation armed.
+	unencodable := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	start(t, timers, 2, epoch.Add(time.Minute))
+	cancelTimer(t, timers, 3)
+	for _, generation := range []uint64{1, 2, 3} {
+		start(t, timers, generation, unencodable)
 	}
-	if err := timers.Cancel("a", "x", 1); !errors.Is(err, engine.ErrTimersStopped) {
-		t.Errorf("Cancel after Close: %v", err)
+	if err := timers.Start("a", "x", 4, unencodable); err == nil {
+		t.Error("unencodable deadline accepted")
+	}
+
+	closeAndCheckEmpty(t, timers, events)
+	// After Close, even invalid arguments report that the service is stopped.
+	for _, tc := range []struct {
+		target, name string
+		generation   uint64
+		deadline     time.Time
+	}{
+		{"a", "x", 1, epoch},
+		{"", "x", 1, epoch},
+		{"a", "", 1, epoch},
+		{"a", "x", 0, epoch},
+		{"a", "x", 1, time.Time{}},
+		{"a", "x", 5, unencodable},
+	} {
+		if err := timers.Start(tc.target, tc.name, tc.generation, tc.deadline); !errors.Is(err, engine.ErrTimersStopped) {
+			t.Errorf("Start(%+v) after Close: %v", tc, err)
+		}
+		if err := timers.Cancel(tc.target, tc.name, tc.generation); !errors.Is(err, engine.ErrTimersStopped) {
+			t.Errorf("Cancel(%+v) after Close: %v", tc, err)
+		}
 	}
 }
 

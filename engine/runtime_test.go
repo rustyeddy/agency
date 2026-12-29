@@ -135,6 +135,11 @@ func TestRuntimeRejectedDecisions(t *testing.T) {
 		},
 		"unregistered action": {{From: "idle", Event: "go", To: "busy", Callback: request(work, engine.Action{Type: "unknown"})}},
 		"bad timer action":    {{From: "idle", Event: "go", To: "busy", Callback: request(work, engine.Action{Type: engine.ActionStartTimer})}},
+		// The deadline decodes, but cannot be encoded again.
+		"unencodable deadline": {{From: "idle", Event: "go", To: "busy", Callback: request(work, engine.Action{
+			Type: engine.ActionStartTimer,
+			Data: json.RawMessage(`{"name":"t","generation":1,"deadline":"2026-01-01T00:00:00+24:00"}`),
+		})}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := deadline(t)
@@ -474,6 +479,7 @@ func TestRuntimeArgumentsAndLifecycle(t *testing.T) {
 		t.Error("duplicate executor accepted")
 	}
 
+	// A rejected attachment leaves the machine free to be attached.
 	m := newMachine(t)
 	if err := engine.Attach(h.r, "", m); err == nil {
 		t.Error("empty target accepted")
@@ -487,6 +493,9 @@ func TestRuntimeArgumentsAndLifecycle(t *testing.T) {
 	}
 	if err := engine.Attach(h.r, "b", m); err == nil {
 		t.Error("machine attached twice")
+	}
+	if err := engine.Attach(newHarness(t, 1).r, "a", m); err == nil {
+		t.Error("machine attached to a second runtime")
 	}
 	if err := h.r.Observe(func(engine.Handling) {}); err == nil {
 		t.Error("second observer accepted")
