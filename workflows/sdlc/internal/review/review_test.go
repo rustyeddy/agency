@@ -331,6 +331,62 @@ func TestBlockedVerdict(t *testing.T) {
 	h.want(Reviewed, VerdictBlocked)
 }
 
+// probe calls onNow whenever the runner or the workflow reads the time.
+type probe struct {
+	engine.Clock
+	onNow func()
+}
+
+func (p probe) Now() time.Time {
+	p.onNow()
+	return p.Clock.Now()
+}
+
+// The adapter's read and the acceptance of its result are one step for other
+// observations, so an older one cannot be accepted after it.
+func TestResultIsOrderedWithObservations(t *testing.T) {
+	h := newHost(t)
+	held := func() bool {
+		if h.w.observing.TryLock() {
+			h.w.observing.Unlock()
+			return false
+		}
+		return true
+	}
+	if err := h.w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var atNow bool
+	h.cfg.Clock = probe{Clock: h.cfg.Clock, onNow: func() { atNow = held() }}
+	h.open()
+	h.world.review = func(in Input) (Verdict, error) {
+		h.refresh() // Would deadlock if the reviewer ran with the lock held.
+		return approve(in)
+	}
+	h.request("a")
+	h.step()
+	h.step() // The review.
+	if !atNow {
+		t.Fatal("the result was accepted out of order with observations")
+	}
+	if held() {
+		t.Fatal("the step did not release the observations")
+	}
+	h.drain()
+	h.want(Reviewed, VerdictApprove)
+}
+
+func TestAbbreviatedHeadIsRefused(t *testing.T) {
+	h := newHost(t)
+	h.world.head.SHA = "1111111"
+	if err := h.w.RequestReview(t.Context(), "a"); err == nil {
+		t.Fatal("a short SHA was accepted")
+	}
+	h.drain()
+	h.want(AwaitingReview, "")
+	h.wantReviews(0)
+}
+
 func TestLateVerdictIsIgnored(t *testing.T) {
 	h := newHost(t)
 	h.world.review = func(in Input) (Verdict, error) {

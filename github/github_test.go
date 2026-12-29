@@ -15,7 +15,7 @@ const (
 
 	pullPath    = "repos/owner/docs/pulls/7"
 	reviewsPath = "repos/owner/docs/pulls/7/reviews?per_page=100"
-	runsPath    = "repos/owner/docs/commits/" + sha + "/check-runs?per_page=100"
+	runsPath    = "repos/owner/docs/commits/" + sha + "/check-runs?filter=all&per_page=100"
 	statusPath  = "repos/owner/docs/commits/" + sha + "/status?per_page=100"
 )
 
@@ -105,7 +105,10 @@ func TestEmptyListsAreValid(t *testing.T) {
 }
 
 func TestBadReplies(t *testing.T) {
-	full := "[" + strings.TrimSuffix(strings.Repeat(`{"id":1,"state":"COMMENTED","commit_id":"`+sha+`"},`, 100), ",") + "]"
+	list := func(entry string, n int) string {
+		return strings.TrimSuffix(strings.Repeat(entry+",", n), ",")
+	}
+	full := "[" + list(`{"id":1,"state":"COMMENTED","commit_id":"`+sha+`"}`, 100) + "]"
 	tests := []struct {
 		name, path, reply string
 		want              error // nil for any error
@@ -126,6 +129,15 @@ func TestBadReplies(t *testing.T) {
 		{"truncated runs", runsPath, `{"total_count":101,"check_runs":[]}`, ErrIncomplete},
 		{"run without status", runsPath, `{"total_count":1,"check_runs":[{"name":"build"}]}`, ErrUnexpectedReply},
 		{"completed without conclusion", runsPath, `{"total_count":1,"check_runs":[{"name":"build","status":"completed"}]}`, ErrUnexpectedReply},
+		{"unknown review state", reviewsPath, `[{"id":1,"state":"UNKNOWN","commit_id":"` + sha + `"}]`, ErrUnexpectedReply},
+		{"lower-case review state", reviewsPath, `[{"id":1,"state":"pending","commit_id":"` + sha + `"}]`, ErrUnexpectedReply},
+		{"unknown run status", runsPath, `{"total_count":1,"check_runs":[{"name":"build","status":"done","conclusion":null}]}`, ErrUnexpectedReply},
+		{"unknown conclusion", runsPath, `{"total_count":1,"check_runs":[{"name":"build","status":"completed","conclusion":"ok"}]}`, ErrUnexpectedReply},
+		{"omitted conclusion", runsPath, `{"total_count":1,"check_runs":[{"name":"build","status":"queued"}]}`, ErrUnexpectedReply},
+		{"early conclusion", runsPath, `{"total_count":1,"check_runs":[{"name":"build","status":"queued","conclusion":"success"}]}`, ErrUnexpectedReply},
+		{"unknown commit state", statusPath, `{"total_count":1,"statuses":[{"context":"lint","state":"ok"}]}`, ErrUnexpectedReply},
+		{"101 runs", runsPath, `{"total_count":101,"check_runs":[` + list(`{"name":"build","status":"queued","conclusion":null}`, 101) + `]}`, ErrIncomplete},
+		{"101 statuses", statusPath, `{"total_count":101,"statuses":[` + list(`{"context":"lint","state":"success"}`, 101) + `]}`, ErrIncomplete},
 		{"no statuses", statusPath, `{"total_count":0}`, ErrUnexpectedReply},
 		{"truncated statuses", statusPath, `{"total_count":2,"statuses":[{"context":"lint","state":"success"}]}`, ErrIncomplete},
 		{"status without state", statusPath, `{"total_count":1,"statuses":[{"context":"lint"}]}`, ErrUnexpectedReply},

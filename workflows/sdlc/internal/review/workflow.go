@@ -65,9 +65,35 @@ type Workflow struct {
 	reader   Reader
 	clock    engine.Clock
 
-	// observing makes a read and the submission of what it found one step, so
-	// that observations are accepted in the order they were read.
-	observing sync.Mutex
+	// stepping serializes Step, so that what the adapter keeps is released by
+	// the step that ran it.
+	stepping  sync.Mutex
+	observing *observations
+}
+
+// observations makes a read of the pull request and the acceptance of what it
+// found one step, so that observations are accepted in the order they were read.
+// Refresh, RequestReview and the adapter's reads all take it.
+type observations struct {
+	sync.Mutex
+
+	// kept reports that the adapter holds the lock. Only the goroutine running
+	// a step uses it.
+	kept bool
+}
+
+// keep locks until release. The adapter does not release before returning a
+// result, which the runner has yet to accept.
+func (o *observations) keep() {
+	o.Lock()
+	o.kept = true
+}
+
+func (o *observations) release() {
+	if o.kept {
+		o.kept = false
+		o.Unlock()
+	}
 }
 
 // Open opens the review, creating it if the store has none. It calls neither
@@ -89,6 +115,7 @@ func Open(cfg Config) (*Workflow, error) {
 	if err != nil {
 		return nil, err
 	}
+	observing := &observations{}
 	runner, err := durable.Open(durable.Config[data]{
 		Store:      cfg.Store,
 		Instance:   cfg.Instance,
@@ -96,7 +123,7 @@ func Open(cfg Config) (*Workflow, error) {
 		Definition: def,
 		Initial:    AwaitingReview,
 		Data:       data{PR: cfg.PR},
-		Adapters:   map[string]durable.Adapter{actionReview: adapter{reader: cfg.Reader, reviewer: cfg.Reviewer}},
+		Adapters:   map[string]durable.Adapter{actionReview: adapter{reader: cfg.Reader, reviewer: cfg.Reviewer, observing: observing}},
 		Clock:      cfg.Clock,
 	})
 	if err != nil {
@@ -115,7 +142,7 @@ func Open(cfg Config) (*Workflow, error) {
 		return nil, errors.Join(err, runner.Close())
 	}
 	// The saved spelling is used, so that observations compare equal.
-	return &Workflow{runner: runner, instance: cfg.Instance, pr: status.Data.PR, reader: cfg.Reader, clock: cfg.Clock}, nil
+	return &Workflow{runner: runner, instance: cfg.Instance, pr: status.Data.PR, reader: cfg.Reader, clock: cfg.Clock, observing: observing}, nil
 }
 
 // Refresh reads the pull request and submits what it found. It takes effect
@@ -175,7 +202,13 @@ func (w *Workflow) submit(ctx context.Context, id string, typ engine.EventType, 
 }
 
 // Step does at most one unit of work, as [durable.Runner.Step] does.
-func (w *Workflow) Step(ctx context.Context) (bool, error) { return w.runner.Step(ctx) }
+func (w *Workflow) Step(ctx context.Context) (bool, error) {
+	w.stepping.Lock()
+	defer w.stepping.Unlock()
+	// Deferred, to run once the runner has accepted the adapter's result.
+	defer w.observing.release()
+	return w.runner.Step(ctx)
+}
 
 // Status returns a copy of the current status.
 func (w *Workflow) Status() Status {

@@ -9,9 +9,11 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -71,6 +73,15 @@ type Head struct {
 	State string        `json:"state"` // StateOpen or StateClosed.
 	SHA   string        `json:"sha"`   // The full SHA of the head commit.
 }
+
+// The values GitHub documents. A reply with any other is refused.
+var (
+	submittedStates    = []string{"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"}
+	// The statuses of a check run that is not completed.
+	unfinishedStatuses = []string{"queued", "in_progress", "waiting", "requested", "pending"}
+	conclusions        = []string{"action_required", "cancelled", "failure", "neutral", "skipped", "stale", "startup_failure", "success", "timed_out"}
+	commitStates       = []string{"error", "failure", "pending", "success"}
+)
 
 // Review is a submitted review. It is about CommitID, which need not be the
 // pull request's head: it says nothing about any other commit.
@@ -194,7 +205,7 @@ func (r *Reader) reviews(ctx context.Context, id PullRequestID) ([]Review, error
 	}
 	reviews := []Review{}
 	for _, v := range reply {
-		if v == nil || v.ID <= 0 || v.State == "" {
+		if v == nil || v.ID <= 0 || (v.State != "PENDING" && !slices.Contains(submittedStates, v.State)) {
 			return nil, fmt.Errorf("%w about the reviews of %s", ErrUnexpectedReply, id)
 		}
 		if v.State == "PENDING" { // A draft of the reader's own, not submitted.
@@ -210,10 +221,15 @@ func (r *Reader) reviews(ctx context.Context, id PullRequestID) ([]Review, error
 
 func (r *Reader) checkRuns(ctx context.Context, commit string) ([]CheckRun, error) {
 	var reply *struct {
-		Total *int        `json:"total_count"`
-		Runs  []*CheckRun `json:"check_runs"`
+		Total *int `json:"total_count"`
+		Runs  []*struct {
+			Name       string          `json:"name"`
+			Status     string          `json:"status"`
+			Conclusion json.RawMessage `json:"conclusion"` // Tells null from omitted.
+		} `json:"check_runs"`
 	}
-	if err := r.get(ctx, fmt.Sprintf("%s/check-runs?per_page=%d", commit, perPage), &reply); err != nil {
+	// GitHub's default, filter=latest, leaves out earlier runs.
+	if err := r.get(ctx, fmt.Sprintf("%s/check-runs?filter=all&per_page=%d", commit, perPage), &reply); err != nil {
 		return nil, err
 	}
 	bad := fmt.Errorf("%w about the check runs", ErrUnexpectedReply)
@@ -225,10 +241,22 @@ func (r *Reader) checkRuns(ctx context.Context, commit string) ([]CheckRun, erro
 	}
 	runs := []CheckRun{}
 	for _, c := range reply.Runs {
-		if c == nil || c.Name == "" || c.Status == "" || (c.Status == "completed" && c.Conclusion == "") {
+		if c == nil || c.Name == "" {
 			return nil, bad
 		}
-		runs = append(runs, *c)
+		var conclusion *string // Stays nil for an explicit null.
+		if err := json.Unmarshal(c.Conclusion, &conclusion); err != nil {
+			return nil, bad // Omitted, or not a string.
+		}
+		run := CheckRun{Name: c.Name, Status: c.Status}
+		switch {
+		case c.Status == "completed" && conclusion != nil && slices.Contains(conclusions, *conclusion):
+			run.Conclusion = *conclusion
+		case slices.Contains(unfinishedStatuses, c.Status) && conclusion == nil:
+		default:
+			return nil, bad
+		}
+		runs = append(runs, run)
 	}
 	return runs, nil
 }
@@ -250,7 +278,7 @@ func (r *Reader) statuses(ctx context.Context, commit string) ([]CommitStatus, e
 	}
 	statuses := []CommitStatus{}
 	for _, s := range reply.Statuses {
-		if s == nil || s.Context == "" || s.State == "" {
+		if s == nil || s.Context == "" || !slices.Contains(commitStates, s.State) {
 			return nil, bad
 		}
 		statuses = append(statuses, *s)
@@ -258,9 +286,12 @@ func (r *Reader) statuses(ctx context.Context, commit string) ([]CommitStatus, e
 	return statuses, nil
 }
 
-// complete checks that the got entries of a list are all of its total.
+// complete checks that the got entries of a list are all of its total, and
+// within the bound.
 func complete(total, got int, what string) error {
 	switch {
+	case max(total, got) > perPage:
+		return fmt.Errorf("%w: more than %d %s", ErrIncomplete, perPage, what)
 	case total > got:
 		return fmt.Errorf("%w: GitHub has %d %s, but returned %d", ErrIncomplete, total, what, got)
 	case total < got:

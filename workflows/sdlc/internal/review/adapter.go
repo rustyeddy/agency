@@ -12,8 +12,9 @@ import (
 
 // adapter runs the reviewer for the review action.
 type adapter struct {
-	reader   Reader
-	reviewer Reviewer
+	reader    Reader
+	reviewer  Reviewer
+	observing *observations
 }
 
 var _ durable.Adapter = adapter{}
@@ -39,6 +40,8 @@ func (a adapter) Execute(ctx context.Context, action engine.ScheduledAction) (du
 		return completion(eventStale, result)
 	}
 
+	// Not held while reviewing, so that the pull request can still be observed.
+	a.observing.release()
 	verdict, reviewErr := a.reviewer.Review(ctx, Input{RequestID: pinned.RequestID, Evidence: pinned.Evidence})
 	if err := ctx.Err(); err != nil {
 		return durable.Completion{}, err
@@ -67,7 +70,9 @@ func (adapter) Reconcile(context.Context, engine.ScheduledAction) (durable.Recon
 	return durable.Reconciliation{Outcome: durable.Ambiguous}, nil
 }
 
+// head reads the head, ordered with other observations. See [observations].
 func (a adapter) head(ctx context.Context, pr github.PullRequestID) (github.Head, error) {
+	a.observing.keep()
 	h, err := a.reader.Head(ctx, pr)
 	if err != nil {
 		return github.Head{}, err

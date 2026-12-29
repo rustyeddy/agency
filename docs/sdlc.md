@@ -227,8 +227,9 @@ Limits:
   step was cancelled), the instance pauses instead of calling the reviewer
   again. There is no way to resume it; use a new instance ID.
 - Only the first 100 reviews, check runs and commit statuses can be read. A pull
-  request with 100 or more reviews, or more than 100 check runs or statuses, is
-  an error.
+  request with 100 or more reviews, or more than 100 check runs (earlier runs
+  included) or statuses, is an error. So is a state or conclusion that GitHub
+  does not document.
 - An instance saved by another definition version cannot be opened.
 - Nothing is written to GitHub. There is no model provider, coding or revision
   step, merge authorization or remote execution.
