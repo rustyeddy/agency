@@ -9,7 +9,7 @@ import (
 
 var epoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// checkFired checks that an alarm has fired, with the time want.
+// checkFired checks that an alarm has fired with the expected time.
 func checkFired(t *testing.T, name string, fired <-chan time.Time, want time.Time) {
 	t.Helper()
 	select {
