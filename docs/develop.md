@@ -389,10 +389,11 @@ agency develop publish example 72                                        # its o
 ```
 
 A revision is of the pull request that the run was first published as, which
-`publish` records in the journal. A run published by an earlier version has no
-record: run `publish` for it again. That records the pull request only if it
-still has the title and body `publish` gave it, and works only while the default
-branch is still at the run's base; otherwise the run cannot be revised.
+`publish` records in the journal when its own request opens it. A run without
+that record cannot be revised: one published by an earlier version, or one
+whose publish reused a pull request or found it after the request to open it
+failed. Publishing again does not add the record, as a replacement pull request
+can carry the same branch, commit, title and body as the original.
 
 ### Selecting feedback
 
@@ -437,9 +438,13 @@ It is refused unless the run is approved, and:
 - the branch and the pull request's head on GitHub are what was last published;
 - the run's own worktree (its last session's) is still there, registered with
   git, on its branch at that commit, and clean;
-- no run, revision or publish of the same issue is active, from any journal (one
-  lock per repository and issue, in the default state directory, shared by runs
-  and exclusive for revisions);
+- the journal records which pull request the run was published as. `publish`
+  records it only when its own request opens the pull request. One it reused, or
+  found after that request failed, may only look like the original, so such a
+  run cannot be revised;
+- no run, revision or publish of the same issue is active in this checkout, from
+  any journal, home or state directory (one lock per repository and issue, in
+  the checkout's git directory, shared by runs and exclusive for revisions);
 - the journal holds no other unfinished run of the issue or the worktree, and no
   record of such a run that cannot be read;
 - no earlier revision is unfinished or waiting to be published, and, for a run
@@ -487,6 +492,10 @@ branch, the **expected old commit** and the **approved new commit**, the new
 commits and files, and a digest of its own. The revision's digest does not
 publish. The evidence and the [secret scan](#the-preview) of the new commits are
 as for a first publication, and the new commit must descend from the old one.
+
+The branch and the pull request's head must agree, or the preview and
+`--approve` are refused: GitHub can show a push on the branch before the pull
+request, so preview again later.
 
 After your yes, or with `--approve`, the pull request and the remote branch are
 read once more, and the branch is fast-forwarded only if it is still at the
@@ -772,10 +781,12 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 
 - `journal/`: the record of every run and revision; `journal/sdlc/` holds each
   revision's approval and state.
-- `locks/`: one empty file per issue that a run or revision has locked.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.
+
+The locks of runs and revisions are not here: they are empty files, one per
+issue, in `agency-locks/` of the checkout's git directory.
 
 `--journal` and `--worktree` name other places; give `--journal` to every command
 that should see those runs. The journal must be outside the checkout.

@@ -3,6 +3,7 @@
 package develop
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,14 +14,19 @@ import (
 
 // LockTarget takes the lock of an issue of a repository until release is called
 // or the process ends. Runs take it shared, a revision and its publishing
-// exclusive, so that neither overlaps the other, whatever journal or worktree
-// each uses. It fails with ErrTargetBusy if it cannot be had.
-func LockTarget(repoName string, issue int, exclusive bool) (release func(), err error) {
-	dir, err := StateDir("locks")
+// exclusive, so that neither overlaps the other. The lock is kept in the git
+// directory of checkout, so that it holds for all its worktrees, whatever
+// journal or state directory each process uses. It fails with ErrTargetBusy if
+// it cannot be had.
+func LockTarget(ctx context.Context, checkout, repoName string, issue int, exclusive bool) (release func(), err error) {
+	path, err := targetLockPath(ctx, checkout, repoName, issue)
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, targetLockName(repoName, issue)), os.O_CREATE|os.O_RDWR, 0o600)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("lock issue %d of %s: %w", issue, repoName, err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("lock issue %d of %s: %w", issue, repoName, err)
 	}
@@ -36,8 +42,8 @@ func LockTarget(repoName string, issue int, exclusive bool) (release func(), err
 
 // TargetBusy reports whether any process holds the lock of the issue. It writes
 // nothing.
-func TargetBusy(repoName string, issue int) (bool, error) {
-	path, err := StatePath("locks", targetLockName(repoName, issue))
+func TargetBusy(ctx context.Context, checkout, repoName string, issue int) (bool, error) {
+	path, err := targetLockPath(ctx, checkout, repoName, issue)
 	if err != nil {
 		return false, err
 	}
@@ -54,6 +60,18 @@ func TargetBusy(repoName string, issue int) (bool, error) {
 		return true, nil
 	}
 	return false, err
+}
+
+// targetLockPath is the lock's file in the common git directory of checkout.
+func targetLockPath(ctx context.Context, checkout, repoName string, issue int) (string, error) {
+	common, err := git(ctx, checkout, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", fmt.Errorf("lock issue %d of %s: %w", issue, repoName, err)
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(checkout, common)
+	}
+	return filepath.Join(common, "agency-locks", targetLockName(repoName, issue)), nil
 }
 
 func flock(f *os.File, how int, repoName string, issue int) error {

@@ -129,16 +129,18 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 	if now != proposal.BaseBranch {
 		return Published{}, fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, proposal.BaseBranch)
 	}
-	pr, how, err := s.send(wctx, local, t.GitHub, proposal, remote)
+	// Only the number that GitHub gave for the pull request it opened says which
+	// one is the run's. One found instead may copy all of its text, so it is
+	// never recorded.
+	record := func(number int) error {
+		if err := s.recordPublication(runID, proposal, number); err != nil {
+			return fmt.Errorf("record the publication as pull request %d: %w", number, err)
+		}
+		return nil
+	}
+	pr, how, err := s.send(wctx, local, t.GitHub, proposal, remote, record)
 	if err != nil {
 		return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: err}
-	}
-	// A pull request that this call did not open counts as the run's only if it
-	// holds the text that publishing gives it.
-	if how == pullOpened || pr.Title == proposal.Title && sameLines(pr.Body, proposal.Body) {
-		if err := s.recordPublication(runID, proposal, pr.Number); err != nil {
-			return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: fmt.Errorf("record the publication: %w", err)}
-		}
 	}
 	return Published{Proposal: proposal, Pull: pr, Pushed: !remote.Branch, How: how}, nil
 }
@@ -155,11 +157,6 @@ func (s Service) recordPublication(runID string, p publish.Proposal, number int)
 		return err
 	}
 	return appendOnce(j, publicationKind, runID, publicationRecord{Repo: p.Repo, Pull: number, Branch: p.Branch, Commit: p.Commit})
-}
-
-// sameLines compares two texts, whatever their line endings.
-func sameLines(a, b string) bool {
-	return strings.ReplaceAll(a, "\r\n", "\n") == strings.ReplaceAll(b, "\r\n", "\n")
 }
 
 // planPublish is PlanPublish, which also returns the opened checkout.
@@ -267,8 +264,10 @@ const (
 
 // send pushes the proposal's branch, unless remote has it, and opens its draft
 // pull request, unless remote has one. It returns the pull request as read back,
-// and how it came by it.
-func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote) (*repo.PullRequest, string, error) {
+// and how it came by it. opened is given the number of a pull request that it
+// opens, as soon as GitHub has answered with it.
+func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote,
+	opened func(number int) error) (*repo.PullRequest, string, error) {
 	if !remote.Branch {
 		url := "https://github.com/" + name + ".git"
 		if s.PushURL != nil {
@@ -309,6 +308,9 @@ func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publ
 				return nil, "", fmt.Errorf("open the pull request: %w", err)
 			}
 			number, how = found.Number, pullFound
+		} else if err := opened(number); err != nil {
+			// Before the reading back, which may fail.
+			return nil, "", err
 		}
 	}
 

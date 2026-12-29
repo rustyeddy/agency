@@ -225,11 +225,17 @@ func TestDevelopReviseRefusesAnActiveTarget(t *testing.T) {
 			r := newReviseRig(t)
 			digest := r.approval("--pr-comment", "21")
 			tree := fileBytes(t, r.run.Worktree.Path)
-			release, err := develop.LockTarget("Acme/Tiny", 7, exclusive)
+			// Taken by a process with another home and state directory.
+			home, state := os.Getenv("HOME"), os.Getenv("XDG_STATE_HOME")
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			release, err := develop.LockTarget(t.Context(), r.checkout, "Acme/Tiny", 7, exclusive)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer release()
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_STATE_HOME", state)
 			for _, args := range [][]string{{"--pr-comment", "21"}, {"--pr-comment", "21", "--approve", digest}} {
 				out, err := r.revise(args...)
 				if err == nil || !strings.Contains(err.Error(), "is active") || out != "" {
@@ -306,10 +312,23 @@ func TestDevelopReviseNeedsTheRecordedPullRequest(t *testing.T) {
 	if err := os.RemoveAll(records); err != nil {
 		t.Fatal(err)
 	}
-	out, err := r.revise("--pr-comment", "21")
-	if err == nil || !strings.Contains(err.Error(), "does not record which pull request") || out != "" {
-		t.Fatalf("%v\n%s", err, out)
+	refused := func() {
+		t.Helper()
+		out, err := r.revise("--pr-comment", "21")
+		if err == nil || !strings.Contains(err.Error(), "does not record which pull request") || out != "" {
+			t.Fatalf("%v\n%s", err, out)
+		}
 	}
+	refused()
+
+	// A replacement on the same branch and commit, with the same title and body:
+	// publishing again reuses it, but does not take it for the original.
+	r.has(r.pull())
+	_, digest, _ := r.preview()
+	if out, err := r.publish(digest); err != nil || !strings.Contains(out, "(reused;") || len(r.posts()) != 1 {
+		t.Fatalf("%v, %d posts\n%s", err, len(r.posts()), out)
+	}
+	refused()
 }
 
 func TestDevelopReviseScopeAndFeedback(t *testing.T) {
@@ -512,6 +531,24 @@ func TestDevelopRevisePublishRaces(t *testing.T) {
 		out, err := r.publish(digest)
 		if err == nil || !strings.Contains(err.Error(), "the push failed") || out != "" || r.remoteBranch() != base {
 			t.Fatalf("%v\n%s", err, out)
+		}
+	})
+	t.Run("the pull request has not caught up with the branch", func(t *testing.T) {
+		r := newReviseRig(t)
+		if out, err := r.apply("--pr-comment", "21"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		_, digest := r.publishPreview()
+		r.git("push", "-q", r.bare, r.local()+":refs/heads/"+r.branch)
+		// Its head is still the old one.
+		r.write(filepath.Join(r.gh, "pull"), `{"number":3,"state":"open","merged":false,"html_url":"`+pullURL+
+			`","head":{"ref":"`+r.branch+`","sha":"`+r.head+`","repo":{"full_name":"Acme/Tiny"}},`+
+			`"base":{"ref":"main","sha":"`+r.run.Plan.Base+`","repo":{"full_name":"Acme/Tiny"}}}`)
+		for _, args := range [][]string{nil, {"--approve", digest}} {
+			out, err := runCLI(t, append([]string{"develop", "publish", r.run.RunID}, args...)...)
+			if err == nil || !strings.Contains(err.Error(), "may not have caught up") || out != "" {
+				t.Errorf("%v: %v\n%s", args, err, out)
+			}
 		}
 	})
 	t.Run("already applied", func(t *testing.T) {

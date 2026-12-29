@@ -139,13 +139,13 @@ func onlyRecorded(s sdlc.RevisionStatus) bool {
 
 // abandonRevision gives up the last revision of the run, if it is unfinished,
 // and reports whether it was.
-func abandonRevision(dir string, j journal.Journal, run develop.Report) (develop.Report, bool, error) {
+func abandonRevision(ctx context.Context, dir string, j journal.Journal, run develop.Report) (develop.Report, bool, error) {
 	var none develop.Report
 	attempts, err := revisions(dir, j, run)
 	if err != nil || len(attempts) == 0 || !unfinished(attempts[len(attempts)-1]) {
 		return none, false, err
 	}
-	release, err := develop.LockTarget(run.Plan.Repo, run.Plan.Issue, true)
+	release, err := lockRevised(ctx, run)
 	if err != nil {
 		return none, false, err
 	}
@@ -310,8 +310,15 @@ func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun,
 		}
 	}
 	run, earlier := l.run, l.attempts[:min(n-1, len(l.attempts))]
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	r, local, err := runCheckout(rctx, run)
+	if err != nil {
+		return fail(err)
+	}
+	// Before the revisions are judged: an active one is said to be that.
 	if !locked {
-		busy, err := develop.TargetBusy(run.Plan.Repo, run.Plan.Issue)
+		busy, err := develop.TargetBusy(rctx, local.Root, run.Plan.Repo, run.Plan.Issue)
 		if err != nil {
 			return fail(err)
 		}
@@ -331,12 +338,6 @@ func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun,
 	head := publishedHead(run, earlier)
 	branch, worktree := run.Worktree.Branch, run.Worktree.Path
 
-	rctx, cancel := context.WithTimeout(ctx, readTimeout)
-	defer cancel()
-	r, local, err := runCheckout(rctx, run)
-	if err != nil {
-		return fail(err)
-	}
 	if run.HostChecks && !r.TrustHostChecks {
 		return fail(fmt.Errorf("run %s runs its checks on the host, and the map no longer says trust_host_checks for %s", run.RunID, r.GitHub))
 	}
@@ -421,8 +422,14 @@ func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun,
 }
 
 // lockRevised takes the lock of the run's issue for a revision or its publishing.
-func lockRevised(run develop.Report) (func(), error) {
-	return develop.LockTarget(run.Plan.Repo, run.Plan.Issue, true)
+func lockRevised(ctx context.Context, run develop.Report) (func(), error) {
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	_, local, err := runCheckout(rctx, run)
+	if err != nil {
+		return nil, err
+	}
+	return develop.LockTarget(rctx, local.Root, run.Plan.Repo, run.Plan.Issue, true)
 }
 
 // ApplyRevise plans the revision again and, if digest is that of the plan, runs
@@ -452,7 +459,7 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 			return none, ErrNotApproved
 		}
 	}
-	release, err := lockRevised(l.run)
+	release, err := lockRevised(ctx, l.run)
 	if err != nil {
 		return none, err
 	}

@@ -3,6 +3,7 @@
 package develop
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -10,7 +11,7 @@ import (
 
 // LockTarget is as on Unix. Revisions are not supported here, so a shared lock
 // has nothing to keep out and an exclusive one cannot be had.
-func LockTarget(_ string, _ int, exclusive bool) (release func(), err error) {
+func LockTarget(_ context.Context, _, _ string, _ int, exclusive bool) (release func(), err error) {
 	if exclusive {
 		return nil, fmt.Errorf("revisions are unsupported on %s: %w", runtime.GOOS, errors.ErrUnsupported)
 	}
@@ -18,4 +19,4 @@ func LockTarget(_ string, _ int, exclusive bool) (release func(), err error) {
 }
 
 // TargetBusy reports whether any process holds the lock of the issue.
-func TargetBusy(string, int) (bool, error) { return false, nil }
+func TargetBusy(context.Context, string, string, int) (bool, error) { return false, nil }

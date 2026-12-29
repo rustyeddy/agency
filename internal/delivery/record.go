@@ -47,7 +47,7 @@ func publicationOf(j journal.Journal, runID, repoName, branch string) (publicati
 	rec, err := j.Latest(publicationKind, runID)
 	if errors.Is(err, journal.ErrNotFound) {
 		return p, fmt.Errorf("the journal does not record which pull request run %s was published as, so none can be taken for it: "+
-			"`agency develop publish %s` records it, if the pull request still has the title and body that publish gave it", runID, runID)
+			"it is recorded only when `agency develop publish` opens it, so this run cannot be revised", runID)
 	}
 	if err == nil {
 		err = json.Unmarshal(rec.Payload, &p)

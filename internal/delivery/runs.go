@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -101,7 +102,7 @@ func (s Service) Show(runID string) (develop.Report, error) {
 
 // Abandon gives up an unfinished run for good, or, of an approved run, its
 // unfinished revision; nothing is deleted.
-func (s Service) Abandon(runID string) (develop.Report, error) {
+func (s Service) Abandon(ctx context.Context, runID string) (develop.Report, error) {
 	dir, ro, err := s.ExistingJournal()
 	if err != nil {
 		return develop.Report{}, err
@@ -112,7 +113,7 @@ func (s Service) Abandon(runID string) (develop.Report, error) {
 		return develop.Report{}, err
 	}
 	if loadErr == nil && run.Outcome == develop.OutcomeApproved {
-		report, found, err := abandonRevision(dir, j, run)
+		report, found, err := abandonRevision(ctx, dir, j, run)
 		if found || err != nil {
 			return report, err
 		}

@@ -92,6 +92,12 @@ func (s Service) planUpdate(ctx context.Context, l loadedRun) (plannedUpdate, er
 		return none, fmt.Errorf("pull request %s has moved: its branch is at %q and its head at %q; the revision is of %s on %s",
 			pr.Head.URL, ref, pr.Head.SHA, next, old)
 	}
+	// GitHub may show a push on the branch before it does on the pull request:
+	// neither alone says what is there.
+	if ref != pr.Head.SHA {
+		return none, fmt.Errorf("pull request %s: its branch is at %q and its head at %q; GitHub may not have caught up, "+
+			"so whether the revision is published cannot be told: preview again later", pr.Head.URL, ref, pr.Head.SHA)
+	}
 	required, _, err := local.ChecksAt(rctx, run.Plan.Base, pr.BaseBranch)
 	if err != nil {
 		return none, err
@@ -143,7 +149,7 @@ func (s Service) applyUpdate(ctx context.Context, plan plannedUpdate, digest str
 	if plan.status.State == sdlc.RevisionPublished {
 		return done, nil
 	}
-	release, err := lockRevised(plan.run)
+	release, err := lockRevised(ctx, plan.run)
 	if err != nil {
 		return none, err
 	}

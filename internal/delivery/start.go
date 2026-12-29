@@ -211,7 +211,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		return none, err
 	}
 	// Shared with other runs; it keeps a revision of the issue out.
-	release, err := develop.LockTarget(plan.Repo, plan.Issue, false)
+	release, err := develop.LockTarget(ctx, local.Root, plan.Repo, plan.Issue, false)
 	if err != nil {
 		return none, err
 	}
@@ -278,7 +278,7 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 	if err := local.CheckJournal(dir); err != nil {
 		return none, err
 	}
-	release, err := develop.LockTarget(run.Plan.Repo, run.Plan.Issue, false)
+	release, err := develop.LockTarget(ctx, local.Root, run.Plan.Repo, run.Plan.Issue, false)
 	if err != nil {
 		return none, err
 	}

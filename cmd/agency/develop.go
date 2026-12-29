@@ -129,7 +129,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil || id == "" {
 				return err
 			}
-			report, err := f.service().Abandon(id)
+			report, err := f.service().Abandon(cmd.Context(), id)
 			if err != nil {
 				return err
 			}
