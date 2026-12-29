@@ -11,21 +11,21 @@ import "github.com/rustyeddy/agency/workflows/sdlc/internal/review"
 
 type (
 	// Config describes the review of one pull request.
-	Config   = review.Config
+	Config = review.Config
 	// Workflow is the open review of one pull request.
 	Workflow = review.Workflow
 	// Status describes a review.
-	Status   = review.Status
+	Status = review.Status
 	// Reader reads a pull request.
-	Reader   = review.Reader
+	Reader = review.Reader
 	// Reviewer reviews one commit.
 	Reviewer = review.Reviewer
 	// Input is what a Reviewer is given.
-	Input    = review.Input
+	Input = review.Input
 	// Verdict is a reviewer's answer about one commit.
-	Verdict  = review.Verdict
+	Verdict = review.Verdict
 	// Finding is one thing a reviewer reports.
-	Finding  = review.Finding
+	Finding = review.Finding
 )
 
 // The states of a review.
