@@ -81,15 +81,8 @@ type Publication struct {
 	Update publish.Update `json:"update"`
 }
 
-// RemoteHead is where the remote has the pull request: its branch and, which can
-// lag behind, the pull request itself.
-type RemoteHead struct {
-	Branch      string
-	PullRequest string
-}
-
-// at reports whether both are at sha.
-func (h RemoteHead) at(sha string) bool { return h.Branch == sha && h.PullRequest == sha }
+// RemoteHead is where the remote has the pull request.
+type RemoteHead = github.RemoteHead
 
 // Host does what the workflow cannot: it has no code for models, git or GitHub.
 type Host interface {

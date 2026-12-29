@@ -3,19 +3,16 @@ package revise
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
+	"github.com/rustyeddy/agency/github"
+	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
 func completion(event engine.EventType, payload any) (durable.Completion, error) {
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return durable.Completion{}, fmt.Errorf("encode %s: %w", event, err)
-	}
-	return durable.Completion{Result: engine.Result{Type: event, Data: encoded}, Evidence: encoded}, nil
+	return result.Completion(event, string(event), payload)
 }
 
 var ambiguous = durable.Reconciliation{Outcome: durable.Ambiguous}
@@ -38,39 +35,39 @@ func (a reviser) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 	if err := json.Unmarshal(scheduled.Action.Data, &r); err != nil {
 		return durable.Completion{}, fmt.Errorf("decode revision action: %w", err)
 	}
-	result, err := a.host.Revise(ctx, r)
+	res, err := a.host.Revise(ctx, r)
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		return durable.Completion{}, err
 	}
-	result, err = a.revalidate(ctx, r, result)
+	res, err = a.revalidate(ctx, r, res)
 	if cerr := ctx.Err(); cerr != nil {
 		return durable.Completion{}, cerr
 	}
 	if err != nil {
-		result.Outcome, result.Reason = outcomeStale, fmt.Sprintf("the pull request could not be read again after the revision: %v", err)
+		res.Outcome, res.Reason = outcomeStale, fmt.Sprintf("the pull request could not be read again after the revision: %v", err)
 	}
-	return completion(eventFinished, result)
+	return completion(eventFinished, res)
 }
 
 // revalidate reads the pull request again after a successful revision, which is
 // none if it is no longer at the parent.
-func (a reviser) revalidate(ctx context.Context, r Request, result Result) (Result, error) {
-	if result.Outcome != OutcomeApproved {
-		return result, nil
+func (a reviser) revalidate(ctx context.Context, r Request, res Result) (Result, error) {
+	if res.Outcome != OutcomeApproved {
+		return res, nil
 	}
 	head, err := a.host.Head(ctx, r)
 	if err != nil {
-		return result, err
+		return res, err
 	}
-	if !head.at(r.Parent) {
-		result.Outcome = outcomeStale
-		result.Reason = fmt.Sprintf("the pull request moved during the revision: its branch is at %q and its head at %q, not at %s",
+	if !head.At(r.Parent) {
+		res.Outcome = outcomeStale
+		res.Reason = fmt.Sprintf("the pull request moved during the revision: its branch is at %q and its head at %q, not at %s",
 			head.Branch, head.PullRequest, r.Parent)
 	}
-	return result, nil
+	return res, nil
 }
 
 // Reconcile takes only what was recorded: a revision is never run again, as it
@@ -80,15 +77,15 @@ func (a reviser) Reconcile(ctx context.Context, scheduled engine.ScheduledAction
 	if err := json.Unmarshal(scheduled.Action.Data, &r); err != nil {
 		return ambiguous, fmt.Errorf("decode revision action: %w", err)
 	}
-	result, found, err := a.host.Recorded(ctx, r)
+	res, found, err := a.host.Recorded(ctx, r)
 	if err != nil || !found {
 		return ambiguous, err
 	}
 	// A failed read leaves it to be reconciled again.
-	if result, err = a.revalidate(ctx, r, result); err != nil {
+	if res, err = a.revalidate(ctx, r, res); err != nil {
 		return ambiguous, err
 	}
-	return done(completion(eventFinished, result))
+	return done(completion(eventFinished, res))
 }
 
 // publisher publishes an accepted revision.
@@ -108,36 +105,22 @@ func (a publisher) Execute(ctx context.Context, scheduled engine.ScheduledAction
 	if err := json.Unmarshal(scheduled.Action.Data, &p); err != nil {
 		return durable.Completion{}, fmt.Errorf("decode publish action: %w", err)
 	}
-	old, next := p.Publication.Update.Old, p.Publication.Update.New
-	head, err := a.host.Head(ctx, p.Request)
-	switch {
-	case ctx.Err() != nil:
-		return durable.Completion{}, ctx.Err()
-	case err != nil:
-		return failedPublish("nothing was sent: %v", err)
-	case head.at(next):
-		return completion(eventPublished, publishDone{})
-	case head.Branch == next:
-		return durable.Completion{}, errors.New("the branch has the new commit, but the pull request does not show it yet")
-	case !head.at(old):
-		return failedPublish("nothing was sent: the branch is at %q and the pull request at %q, not at %s", head.Branch, head.PullRequest, old)
+	update := github.FastForward{Old: p.Publication.Update.Old, New: p.Publication.Update.New,
+		Observe: func(ctx context.Context) (github.RemoteHead, error) { return a.host.Head(ctx, p.Request) },
+		Push: func(ctx context.Context, old, new string) error {
+			publication := p.Publication
+			publication.Update.Old, publication.Update.New = old, new
+			return a.host.Push(ctx, p.Request, publication)
+		},
 	}
-	pushErr := a.host.Push(ctx, p.Request, p.Publication)
-	after, err := a.host.Head(ctx, p.Request)
-	if cerr := ctx.Err(); cerr != nil {
-		return durable.Completion{}, cerr
-	}
+	applied, err := update.Apply(ctx)
 	switch {
 	case err != nil:
-		return durable.Completion{}, fmt.Errorf("what became of the push is unknown: %w", errors.Join(err, pushErr))
-	case after.at(next):
-		return completion(eventPublished, publishDone{Pushed: pushErr == nil})
-	case pushErr != nil && after.at(old):
-		return failedPublish("%v", pushErr)
+		return durable.Completion{}, err
+	case applied.Failure != nil:
+		return failedPublish("%v", applied.Failure)
 	}
-	// Anything else, such as a third commit, may follow a push that landed.
-	return durable.Completion{}, errors.Join(fmt.Errorf("what became of the push is unknown: the branch reads back at %q and the pull request at %q",
-		after.Branch, after.PullRequest), pushErr)
+	return completion(eventPublished, publishDone{Pushed: applied.Pushed})
 }
 
 // Reconcile reads the remote. It never pushes: an update that was not applied
@@ -148,12 +131,13 @@ func (a publisher) Reconcile(ctx context.Context, scheduled engine.ScheduledActi
 		return ambiguous, fmt.Errorf("decode publish action: %w", err)
 	}
 	head, err := a.host.Head(ctx, p.Request)
-	switch {
-	case err != nil:
+	if err != nil {
 		return ambiguous, err
-	case head.at(p.Publication.Update.New):
+	}
+	switch head.Readback(p.Publication.Update.Old, p.Publication.Update.New) {
+	case github.ReadbackNew:
 		return done(completion(eventPublished, publishDone{}))
-	case head.at(p.Publication.Update.Old):
+	case github.ReadbackOld:
 		return done(failedPublish("an earlier push was not applied"))
 	}
 	return ambiguous, nil

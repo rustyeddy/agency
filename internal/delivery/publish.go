@@ -195,35 +195,13 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	if err != nil {
 		return none, nil, err
 	}
-	required, _, err := local.ChecksAt(rctx, run.Plan.Base, baseBranch)
-	if err != nil {
-		return none, nil, err
-	}
-	if err := publish.Evidence(run, required); err != nil {
-		return none, nil, fmt.Errorf("run %s cannot be published: %w", runID, err)
-	}
 	branch := run.Worktree.Branch
-	if err := local.BranchIs(rctx, branch, run.Commit); err != nil {
-		return none, nil, err
-	}
-	line, err := local.Commits(rctx, run.Plan.Base, run.Commit)
+	commits, files, err := publicationEvidence(rctx, local, run, publicationRange{
+		subject: "run " + runID, planBase: run.Plan.Base, baseBranch: baseBranch,
+		from: run.Plan.Base, to: run.Commit, branch: branch,
+	})
 	if err != nil {
 		return none, nil, err
-	}
-	changed, err := local.ChangedFiles(rctx, run.Plan.Base, run.Commit)
-	if err != nil {
-		return none, nil, err
-	}
-	commits := make([]publish.Commit, len(line))
-	for i, c := range line {
-		commits[i] = publish.Commit(c)
-	}
-	files := make([]publish.File, len(changed))
-	for i, c := range changed {
-		files[i] = publish.File(c)
-	}
-	if err := scanCommits(rctx, local, run.Plan.Base, line); err != nil {
-		return none, nil, fmt.Errorf("run %s cannot be published: %w", runID, err)
 	}
 	remote, err := local.ReadRemote(rctx, t.GitHub, branch, run.Commit)
 	if err != nil {
@@ -233,6 +211,54 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	// Evidence has seen that the last round has an approving verdict.
 	findings := run.Rounds[len(run.Rounds)-1].Verdict.Findings
 	return Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings}, local, nil
+}
+
+// publicationRange is what one publication would publish.
+type publicationRange struct {
+	subject    string // Of a refusal.
+	planBase   string // The original plan's, whose checks are required.
+	baseBranch string
+	from, to   string // The commits after from, to to.
+	branch     string // The local branch that must be at to; empty if it need not.
+}
+
+// publicationEvidence fails unless report passed the required checks and its
+// review, and the commits of r pass the scan. It returns those commits and the
+// files they change.
+func publicationEvidence(ctx context.Context, local *repo.Repo, report develop.Report, r publicationRange) ([]publish.Commit, []publish.File, error) {
+	required, _, err := local.ChecksAt(ctx, r.planBase, r.baseBranch)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := publish.Evidence(report, required); err != nil {
+		return nil, nil, fmt.Errorf("%s cannot be published: %w", r.subject, err)
+	}
+	if r.branch != "" {
+		if err := local.BranchIs(ctx, r.branch, r.to); err != nil {
+			return nil, nil, err
+		}
+	}
+	// It fails unless to descends from from in one line.
+	line, err := local.Commits(ctx, r.from, r.to)
+	if err != nil {
+		return nil, nil, err
+	}
+	changed, err := local.ChangedFiles(ctx, r.from, r.to)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := scanCommits(ctx, local, r.from, line); err != nil {
+		return nil, nil, fmt.Errorf("%s cannot be published: %w", r.subject, err)
+	}
+	commits := make([]publish.Commit, len(line))
+	for i, c := range line {
+		commits[i] = publish.Commit(c)
+	}
+	files := make([]publish.File, len(changed))
+	for i, c := range changed {
+		files[i] = publish.File(c)
+	}
+	return commits, files, nil
 }
 
 // baseStill returns the name of the default branch of the repository, and fails

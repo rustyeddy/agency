@@ -8,6 +8,7 @@ import (
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/github"
+	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
 // adapter runs the reviewer for the review action.
@@ -89,10 +90,6 @@ func failure(ctx context.Context, result outcome, cause error) (durable.Completi
 	return completion(eventFailed, result)
 }
 
-func completion(event engine.EventType, result outcome) (durable.Completion, error) {
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		return durable.Completion{}, fmt.Errorf("encode review result: %w", err)
-	}
-	return durable.Completion{Result: engine.Result{Type: event, Data: encoded}, Evidence: encoded}, nil
+func completion(event engine.EventType, o outcome) (durable.Completion, error) {
+	return result.Completion(event, "review result", o)
 }

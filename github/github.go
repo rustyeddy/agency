@@ -1,7 +1,7 @@
 // Package github reads the state of one GitHub pull request and the evidence
-// about its head commit. It only reads, and it does not decide whether a pull
-// request may be merged: checks that are pending or failing are reported as
-// they are.
+// about its head commit. It does not decide whether a pull request may be
+// merged: checks that are pending or failing are reported as they are. Its one
+// update, [FastForward], moves a pull request's branch with a push of the host's.
 //
 // It has no transport of its own. The host injects a function that reads a path
 // of GitHub's REST API as JSON.
@@ -127,29 +127,54 @@ func NewReader(get GetFunc) (*Reader, error) {
 
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
+// pullIdentity is what every read of a pull request takes from the reply and
+// checks.
+type pullIdentity struct {
+	Number int    `json:"number"`
+	URL    string `json:"html_url"`
+	State  string `json:"state"`
+}
+
+// head returns the pull request id at sha, its reply's head commit, and whether
+// the reply is about id and well formed.
+func (p pullIdentity) head(id PullRequestID, sha string) (Head, bool) {
+	ok := p.Number == id.Number && isPullURL(p.URL, id) &&
+		(p.State == StateOpen || p.State == StateClosed) && fullSHA.MatchString(sha)
+	return Head{PR: id, URL: p.URL, State: p.State, SHA: sha}, ok
+}
+
+// readPull decodes the reply about the pull request into reply. Each caller
+// declares only the fields it needs.
+func (r *Reader) readPull(ctx context.Context, id PullRequestID, reply any) error {
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	return r.get(ctx, fmt.Sprintf("repos/%s/pulls/%d", id.Repo, id.Number), reply)
+}
+
+func unexpectedPull(id PullRequestID) error {
+	return fmt.Errorf("%w about pull request %s", ErrUnexpectedReply, id)
+}
+
 // Head reads the pull request's state and head commit.
 func (r *Reader) Head(ctx context.Context, id PullRequestID) (Head, error) {
-	if err := id.Validate(); err != nil {
-		return Head{}, err
-	}
 	var reply *struct {
-		Number int    `json:"number"`
-		URL    string `json:"html_url"`
-		State  string `json:"state"`
-		Head   *struct {
+		pullIdentity
+		Head *struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
 	}
-	path := fmt.Sprintf("repos/%s/pulls/%d", id.Repo, id.Number)
-	if err := r.get(ctx, path, &reply); err != nil {
+	if err := r.readPull(ctx, id, &reply); err != nil {
 		return Head{}, err
 	}
-	if reply == nil || reply.Number != id.Number || !isPullURL(reply.URL, id) ||
-		(reply.State != StateOpen && reply.State != StateClosed) ||
-		reply.Head == nil || !fullSHA.MatchString(reply.Head.SHA) {
-		return Head{}, fmt.Errorf("%w about pull request %s", ErrUnexpectedReply, id)
+	if reply == nil || reply.Head == nil {
+		return Head{}, unexpectedPull(id)
 	}
-	return Head{PR: id, URL: reply.URL, State: reply.State, SHA: reply.Head.SHA}, nil
+	head, ok := reply.head(id, reply.Head.SHA)
+	if !ok {
+		return Head{}, unexpectedPull(id)
+	}
+	return head, nil
 }
 
 // isPullURL reports whether url is that of the pull request. GitHub has its own

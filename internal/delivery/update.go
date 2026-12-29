@@ -76,14 +76,7 @@ func (s Service) planUpdate(ctx context.Context, l loadedRun) (plannedUpdate, er
 	if err != nil {
 		return none, err
 	}
-	pr, err := reader.PullRequest(rctx, req.PR)
-	if err != nil {
-		return none, err
-	}
-	if err := samePull(pr, r.GitHub, req.Branch); err != nil {
-		return none, err
-	}
-	ref, err := local.BranchSHA(rctx, r.GitHub, req.Branch)
+	pr, ref, err := readRemote(rctx, local, reader, req.PR, r.GitHub, req.Branch)
 	if err != nil {
 		return none, err
 	}
@@ -98,38 +91,27 @@ func (s Service) planUpdate(ctx context.Context, l loadedRun) (plannedUpdate, er
 		return none, fmt.Errorf("pull request %s: its branch is at %q and its head at %q; GitHub may not have caught up, "+
 			"so whether the revision is published cannot be told: preview again later", pr.Head.URL, ref, pr.Head.SHA)
 	}
-	required, _, err := local.ChecksAt(rctx, run.Plan.Base, pr.BaseBranch)
-	if err != nil {
-		return none, err
+	evidence := publicationRange{
+		subject: fmt.Sprintf("revision %d of run %s", n, run.RunID), planBase: run.Plan.Base, baseBranch: pr.BaseBranch,
+		from: old, to: next,
 	}
-	if err := publish.Evidence(report, required); err != nil {
-		return none, fmt.Errorf("revision %d of run %s cannot be published: %w", n, run.RunID, err)
-	}
+	// Once GitHub has the commit, the local branch may have gone on.
 	if ref != next {
-		if err := local.BranchIs(rctx, req.Branch, next); err != nil {
-			return none, err
-		}
+		evidence.branch = req.Branch
 	}
-	// It fails unless next descends from old in one line.
-	line, err := local.Commits(rctx, old, next)
+	commits, files, err := publicationEvidence(rctx, local, report, evidence)
 	if err != nil {
 		return none, err
 	}
-	changed, err := local.ChangedFiles(rctx, old, next)
-	if err != nil {
-		return none, err
+	// An update has nil, not empty, lists when there is nothing in them.
+	if len(commits) == 0 {
+		commits = nil
 	}
-	if err := scanCommits(rctx, local, old, line); err != nil {
-		return none, fmt.Errorf("revision %d of run %s cannot be published: %w", n, run.RunID, err)
+	if len(files) == 0 {
+		files = nil
 	}
 	update := &publish.Update{Repo: run.Plan.Repo, RunID: run.RunID, Revision: n, Request: req.Digest, Pull: req.PR.Number,
-		URL: pr.Head.URL, Branch: req.Branch, Old: old, New: next}
-	for _, c := range line {
-		update.Commits = append(update.Commits, publish.Commit(c))
-	}
-	for _, c := range changed {
-		update.Files = append(update.Files, publish.File(c))
-	}
+		URL: pr.Head.URL, Branch: req.Branch, Old: old, New: next, Commits: commits, Files: files}
 	return plannedUpdate{
 		publication: Publication{Update: update, Applied: ref == next, Findings: last.Result.Verdict.Findings,
 			Proposal: publish.Proposal{Branch: req.Branch}},

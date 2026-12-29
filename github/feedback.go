@@ -71,9 +71,6 @@ type user struct {
 
 // PullRequest reads the pull request and the branches it joins.
 func (r *Reader) PullRequest(ctx context.Context, id PullRequestID) (Pull, error) {
-	if err := id.Validate(); err != nil {
-		return Pull{}, err
-	}
 	type side struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`
@@ -82,24 +79,23 @@ func (r *Reader) PullRequest(ctx context.Context, id PullRequestID) (Pull, error
 		} `json:"repo"`
 	}
 	var reply *struct {
-		Number int    `json:"number"`
-		URL    string `json:"html_url"`
-		State  string `json:"state"`
-		Merged *bool  `json:"merged"`
-		Head   *side  `json:"head"`
-		Base   *side  `json:"base"`
+		pullIdentity
+		Merged *bool `json:"merged"`
+		Head   *side `json:"head"`
+		Base   *side `json:"base"`
 	}
-	if err := r.get(ctx, fmt.Sprintf("repos/%s/pulls/%d", id.Repo, id.Number), &reply); err != nil {
+	if err := r.readPull(ctx, id, &reply); err != nil {
 		return Pull{}, err
 	}
-	if reply == nil || reply.Number != id.Number || !isPullURL(reply.URL, id) ||
-		(reply.State != StateOpen && reply.State != StateClosed) || reply.Merged == nil ||
-		reply.Head == nil || !fullSHA.MatchString(reply.Head.SHA) || reply.Head.Ref == "" ||
+	if reply == nil || reply.Merged == nil || reply.Head == nil || reply.Head.Ref == "" ||
 		reply.Base == nil || reply.Base.Ref == "" {
-		return Pull{}, fmt.Errorf("%w about pull request %s", ErrUnexpectedReply, id)
+		return Pull{}, unexpectedPull(id)
 	}
-	p := Pull{Head: Head{PR: id, URL: reply.URL, State: reply.State, SHA: reply.Head.SHA},
-		Branch: reply.Head.Ref, BaseBranch: reply.Base.Ref, Merged: *reply.Merged}
+	head, ok := reply.head(id, reply.Head.SHA)
+	if !ok {
+		return Pull{}, unexpectedPull(id)
+	}
+	p := Pull{Head: head, Branch: reply.Head.Ref, BaseBranch: reply.Base.Ref, Merged: *reply.Merged}
 	if reply.Head.Repo != nil {
 		p.HeadRepo = reply.Head.Repo.FullName
 	}

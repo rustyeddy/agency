@@ -194,17 +194,33 @@ func samePull(pr github.Pull, name, branch string) error {
 	return fmt.Errorf("pull request %s cannot be revised: %s", pr.Head.URL, why)
 }
 
-// remoteAt fails unless the pull request id is still the same open one of branch
-// and both it and the branch are at head. It returns its URL.
-func remoteAt(ctx context.Context, local *repo.Repo, reader *github.Reader, id github.PullRequestID, name, branch, head string) (string, error) {
-	pr, err := reader.PullRequest(ctx, id)
-	if err != nil {
-		return "", err
-	}
+// openBranch returns where GitHub has branch, and fails unless pr is still the
+// same open pull request of it.
+func openBranch(ctx context.Context, local *repo.Repo, pr github.Pull, name, branch string) (string, error) {
 	if err := samePull(pr, name, branch); err != nil {
 		return "", err
 	}
-	ref, err := local.BranchSHA(ctx, name, branch)
+	return local.BranchSHA(ctx, name, branch)
+}
+
+// readRemote reads the pull request id and then its branch, as openBranch does.
+// The two may differ: the caller judges that.
+func readRemote(ctx context.Context, local *repo.Repo, reader *github.Reader, id github.PullRequestID, name, branch string) (github.Pull, string, error) {
+	pr, err := reader.PullRequest(ctx, id)
+	if err != nil {
+		return github.Pull{}, "", err
+	}
+	ref, err := openBranch(ctx, local, pr, name, branch)
+	if err != nil {
+		return github.Pull{}, "", err
+	}
+	return pr, ref, nil
+}
+
+// remoteAt fails unless the pull request id is still the same open one of branch
+// and both it and the branch are at head. It returns its URL.
+func remoteAt(ctx context.Context, local *repo.Repo, reader *github.Reader, id github.PullRequestID, name, branch, head string) (string, error) {
+	pr, ref, err := readRemote(ctx, local, reader, id, name, branch)
 	if err != nil {
 		return "", err
 	}
@@ -648,10 +664,7 @@ func (p pullHead) Head(ctx context.Context, id github.PullRequestID) (github.Hea
 	if pr.Head.State != github.StateOpen {
 		return pr.Head, nil
 	}
-	if err := samePull(pr, p.host.name, p.request.Branch); err != nil {
-		return none, err
-	}
-	ref, err := p.host.local.BranchSHA(ctx, p.host.name, p.request.Branch)
+	ref, err := openBranch(ctx, p.host.local, pr, p.host.name, p.request.Branch)
 	if err != nil {
 		return none, err
 	}
@@ -753,14 +766,7 @@ func (h *revisionHost) Head(ctx context.Context, r sdlc.RevisionRequest) (sdlc.R
 	if err != nil {
 		return none, err
 	}
-	pr, err := reader.PullRequest(ctx, r.PR)
-	if err != nil {
-		return none, err
-	}
-	if err := samePull(pr, h.name, r.Branch); err != nil {
-		return none, err
-	}
-	ref, err := h.local.BranchSHA(ctx, h.name, r.Branch)
+	pr, ref, err := readRemote(ctx, h.local, reader, r.PR, h.name, r.Branch)
 	if err != nil {
 		return none, err
 	}

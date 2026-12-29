@@ -2,11 +2,11 @@ package review
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/github"
+	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
 // version names the definition. Change it if the states, the saved data or the
@@ -92,14 +92,6 @@ func cloneData(d data) data {
 	return d
 }
 
-func decode[T any](e engine.Event) (T, error) {
-	var v T
-	if err := json.Unmarshal(e.Data, &v); err != nil {
-		return v, fmt.Errorf("decode %s: %w", e.Type, err)
-	}
-	return v, nil
-}
-
 // moved reports whether observing h ends the current attempt: the pull request
 // is closed, or its head is another one than last observed.
 func moved(d data, h github.Head) bool {
@@ -108,14 +100,14 @@ func moved(d data, h github.Head) bool {
 
 // unchanged guards an observation that leaves the current attempt standing.
 func unchanged(d data, e engine.Event) bool {
-	h, err := decode[github.Head](e)
+	h, err := result.Decode[github.Head](e)
 	return err == nil && !moved(d, h)
 }
 
 func changed(d data, e engine.Event) bool { return !unchanged(d, e) }
 
 func requestsOpen(_ data, e engine.Event) bool {
-	a, err := decode[attempt](e)
+	a, err := result.Decode[attempt](e)
 	return err == nil && a.Evidence.Head.State == github.StateOpen
 }
 
@@ -123,14 +115,14 @@ func requestsClosed(d data, e engine.Event) bool { return !requestsOpen(d, e) }
 
 // current guards a result: one of another attempt is late, and ignored.
 func current(d data, e engine.Event) bool {
-	o, err := decode[outcome](e)
+	o, err := result.Decode[outcome](e)
 	return err == nil && d.Attempt != nil && o.RequestID == d.Attempt.RequestID && o.SHA == d.Attempt.Evidence.Head.SHA
 }
 
 func reset(d *data) { d.Attempt, d.Verdict, d.Failure = nil, nil, "" }
 
 func observe(d *data, e engine.Event) ([]engine.Action, error) {
-	h, err := decode[github.Head](e)
+	h, err := result.Decode[github.Head](e)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +134,7 @@ func observe(d *data, e engine.Event) ([]engine.Action, error) {
 }
 
 func request(d *data, e engine.Event) ([]engine.Action, error) {
-	a, err := decode[attempt](e)
+	a, err := result.Decode[attempt](e)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +149,7 @@ func request(d *data, e engine.Event) ([]engine.Action, error) {
 }
 
 func requestClosed(d *data, e engine.Event) ([]engine.Action, error) {
-	a, err := decode[attempt](e)
+	a, err := result.Decode[attempt](e)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +159,7 @@ func requestClosed(d *data, e engine.Event) ([]engine.Action, error) {
 }
 
 func completed(d *data, e engine.Event) ([]engine.Action, error) {
-	o, err := decode[outcome](e)
+	o, err := result.Decode[outcome](e)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +168,7 @@ func completed(d *data, e engine.Event) ([]engine.Action, error) {
 }
 
 func stale(d *data, e engine.Event) ([]engine.Action, error) {
-	o, err := decode[outcome](e)
+	o, err := result.Decode[outcome](e)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +178,7 @@ func stale(d *data, e engine.Event) ([]engine.Action, error) {
 }
 
 func failed(d *data, e engine.Event) ([]engine.Action, error) {
-	o, err := decode[outcome](e)
+	o, err := result.Decode[outcome](e)
 	if err != nil {
 		return nil, err
 	}

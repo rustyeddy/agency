@@ -2,10 +2,10 @@ package revise
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 
 	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
 // version names the definition. Change it if the states, the saved data or the
@@ -90,14 +90,6 @@ func cloneData(d data) data {
 	return d
 }
 
-func decode[T any](e engine.Event) (T, error) {
-	var v T
-	if err := json.Unmarshal(e.Data, &v); err != nil {
-		return v, fmt.Errorf("decode %s: %w", e.Type, err)
-	}
-	return v, nil
-}
-
 func action(typ string, payload any) ([]engine.Action, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -109,14 +101,14 @@ func action(typ string, payload any) ([]engine.Action, error) {
 func begin(d *data, _ engine.Event) ([]engine.Action, error) { return action(actionRevise, d.Request) }
 
 func accepted(d data, e engine.Event) bool {
-	r, err := decode[Result](e)
+	r, err := result.Decode[Result](e)
 	return err == nil && accept(d.Request, r) == nil
 }
 
 func refused(d data, e engine.Event) bool { return !accepted(d, e) }
 
 func finished(d *data, e engine.Event) ([]engine.Action, error) {
-	r, err := decode[Result](e)
+	r, err := result.Decode[Result](e)
 	if err != nil {
 		return nil, err
 	}
@@ -129,12 +121,12 @@ func finished(d *data, e engine.Event) ([]engine.Action, error) {
 
 // pinned guards a publish: see approves.
 func pinned(d data, e engine.Event) bool {
-	p, err := decode[Publication](e)
+	p, err := result.Decode[Publication](e)
 	return err == nil && approves(d.Request, d.Result, p) == nil
 }
 
 func published(d *data, e engine.Event) ([]engine.Action, error) {
-	done, err := decode[publishDone](e)
+	done, err := result.Decode[publishDone](e)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +135,7 @@ func published(d *data, e engine.Event) ([]engine.Action, error) {
 }
 
 func startPublish(d *data, e engine.Event) ([]engine.Action, error) {
-	p, err := decode[Publication](e)
+	p, err := result.Decode[Publication](e)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +144,7 @@ func startPublish(d *data, e engine.Event) ([]engine.Action, error) {
 }
 
 func unpublished(d *data, e engine.Event) ([]engine.Action, error) {
-	f, err := decode[publishFailed](e)
+	f, err := result.Decode[publishFailed](e)
 	if err != nil {
 		return nil, err
 	}
