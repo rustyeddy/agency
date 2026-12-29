@@ -179,6 +179,60 @@ the author of the change is recommended, not required: override it with
 `roles` (`{"roles": {"Reviewer": {...}}}`). Every role in a configuration needs
 its credential, even one you do not run.
 
+## Embedded durable review
+
+A Go program can also embed a read-only review of an open pull request that
+survives a restart. It is separate from the JSON workflows above and from
+`agency develop`, and no command runs it.
+
+The package `github.com/rustyeddy/agency/workflows/sdlc` provides the workflow,
+and `github.com/rustyeddy/agency/github` reads the pull request through a JSON
+GET function that the host injects. The function has the signature of
+`ReadGitHub` in this module's `internal/repo`; a host in another module writes
+its own. The host also supplies the reviewer, a durable store, and one instance
+ID per pull request.
+
+```go
+reader, err := github.NewReader(get)
+w, err := sdlc.Open(sdlc.Config{
+	Store: store, Instance: "docs-34", Reader: reader, Reviewer: reviewer,
+	PR: github.PullRequestID{Repo: "owner/docs", Number: 34},
+})
+defer w.Close()
+err = w.RequestReview(ctx, "request-1")
+for progressed := true; progressed && err == nil; {
+	progressed, err = w.Step(ctx)
+}
+status := w.Status()
+```
+
+- The states are `awaiting_review`, `reviewing` and `reviewed`. `Refresh` only
+  observes the pull request. Only `RequestReview` schedules a review, and it
+  reads fresh evidence each time, so the same head can be reviewed again.
+  Submitting a request ID again schedules nothing.
+- The evidence, head SHA and request ID are pinned. The head is read again just
+  before and just after the reviewer. A moved head or a closed pull request
+  clears the verdict and needs a new request. A newer request supersedes an
+  unfinished one.
+- A failed read, a reviewer error or an unusable verdict gives no verdict;
+  `Status.Failure` says why, and a new request may follow.
+- A verdict (`APPROVE` or `BLOCKED`) is evidence about one commit. It does not
+  authorize publishing or merging.
+- `Status` shows what was last observed, not GitHub as it is now. Call
+  `Refresh` and `Step` before relying on it.
+
+Limits:
+
+- If a review was started and its outcome is unknown (the process died or the
+  step was cancelled), the instance pauses instead of calling the reviewer
+  again. There is no way to resume it; use a new instance ID.
+- Only the first 100 reviews, check runs and commit statuses can be read. A pull
+  request with 100 or more reviews, or more than 100 check runs or statuses, is
+  an error.
+- An instance saved by another definition version cannot be opened.
+- Nothing is written to GitHub. There is no model provider, coding or revision
+  step, merge authorization or remote execution.
+
 ## Not in this step
 
 Writing code, branches or worktrees, running the repository's checks,

@@ -24,7 +24,7 @@ vet: ## Run go vet
 	$(GO) vet ./...
 
 fmt-check: ## Fail if gofmt would change files
-	@out=$$(gofmt -l cmd internal engine examples); \
+	@out=$$(gofmt -l cmd internal engine examples github workflows); \
 	if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 check: fmt-check vet test ## Run every check
