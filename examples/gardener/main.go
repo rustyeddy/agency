@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/rustyeddy/agency/engine"
@@ -16,11 +18,15 @@ import (
 const (
 	target = "gardener"
 
-	soilMoisture    engine.EventType = "soil.moisture"
-	pumpStatus      engine.EventType = "pump.status"
-	wateringElapsed engine.EventType = "watering.elapsed"
+	soilMoisture  engine.EventType = "soil.moisture"
+	pumpStatus    engine.EventType = "pump.status"
+	alertRecorded engine.EventType = "alert.recorded"
 
 	ineffectiveAction = "watering_ineffective"
+
+	// wateringTimer names the timer of the watering period.
+	wateringTimer  = "watering"
+	wateringPeriod = 3 * time.Minute
 
 	// minimumRise is the rise in moisture, in percentage points, below which
 	// watering counts as ineffective. It is illustrative, not agronomic advice.
@@ -30,10 +36,12 @@ const (
 	timeout = 5 * time.Second
 )
 
-// watering is the data of the machine: moisture readings in percent.
+// watering is the data of the machine: moisture readings in percent, and the
+// generation of the watering timer.
 type watering struct {
-	Baseline int // the latest reading when the pump turned on
-	Latest   int
+	Baseline   int // the latest reading when the pump turned on
+	Latest     int
+	Generation uint64
 }
 
 // clone needs no deep copy, because watering holds no references.
@@ -54,7 +62,8 @@ func recordMoisture(w *watering, e engine.Event) ([]engine.Action, error) {
 	return nil, nil
 }
 
-// startWatering records the baseline when the pump turns on.
+// startWatering records the baseline when the pump turns on, and starts the
+// timer of the watering period.
 func startWatering(w *watering, e engine.Event) ([]engine.Action, error) {
 	var p struct {
 		On *bool `json:"on"`
@@ -66,7 +75,15 @@ func startWatering(w *watering, e engine.Event) ([]engine.Action, error) {
 		return nil, fmt.Errorf("malformed %s payload: on must be true to start watering", e.Type)
 	}
 	w.Baseline = w.Latest
-	return nil, nil
+	w.Generation++
+	return []engine.Action{engine.StartTimer(wateringTimer, w.Generation, e.Timestamp.Add(wateringPeriod))}, nil
+}
+
+// currentWatering reports whether an expiry is that of the current watering
+// period.
+func currentWatering(w watering, e engine.Event) bool {
+	p, err := engine.DecodeTimerExpiry(e)
+	return err == nil && p.Name == wateringTimer && p.Generation == w.Generation
 }
 
 // checkRise requests an alert if the moisture has not risen enough.
@@ -83,59 +100,64 @@ func newDefinition() (*engine.Definition[watering], error) {
 		{From: "ready", Event: soilMoisture, To: "ready", Callback: recordMoisture},
 		{From: "ready", Event: pumpStatus, To: "watering", Callback: startWatering},
 		{From: "watering", Event: soilMoisture, To: "watering", Callback: recordMoisture},
-		{From: "watering", Event: wateringElapsed, To: "checked", Callback: checkRise},
+		{From: "watering", Event: engine.TimerExpired, Guard: currentWatering, To: "checked", Callback: checkRise},
+		{From: "checked", Event: alertRecorded, To: "reported"},
 	})
 }
 
-// recorder is a fake that only remembers the actions requested of it.
+// recorder is a fake executor that only remembers the actions requested of it.
 type recorder struct {
+	mu      sync.Mutex
 	actions []engine.Action
 }
 
-func (r *recorder) record(actions []engine.Action) {
-	r.actions = append(r.actions, actions...)
+func (r *recorder) execute(_ context.Context, a engine.ScheduledAction) (engine.Result, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.actions = append(r.actions, a.Action)
+	return engine.Result{Type: alertRecorded}, nil
 }
 
-// handle applies one event to the machine, then records the requested actions.
-func handle(m *engine.Machine[watering], r *recorder, e engine.Event) error {
-	d, err := m.Decide(e, m.Snapshot().Revision)
-	if err != nil {
-		return fmt.Errorf("event %q: %w", e.ID, err)
-	}
-	if !d.Handled {
-		return fmt.Errorf("event %q: unhandled %s in state %q", e.ID, e.Type, d.From)
-	}
-	if err := m.Commit(d); err != nil {
-		return fmt.Errorf("event %q: %w", e.ID, err)
-	}
-	r.record(d.Actions)
-	return nil
+func (r *recorder) recorded() []engine.Action {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.actions)
 }
 
-// runCycle delivers the events of one watering cycle, through a new dispatcher,
-// to a new machine. It returns the actions recorded, including those recorded
-// before an error.
+// runCycle delivers the events of one watering cycle, through a new runtime, to
+// a new machine, and then lets the watering period expire. It returns the
+// actions recorded, including those recorded before an error.
 func runCycle(ctx context.Context, events []engine.Event) ([]engine.Action, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	if len(events) == 0 {
+		return nil, errors.New("no events")
+	}
 	def, err := newDefinition()
 	if err != nil {
 		return nil, err
 	}
-	m := def.New("idle", watering{})
-	r := &recorder{}
-
-	dispatcher, err := engine.NewDispatcher(1)
+	clock := &manualClock{now: events[0].Timestamp}
+	runtime, err := engine.NewRuntime(1, clock)
 	if err != nil {
 		return nil, err
 	}
-	// Only one event is outstanding at a time, so a send never blocks.
-	handled := make(chan error, 1)
-	err = dispatcher.Subscribe(target, func(_ context.Context, e engine.Event) error {
-		err := handle(m, r, e)
-		handled <- err
-		return err
+	r := &recorder{}
+	if err := runtime.Register(ineffectiveAction, r.execute); err != nil {
+		return nil, err
+	}
+	if err := engine.Attach(runtime, target, def.New("idle", watering{})); err != nil {
+		return nil, err
+	}
+	// The driver has at most one event and one result outstanding, so there is
+	// always room. The observer must not block.
+	handled := make(chan engine.Handling, 2)
+	err = runtime.Observe(func(h engine.Handling) {
+		select {
+		case handled <- h:
+		default:
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -143,81 +165,131 @@ func runCycle(ctx context.Context, events []engine.Event) ([]engine.Action, erro
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	var report engine.DispatchReport
+	var report engine.RuntimeReport
 	var runErr error
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		report, runErr = dispatcher.Run(runCtx)
+		report, runErr = runtime.Run(runCtx)
 	}()
 
-	deliverErr := deliver(ctx, dispatcher, handled, events)
+	driveErr := drive(ctx, runtime, clock, handled, events)
 
-	// Run is always joined. It returns once the handler has, and the handler
-	// never blocks: it does no I/O and handled has room for its one result.
+	// Run is always joined. It returns once the handler and executor have, and
+	// neither blocks.
 	stop()
 	<-stopped
 
-	// If deliver gave up at the deadline, a handler error may still be waiting.
-	// The report omits an error returned after that deadline.
-	var handlerErr error
-	select {
-	case handlerErr = <-handled:
-	default:
+	errs := []error{driveErr, runErr}
+	// If drive gave up early, a handling may still be waiting.
+	for len(handled) > 0 {
+		if err := check(<-handled); err != nil {
+			errs = append(errs, err)
+		}
 	}
-
-	errs := []error{deliverErr, handlerErr, runErr}
-	for name, f := range report.Failures {
+	for name, f := range report.Dispatch.Failures {
 		// Add only a failure that did not already arrive through handled.
 		if !errors.Is(errors.Join(errs...), f.Err) {
 			errs = append(errs, fmt.Errorf("target %q failed on event %q: %w", name, f.EventID, f.Err))
 		}
 	}
-	for name, n := range report.Undelivered {
+	for name, n := range report.Dispatch.Undelivered {
 		errs = append(errs, fmt.Errorf("target %q: %d undelivered events", name, n))
 	}
-	return r.actions, errors.Join(errs...)
+	for _, f := range report.ActionFailures {
+		errs = append(errs, fmt.Errorf("action %q: %w", f.Action.ID, f.Err))
+	}
+	for name, n := range report.Abandoned {
+		errs = append(errs, fmt.Errorf("target %q: %d abandoned actions", name, n))
+	}
+	for name, n := range report.UndeliveredExpiries {
+		errs = append(errs, fmt.Errorf("target %q: %d undelivered timer expiries", name, n))
+	}
+	return r.recorded(), errors.Join(errs...)
 }
 
-// deliver emits the events in order, waiting for the handler to finish each one.
-// Emit alone only acknowledges that an event was queued.
-func deliver(ctx context.Context, d *engine.Dispatcher, handled <-chan error, events []engine.Event) error {
-	select {
-	case <-d.Ready():
-	case <-ctx.Done():
-		return fmt.Errorf("waiting for the dispatcher: %w", ctx.Err())
+// check returns the error of a handling: the one that failed the target, or
+// that the event was not handled.
+func check(h engine.Handling) error {
+	if h.Err != nil {
+		return fmt.Errorf("event %q: %w", h.Event.ID, h.Err)
 	}
+	if !h.Handled {
+		return fmt.Errorf("event %q: unhandled %s", h.Event.ID, h.Event.Type)
+	}
+	return nil
+}
+
+// await waits for the next event to be handled successfully.
+func await(ctx context.Context, handled <-chan engine.Handling, what string) (engine.Handling, error) {
+	select {
+	case h := <-handled:
+		return h, check(h)
+	case <-ctx.Done():
+		return engine.Handling{}, fmt.Errorf("waiting for %s: %w", what, ctx.Err())
+	}
+}
+
+// drive emits the events in order, waiting for each to be handled, then advances
+// the clock to the end of the watering period and waits for what follows. Emit
+// alone only acknowledges that an event was queued.
+func drive(ctx context.Context, r *engine.Runtime, clock *manualClock, handled <-chan engine.Handling, events []engine.Event) error {
+	select {
+	case <-r.Ready():
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for the runtime: %w", ctx.Err())
+	}
+	var deadline time.Time
 	for _, e := range events {
-		if err := d.Emit(ctx, e); err != nil {
+		if err := r.Emit(ctx, e); err != nil {
 			return fmt.Errorf("emit event %q: %w", e.ID, err)
 		}
-		select {
-		case err := <-handled:
-			if err != nil {
-				return err
+		h, err := await(ctx, handled, fmt.Sprintf("event %q", e.ID))
+		if err != nil {
+			return err
+		}
+		for _, a := range h.Actions {
+			if a.Action.Type != engine.ActionStartTimer {
+				continue
 			}
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for event %q: %w", e.ID, ctx.Err())
+			var p engine.TimerExpiry
+			if err := json.Unmarshal(a.Action.Data, &p); err != nil {
+				return fmt.Errorf("action %q: %w", a.ID, err)
+			}
+			deadline = p.Deadline
+		}
+	}
+	if deadline.IsZero() {
+		return errors.New("the events started no watering period")
+	}
+
+	clock.Advance(deadline.Sub(clock.Now()))
+	h, err := await(ctx, handled, "the end of the watering period")
+	if err != nil {
+		return err
+	}
+	// The only action of an expiry is for an executor, whose result returns as
+	// an event.
+	if len(h.Actions) > 0 {
+		if _, err := await(ctx, handled, "the alert result"); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// cycle builds the events of one watering cycle: a reading of 20%, the pump
-// turning on, two more readings and the end of the watering period.
+// cycle builds the sensor events of one watering cycle: a reading of 20%, the
+// pump turning on and two more readings.
 func cycle(name string, start time.Time, first, second int) []engine.Event {
 	event := func(n int, typ engine.EventType, data string) engine.Event {
-		e := engine.Event{
+		return engine.Event{
 			ID:        fmt.Sprintf("%s-%d", name, n),
 			Type:      typ,
 			Source:    "simulation",
 			Target:    target,
 			Timestamp: start.Add(time.Duration(n-1) * time.Minute),
+			Data:      json.RawMessage(data),
 		}
-		if data != "" {
-			e.Data = json.RawMessage(data)
-		}
-		return e
 	}
 	reading := func(n, percent int) engine.Event {
 		return event(n, soilMoisture, fmt.Sprintf(`{"percent":%d}`, percent))
@@ -227,8 +299,6 @@ func cycle(name string, start time.Time, first, second int) []engine.Event {
 		event(2, pumpStatus, `{"on":true}`),
 		reading(3, first),
 		reading(4, second),
-		// Synthetic: the simulation supplies it, and no timer runs.
-		event(5, wateringElapsed, ""),
 	}
 }
 

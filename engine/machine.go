@@ -3,8 +3,8 @@
 // A transition table maps a current state and an event type to a destination,
 // with an optional guard and an optional callback that edits an isolated copy
 // of the data and describes actions. [Machine.Decide] proposes a transition
-// and [Machine.Commit] installs it. The package does not deliver events or
-// execute actions.
+// and [Machine.Commit] installs it. A Machine alone does not deliver events or
+// execute actions; a [Runtime] does both, and runs timers, in memory.
 //
 // Guards and callbacks must be deterministic and free of I/O: they must give
 // the same answer for the same inputs, and must not read the clock, generate
