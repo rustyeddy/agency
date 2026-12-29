@@ -1,0 +1,67 @@
+# ADR 0007: Persist one instance as full snapshots and reconcile unfinished actions
+
+Status: Proposed
+Date: 2026-12-29
+
+## Context
+
+[ADR 0003](0003-durable-actions.md) requires decisions to be committed before
+their actions run, and left the storage backend open. An embedded workflow must
+resume after a process interruption without losing accepted events or blindly
+repeating an external action, and without a database server or broker. See
+[workflow persistence](../workflow-state-machine.md#persistence).
+
+## Decision
+
+The `engine/durable` package runs one instance per `Runner`, deciding with the
+same `Machine.Decide` as in-memory execution.
+
+**Backend.** The store reuses the journal's immutable JSON files, in a directory
+of its own. An embedded database was the alternative; it would add a dependency
+and a second storage format.
+
+**Snapshot per commit.** Each commit appends one record holding the complete
+instance: definition version, state, revision, data, unprocessed events,
+accepted event IDs, actions and timers. One append is therefore one atomic
+commit. A log of changes would be smaller but needs replay and multi-record
+atomicity. Each attempt has a random revision ID, so a commit against a stale
+base always fails, even with identical content. Opaque payloads are stored as
+base64 so that their bytes do not change.
+
+**Owner lock.** A runner holds an exclusive `flock` on the instance until it is
+closed or its process dies.
+
+**Started marker.** An action is saved as `started` before its adapter is
+called. A `pending` action found on restart is safe to execute; a `started` one
+may already have taken effect.
+
+**Reconciliation.** A `started` action is never executed until its adapter has
+reconciled it by action ID and external evidence. `Done` records the completion
+and its result event in one commit. `NotDone` permits execution, and may be
+returned only when the action has not taken effect, no earlier request can still
+take effect, and executing is safe. Anything else is ambiguous.
+
+**Pause.** The runner pauses on an ambiguous outcome, an `Execute` error, an
+unavailable definition version, a rejected decision or a stale commit. A pause
+is held in memory only, so a new `Open` evaluates the cause again. Submitted
+events are still accepted. Opening and restoring call no adapter, guard or
+callback.
+
+## Consequences
+
+An instance resumes from its last commit, and an uncertain external write is
+repeated only when its adapter says that is safe. The runtime still cannot
+guarantee exactly-once effects in an arbitrary external system.
+
+Known limits:
+
+- Every commit stores a full snapshot and keeps all earlier ones. Processed IDs
+  and finished actions are never pruned.
+- A running action delays event handling and timer expiry for its instance.
+- Adapters must tolerate being called again after `NotDone`.
+- Supported only on the platforms with `flock`: Linux, macOS, FreeBSD, NetBSD,
+  OpenBSD and DragonFly BSD.
+- One definition version per runner; there is no migration.
+
+A multi-instance dispatcher, a manual resolve or skip operation, automatic retry,
+compaction and other backends remain open.

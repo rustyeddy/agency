@@ -12,6 +12,7 @@ examples and evolving implementation plans in the [design docs](../sdk-architect
 | [0004](0004-state-machine-api.md) | Proposed | Put the state machine, events and actions in the public `engine` package |
 | [0005](0005-event-dispatcher.md) | Proposed | Deliver events through a bounded channel and one worker per target |
 | [0006](0006-action-execution-and-timers.md) | Proposed | Execute actions serially per target and run timers in memory |
+| [0007](0007-durable-runner.md) | Proposed | Persist one instance as full snapshots and reconcile unfinished actions |
 
 ## Recording a decision
 

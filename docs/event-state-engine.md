@@ -195,8 +195,11 @@ deadline heap and a single wake-up timer for all targets.
 > **Implemented:** an in-memory [`Runtime`](../engine/runtime.go) validates,
 > commits and executes decisions, as described in
 > [ADR 0006](adr/0006-action-execution-and-timers.md). It does not deduplicate
-> event IDs or check executor schemas or policy. The durable runner remains a
-> proposal.
+> event IDs or check executor schemas or policy.
+>
+> **Implemented:** the [`engine/durable`](../engine/durable/runner.go) package
+> runs one instance with saved state, deduplicated events and reconciled
+> actions, as described in [ADR 0007](adr/0007-durable-runner.md).
 
 The table is an ordered collection for display and inspection. Build an
 index by `(From, Event)` at registration. Transitions with the same key

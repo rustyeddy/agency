@@ -4,7 +4,9 @@
 // with an optional guard and an optional callback that edits an isolated copy
 // of the data and describes actions. [Machine.Decide] proposes a transition
 // and [Machine.Commit] installs it. A Machine alone does not deliver events or
-// execute actions; a [Runtime] does both, and runs timers, in memory.
+// execute actions; a [Runtime] does both, and runs timers, in memory. The
+// engine/durable package does the same for one instance with persisted state,
+// so that it survives a process interruption.
 //
 // Guards and callbacks must be deterministic and free of I/O: they must give
 // the same answer for the same inputs, and must not read the clock, generate
@@ -163,6 +165,12 @@ func (d *Definition[C]) Transitions() []Transition[C] {
 // data.
 func (d *Definition[C]) New(state State, data C) *Machine[C] {
 	return &Machine[C]{def: d, state: state, data: d.clone(data)}
+}
+
+// Restore returns a machine in the given state, at the given revision, holding
+// a clone of data. It is for resuming an instance that was saved earlier.
+func (d *Definition[C]) Restore(state State, data C, revision uint64) *Machine[C] {
+	return &Machine[C]{def: d, state: state, data: d.clone(data), revision: revision}
 }
 
 // Snapshot returns the current state and revision and a clone of the data.
