@@ -356,16 +356,7 @@ func (r *Runtime) validate(actions []Action) ([]TimerExpiry, error) {
 	for i, a := range actions {
 		switch a.Type {
 		case ActionStartTimer, ActionCancelTimer:
-			p, err := decodeTimer(a.Data)
-			if err == nil && a.Type == ActionStartTimer {
-				if p.Deadline.IsZero() {
-					err = errors.New("zero deadline")
-				} else {
-					// Some timestamps decode but cannot be encoded again, as
-					// Timers.Start must do for the expiry.
-					_, err = json.Marshal(p)
-				}
-			}
+			p, err := DecodeTimerAction(a)
 			if err != nil {
 				return nil, fmt.Errorf("engine: action %d (%q): %w", i, a.Type, err)
 			}

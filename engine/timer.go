@@ -92,6 +92,30 @@ func DecodeTimerExpiry(e Event) (TimerExpiry, error) {
 	return p, nil
 }
 
+// DecodeTimerAction returns the parameters of an [ActionStartTimer] or
+// [ActionCancelTimer] action. It returns an error for an action of another type,
+// malformed parameters, or a start whose deadline is zero or cannot be encoded
+// again. A cancellation needs no deadline.
+func DecodeTimerAction(a Action) (TimerExpiry, error) {
+	if a.Type != ActionStartTimer && a.Type != ActionCancelTimer {
+		return TimerExpiry{}, fmt.Errorf("engine: action type %q is not a timer action", a.Type)
+	}
+	p, err := decodeTimer(a.Data)
+	if err == nil && a.Type == ActionStartTimer {
+		if p.Deadline.IsZero() {
+			err = errors.New("zero deadline")
+		} else {
+			// Some timestamps decode but cannot be encoded again, as is
+			// necessary for the expiry.
+			_, err = json.Marshal(p)
+		}
+	}
+	if err != nil {
+		return TimerExpiry{}, err
+	}
+	return p, nil
+}
+
 // decodeTimer decodes the parameters common to timer actions and expiries.
 func decodeTimer(data []byte) (TimerExpiry, error) {
 	var p TimerExpiry
