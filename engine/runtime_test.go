@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/engine/enginetest"
 )
 
 // job is the data of the machines in these tests.
@@ -36,7 +37,7 @@ func request(actions ...engine.Action) engine.Callback[job] {
 
 type harness struct {
 	r       *engine.Runtime
-	clock   *manualClock
+	clock   *enginetest.Clock
 	handled chan engine.Handling
 }
 

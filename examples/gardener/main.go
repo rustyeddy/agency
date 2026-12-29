@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/engine/enginetest"
 )
 
 const (
@@ -138,7 +139,7 @@ func runCycle(ctx context.Context, events []engine.Event) ([]engine.Action, erro
 	if err != nil {
 		return nil, err
 	}
-	clock := &manualClock{now: events[0].Timestamp}
+	clock := enginetest.NewClock(events[0].Timestamp)
 	runtime, err := engine.NewRuntime(1, clock)
 	if err != nil {
 		return nil, err
@@ -242,7 +243,7 @@ func await(ctx context.Context, handled <-chan engine.Handling, what string) (en
 // drive emits the events in order, waiting for each to be handled, then advances
 // the clock to the end of the watering period and waits for what follows. Emit
 // alone only acknowledges that an event was queued.
-func drive(ctx context.Context, r *engine.Runtime, clock *manualClock, handled <-chan engine.Handling, events []engine.Event) error {
+func drive(ctx context.Context, r *engine.Runtime, clock *enginetest.Clock, handled <-chan engine.Handling, events []engine.Event) error {
 	select {
 	case <-r.Ready():
 	case <-ctx.Done():
