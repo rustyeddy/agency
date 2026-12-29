@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rustyeddy/agency/engine"
 )
@@ -203,9 +202,6 @@ func (r *Runner[C]) restore(initial engine.State, data C) error {
 			return fmt.Errorf("durable: open instance %q: %w", r.instance, err)
 		}
 	} else {
-		if initial == "" {
-			return errors.New("durable: empty initial state")
-		}
 		encoded, err := json.Marshal(data)
 		if err != nil {
 			return fmt.Errorf("durable: encode initial data: %w", err)
@@ -214,12 +210,12 @@ func (r *Runner[C]) restore(initial engine.State, data C) error {
 		if _, err := decodeData[C](encoded); err != nil {
 			return err
 		}
-		if err := r.commit(snapshot{Format: snapshotFormat, Version: r.version, State: initial, Data: encoded}); err != nil {
+		if err := r.commit(snapshot{Format: snapshotFormat, Version: text(r.version), State: text(initial), Data: encoded}); err != nil {
 			return err
 		}
 	}
 
-	if r.snap.Version != r.version {
+	if string(r.snap.Version) != r.version {
 		r.pause(fmt.Errorf("%w: saved %q, configured %q", ErrDefinitionUnavailable, r.snap.Version, r.version))
 		return nil
 	}
@@ -227,7 +223,7 @@ func (r *Runner[C]) restore(initial engine.State, data C) error {
 	if err != nil {
 		return err
 	}
-	r.machine = r.def.Restore(r.snap.State, decoded, r.snap.Revision)
+	r.machine = r.def.Restore(engine.State(r.snap.State), decoded, r.snap.Revision)
 	return nil
 }
 
@@ -299,12 +295,6 @@ func (r *Runner[C]) Submit(ctx context.Context, event engine.Event) error {
 	case strings.HasPrefix(event.ID, r.instance+"/"):
 		return fmt.Errorf("durable: event ID %q is reserved", event.ID)
 	}
-	// JSON would silently change invalid text, and so break deduplication.
-	for _, s := range []string{event.ID, string(event.Type), event.Source, event.CauseID} {
-		if !utf8.ValidString(s) {
-			return fmt.Errorf("durable: event %q: text %q is not valid UTF-8", event.ID, s)
-		}
-	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -372,7 +362,7 @@ func (r *Runner[C]) prepare(ctx context.Context) (action *storedAction, reconcil
 
 	if i := slices.IndexFunc(r.snap.Actions, func(a storedAction) bool { return a.Status != statusDone }); i >= 0 {
 		a := r.snap.Actions[i]
-		if _, ok := r.adapters[a.Type]; !ok {
+		if _, ok := r.adapters[string(a.Type)]; !ok {
 			return nil, false, false, r.pause(fmt.Errorf("durable: action %q: no adapter for type %q", a.ID, a.Type))
 		}
 		switch a.Status {
@@ -481,9 +471,9 @@ func (r *Runner[C]) handle() error {
 				return r.pause(fmt.Errorf("durable: event %q: action %d (%q): no adapter registered", event.ID, i, a.Type))
 			}
 			next.Actions = append(next.Actions, storedAction{
-				ID:      fmt.Sprintf("%s/%d/%d", r.instance, revision, i),
-				CauseID: event.ID,
-				Type:    a.Type,
+				ID:      text(fmt.Sprintf("%s/%d/%d", r.instance, revision, i)),
+				CauseID: text(event.ID),
+				Type:    text(a.Type),
 				Data:    a.Data,
 				Status:  statusPending,
 			})
@@ -497,21 +487,21 @@ func (r *Runner[C]) handle() error {
 	if err != nil {
 		return r.pause(fmt.Errorf("durable: event %q: %w", event.ID, err))
 	}
-	next.State = decision.To
+	next.State = text(decision.To)
 	next.Data = encoded
 	next.Revision = revision
-	next.Version = r.version
+	next.Version = text(r.version)
 	if err := r.commit(next); err != nil {
 		return err
 	}
-	r.machine = r.def.Restore(next.State, data, revision)
+	r.machine = r.def.Restore(decision.To, data, revision)
 	return nil
 }
 
 // applyTimer changes a timer as [engine.Timers] would.
 func (s *snapshot) applyTimer(actionType string, p engine.TimerExpiry) {
 	if s.Timers == nil {
-		s.Timers = make(map[string]storedTimer)
+		s.Timers = make(timerSet)
 	}
 	t := s.Timers[p.Name]
 	switch {
@@ -534,16 +524,16 @@ func (s *snapshot) applyTimer(actionType string, p engine.TimerExpiry) {
 
 func (r *Runner[C]) scheduled(a storedAction) engine.ScheduledAction {
 	return engine.ScheduledAction{
-		ID:      a.ID,
+		ID:      string(a.ID),
 		Target:  r.instance,
-		CauseID: a.CauseID,
-		Action:  engine.Action{Type: a.Type, Data: bytes.Clone(a.Data)},
+		CauseID: string(a.CauseID),
+		Action:  engine.Action{Type: string(a.Type), Data: bytes.Clone(a.Data)},
 	}
 }
 
 // perform carries out a started action and records its completion.
 func (r *Runner[C]) perform(ctx context.Context, a storedAction, reconcile bool) (bool, error) {
-	adapter := r.adapters[a.Type]
+	adapter := r.adapters[string(a.Type)]
 	if reconcile {
 		found, err := adapter.Reconcile(ctx, r.scheduled(a))
 		if err != nil {
@@ -551,7 +541,7 @@ func (r *Runner[C]) perform(ctx context.Context, a storedAction, reconcile bool)
 		}
 		switch found.Outcome {
 		case Done:
-			return r.complete(a.ID, found.Completion)
+			return r.complete(string(a.ID), found.Completion)
 		case NotDone:
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -567,7 +557,7 @@ func (r *Runner[C]) perform(ctx context.Context, a storedAction, reconcile bool)
 		// The action stays started, so that the next Open reconciles it.
 		return false, r.interrupted(ctx, fmt.Errorf("durable: execute action %q: %w", a.ID, err))
 	}
-	return r.complete(a.ID, completion)
+	return r.complete(string(a.ID), completion)
 }
 
 // interrupted handles an adapter error: it pauses the runner, unless ctx is
@@ -591,7 +581,7 @@ func (r *Runner[C]) complete(id string, c Completion) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	i := slices.IndexFunc(next.Actions, func(a storedAction) bool { return a.ID == id })
+	i := slices.IndexFunc(next.Actions, func(a storedAction) bool { return string(a.ID) == id })
 	if i < 0 {
 		return false, r.pause(fmt.Errorf("durable: action %q is missing", id))
 	}
@@ -601,7 +591,7 @@ func (r *Runner[C]) complete(id string, c Completion) (bool, error) {
 		next.accept(engine.Event{
 			ID:        id + "/result",
 			Type:      c.Result.Type,
-			Source:    next.Actions[i].Type,
+			Source:    string(next.Actions[i].Type),
 			Target:    r.instance,
 			Timestamp: r.clock.Now(),
 			CauseID:   id,
@@ -621,7 +611,9 @@ func (r *Runner[C]) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		progressed, err := r.Step(ctx)
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			// Compared directly: a pause caused by an error that wraps
+			// ctx.Err() must still be returned.
+			if err == ctx.Err() {
 				return nil
 			}
 			return err
@@ -657,7 +649,7 @@ func (r *Runner[C]) wait(ctx context.Context) {
 func (r *Runner[C]) Status() Status[C] {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := Status[C]{State: r.snap.State, Revision: r.snap.Revision, Err: r.paused}
+	s := Status[C]{State: engine.State(r.snap.State), Revision: r.snap.Revision, Err: r.paused}
 	if r.machine != nil {
 		s.Data = r.machine.Snapshot().Data
 	}

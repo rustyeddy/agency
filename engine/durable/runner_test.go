@@ -430,7 +430,7 @@ func TestStaleCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := enginetest.NewClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)).Now()
 	base, err := store.append("doc", position{}, []byte(`{"format":1}`), now)
 	if err != nil {
 		t.Fatal(err)
@@ -476,6 +476,84 @@ func TestPayloadBytesSurviveRestart(t *testing.T) {
 	events := h.r.Status().Events
 	if len(events) != 1 || !bytes.Equal(events[0].Data, []byte(data)) {
 		t.Fatalf("events = %q", events)
+	}
+}
+
+func TestEmptyInitialState(t *testing.T) {
+	h := newHost(t)
+	cfg := h.config()
+	cfg.Instance, cfg.Initial = "empty", ""
+	for range 2 {
+		r, err := Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.Status().State; got != "" {
+			t.Fatalf("state = %q", got)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestNonUTF8StringsSurviveRestart(t *testing.T) {
+	h := newHost(t)
+	cfg := h.config()
+	cfg.Instance, cfg.Version, cfg.Initial = "doc\xff", "v\xfe", "state\xfd"
+	r, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := engine.Event{ID: "e\xff", Type: "note\xfe", Source: "s\xfd", Target: cfg.Instance, CauseID: "c\xfc"}
+	if err := r.Submit(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err = Open(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	if err := r.Submit(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	s := r.Status()
+	if s.Err != nil || s.State != cfg.Initial || len(s.Events) != 1 {
+		t.Fatalf("status = %+v", s)
+	}
+	if got := s.Events[0]; got.ID != e.ID || got.Type != e.Type || got.Source != e.Source || got.Target != e.Target || got.CauseID != e.CauseID {
+		t.Fatalf("event = %+v", got)
+	}
+}
+
+func TestRunReturnsPauseWrappingCancellation(t *testing.T) {
+	h := newHost(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// A callback that fails because ctx was cancelled pauses the runner.
+	def, err := engine.NewDefinition(func(d document) document { return d }, []engine.Transition[document]{
+		{From: "draft", Event: "note", To: "draft", Callback: func(*document, engine.Event) ([]engine.Action, error) {
+			cancel()
+			return nil, ctx.Err()
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := h.config()
+	cfg.Instance, cfg.Definition = "other", def
+	r, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	if err := r.Submit(ctx, engine.Event{ID: "e1", Type: "note", Target: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(ctx); !errors.Is(err, ErrPaused) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v", err)
 	}
 }
 

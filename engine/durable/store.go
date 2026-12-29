@@ -2,13 +2,16 @@ package durable
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -52,27 +55,101 @@ func OpenStore(dir string) (*Store, error) {
 
 // snapshot is the complete saved state of one instance. Every commit stores all
 // of it, so that one record is one atomic commit. Opaque payloads are []byte,
-// encoded as base64, because the journal reformats raw JSON.
+// encoded as base64, because the journal reformats raw JSON. Strings are saved
+// as [text] for a similar reason.
 type snapshot struct {
-	Format   int                    `json:"format"`
-	Version  string                 `json:"definition_version"`
-	State    engine.State           `json:"state"`
-	Revision uint64                 `json:"revision"` // of the machine
-	Data     []byte                 `json:"data"`
-	Inbox    []storedEvent          `json:"inbox"` // unprocessed, oldest first
-	Seen     map[string]bool        `json:"seen"`  // accepted event IDs
-	Actions  []storedAction         `json:"actions"`
-	Timers   map[string]storedTimer `json:"timers"`
+	Format   int            `json:"format"`
+	Version  text           `json:"definition_version"`
+	State    text           `json:"state"`
+	Revision uint64         `json:"revision"` // of the machine
+	Data     []byte         `json:"data"`
+	Inbox    []storedEvent  `json:"inbox"` // unprocessed, oldest first
+	Seen     idSet          `json:"seen"`  // accepted event IDs
+	Actions  []storedAction `json:"actions"`
+	Timers   timerSet       `json:"timers"`
+}
+
+// text is a string saved as base64, because JSON silently changes bytes that are
+// not valid UTF-8.
+type text string
+
+func (t text) MarshalJSON() ([]byte, error) { return json.Marshal([]byte(t)) }
+
+func (t *text) UnmarshalJSON(data []byte) error {
+	var b []byte
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*t = text(b)
+	return nil
+}
+
+// idSet is a set of IDs, saved as a sorted list of [text].
+type idSet map[string]bool
+
+func (s idSet) MarshalJSON() ([]byte, error) {
+	var ids []text
+	for _, id := range slices.Sorted(maps.Keys(s)) {
+		ids = append(ids, text(id))
+	}
+	return json.Marshal(ids)
+}
+
+func (s *idSet) UnmarshalJSON(data []byte) error {
+	var ids []text
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return err
+	}
+	*s = nil
+	if ids != nil {
+		*s = make(idSet, len(ids))
+	}
+	for _, id := range ids {
+		(*s)[string(id)] = true
+	}
+	return nil
+}
+
+// timerSet holds timers by name. It is saved as a list, so that the names are
+// [text].
+type timerSet map[string]storedTimer
+
+type namedTimer struct {
+	Name  text        `json:"name"`
+	Timer storedTimer `json:"timer"`
+}
+
+func (s timerSet) MarshalJSON() ([]byte, error) {
+	var timers []namedTimer
+	for _, name := range slices.Sorted(maps.Keys(s)) {
+		timers = append(timers, namedTimer{Name: text(name), Timer: s[name]})
+	}
+	return json.Marshal(timers)
+}
+
+func (s *timerSet) UnmarshalJSON(data []byte) error {
+	var timers []namedTimer
+	if err := json.Unmarshal(data, &timers); err != nil {
+		return err
+	}
+	*s = nil
+	if timers != nil {
+		*s = make(timerSet, len(timers))
+	}
+	for _, t := range timers {
+		(*s)[string(t.Name)] = t.Timer
+	}
+	return nil
 }
 
 type storedEvent struct {
-	ID        string           `json:"id"`
-	Type      engine.EventType `json:"type"`
-	Source    string           `json:"source"`
-	Target    string           `json:"target"`
-	Timestamp time.Time        `json:"timestamp"`
-	CauseID   string           `json:"cause_id"`
-	Data      []byte           `json:"data"`
+	ID        text      `json:"id"`
+	Type      text      `json:"type"`
+	Source    text      `json:"source"`
+	Target    text      `json:"target"`
+	Timestamp time.Time `json:"timestamp"`
+	CauseID   text      `json:"cause_id"`
+	Data      []byte    `json:"data"`
 }
 
 type actionStatus string
@@ -84,9 +161,9 @@ const (
 )
 
 type storedAction struct {
-	ID       string       `json:"id"`
-	CauseID  string       `json:"cause_id"`
-	Type     string       `json:"type"`
+	ID       text         `json:"id"`
+	CauseID  text         `json:"cause_id"`
+	Type     text         `json:"type"`
 	Data     []byte       `json:"data"`
 	Status   actionStatus `json:"status"`
 	Evidence []byte       `json:"evidence"`
@@ -100,17 +177,17 @@ type storedTimer struct {
 }
 
 func toStored(e engine.Event) storedEvent {
-	return storedEvent{ID: e.ID, Type: e.Type, Source: e.Source, Target: e.Target, Timestamp: e.Timestamp, CauseID: e.CauseID, Data: e.Data}
+	return storedEvent{ID: text(e.ID), Type: text(e.Type), Source: text(e.Source), Target: text(e.Target), Timestamp: e.Timestamp, CauseID: text(e.CauseID), Data: e.Data}
 }
 
 func (e storedEvent) event() engine.Event {
-	return engine.Event{ID: e.ID, Type: e.Type, Source: e.Source, Target: e.Target, Timestamp: e.Timestamp, CauseID: e.CauseID, Data: e.Data}
+	return engine.Event{ID: string(e.ID), Type: engine.EventType(e.Type), Source: string(e.Source), Target: string(e.Target), Timestamp: e.Timestamp, CauseID: string(e.CauseID), Data: e.Data}
 }
 
 // accept appends an event to the inbox and records its ID.
 func (s *snapshot) accept(e engine.Event) {
 	if s.Seen == nil {
-		s.Seen = make(map[string]bool)
+		s.Seen = make(idSet)
 	}
 	s.Seen[e.ID] = true
 	s.Inbox = append(s.Inbox, toStored(e))
@@ -135,16 +212,26 @@ type position struct {
 }
 
 func checkInstance(id string) error {
-	if id == "" || id == "." || id == ".." || len(id) > maxInstance || strings.TrimSpace(id) != id || !utf8.ValidString(id) {
+	if id == "" || id == "." || id == ".." || len(id) > maxInstance || strings.TrimSpace(id) != id {
 		return fmt.Errorf("durable: invalid instance ID %q", id)
 	}
 	return nil
 }
 
+// journalID is the ID of an instance's journal records: the instance ID itself.
+// The journal saves its IDs as JSON strings, so one that is not valid UTF-8 is
+// encoded, with a prefix that makes it longer than any instance ID.
+func journalID(instance string) string {
+	if utf8.ValidString(instance) {
+		return instance
+	}
+	return strings.Repeat("~", maxInstance+1) + base64.RawURLEncoding.EncodeToString([]byte(instance))
+}
+
 // load returns the latest snapshot payload of an instance. It reports false if
 // there is none.
 func (s *Store) load(instance string) ([]byte, position, bool, error) {
-	r, err := s.files.Latest(recordKind, instance)
+	r, err := s.files.Latest(recordKind, journalID(instance))
 	if errors.Is(err, journal.ErrNotFound) {
 		return nil, position{}, false, nil
 	}
@@ -165,9 +252,10 @@ func (s *Store) append(instance string, base position, payload []byte, now time.
 		return position{}, fmt.Errorf("durable: commit instance %q: %w", instance, err)
 	}
 	next := position{seq: base.seq + 1}
-	next.revisionID = fmt.Sprintf("%s@%d-%s", instance, next.seq, hex.EncodeToString(random[:]))
+	id := journalID(instance)
+	next.revisionID = fmt.Sprintf("%s@%d-%s", id, next.seq, hex.EncodeToString(random[:]))
 	err := s.files.Append(journal.Record{
-		ID:                   instance,
+		ID:                   id,
 		Kind:                 recordKind,
 		Revision:             next.seq,
 		RevisionID:           next.revisionID,
