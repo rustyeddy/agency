@@ -3,72 +3,30 @@ package engine_test
 import (
 	"context"
 	"errors"
-	"slices"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/engine/enginetest"
 )
 
 var epoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// manualClock is a clock that moves only when a test advances it.
-type manualClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	alarms []manualAlarm
-	armed  int // Alarm calls so far
+func newClock() *enginetest.Clock { return enginetest.NewClock(epoch) }
+
+// countingClock counts the alarms registered with a clock.
+type countingClock struct {
+	*enginetest.Clock
+	armed atomic.Int64 // Alarm calls so far
 }
 
-type manualAlarm struct {
-	deadline time.Time
-	fired    chan time.Time
+func (c *countingClock) Alarm(deadline time.Time) (<-chan time.Time, func()) {
+	c.armed.Add(1)
+	return c.Clock.Alarm(deadline)
 }
 
-func newClock() *manualClock { return &manualClock{now: epoch} }
-
-func (c *manualClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *manualClock) Alarm(deadline time.Time) (<-chan time.Time, func()) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.armed++
-	fired := make(chan time.Time, 1)
-	if deadline.After(c.now) {
-		c.alarms = append(c.alarms, manualAlarm{deadline, fired})
-	} else {
-		fired <- c.now
-	}
-	return fired, func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.alarms = slices.DeleteFunc(c.alarms, func(a manualAlarm) bool { return a.fired == fired })
-	}
-}
-
-func (c *manualClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-	c.alarms = slices.DeleteFunc(c.alarms, func(a manualAlarm) bool {
-		if a.deadline.After(c.now) {
-			return false
-		}
-		a.fired <- c.now
-		return true
-	})
-}
-
-func (c *manualClock) alarmCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.armed
-}
+func (c *countingClock) alarmCount() int { return int(c.armed.Load()) }
 
 // newTimers returns timers whose expiries arrive on the returned channel.
 func newTimers(t *testing.T, clock engine.Clock) (*engine.Timers, <-chan engine.Event) {
@@ -146,7 +104,7 @@ func TestTimersExpiry(t *testing.T) {
 
 func TestTimersReset(t *testing.T) {
 	ctx := deadline(t)
-	clock := newClock()
+	clock := &countingClock{Clock: newClock()}
 	timers, events := newTimers(t, clock)
 
 	start(t, timers, 1, epoch.Add(time.Minute))
@@ -166,7 +124,7 @@ func TestTimersReset(t *testing.T) {
 
 func TestTimersCancelBeforeDelayedStart(t *testing.T) {
 	ctx := deadline(t)
-	clock := newClock()
+	clock := &countingClock{Clock: newClock()}
 	timers, events := newTimers(t, clock)
 
 	// The cancel arrives first.

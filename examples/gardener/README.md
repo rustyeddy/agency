@@ -20,7 +20,7 @@ Each of the two cycles starts at 20% moisture and then turns the pump on. The
 normal cycle goes on to read 23% and 27%; the ineffective one reads 20% and 20%.
 
 Turning the pump on starts a three-minute timer for the watering period. The
-timer runs on a simulated clock ([`clock.go`](clock.go)) that the program
+timer runs on a simulated clock ([`enginetest.Clock`](../../engine/enginetest/clock.go)) that the program
 advances itself, so no real time passes. If moisture has risen by less than 5
 percentage points when the timer expires, the machine requests a
 `watering_ineffective` action. The threshold is illustrative.
