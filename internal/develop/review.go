@@ -28,6 +28,9 @@ type ReviewInput struct {
 	Previous []Finding // The findings of the previous review, if any.
 	// Rerun is set if a check of Commit failed before Checks, its second run.
 	Rerun *Rerun
+	// Amendments are clarifications of the plan that the operator approved, in a
+	// revision; with the plan they are the scope.
+	Amendments []string
 }
 
 // ReviewResult is what a Reviewer reports.

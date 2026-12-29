@@ -28,7 +28,10 @@ func (f *developFlags) publishCommand(stdout, stderr io.Writer) *cobra.Command {
 			"terminal, ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing,\n" +
 			"publishes exactly that: it pushes the run's commit to its own new branch and opens one\n" +
 			"draft pull request. Without a yes or --approve, it only reads. No ref is updated, forced\n" +
-			"or deleted, and nothing is approved or merged. See docs/develop.md.",
+			"or deleted, and nothing is approved or merged.\n\n" +
+			"For a run with a revision (`agency develop revise`), it is the revision that is published,\n" +
+			"with its own digest: the existing pull request's branch is fast-forwarded from the\n" +
+			"expected head to the approved commit, and nothing else is changed. See docs/develop.md.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)
@@ -51,6 +54,9 @@ func (f *developFlags) publish(ctx context.Context, runID string, approved bool,
 		if err != nil {
 			return err
 		}
+		if plan.Update != nil {
+			return printUpdate(stdout, plan, f.shown)
+		}
 		return printProposal(stdout, plan, f.shown)
 	}
 
@@ -69,6 +75,9 @@ func (f *developFlags) publish(ctx context.Context, runID string, approved bool,
 		return mayBePublished(unfinished.Err, unfinished.Branch)
 	case err != nil:
 		return err
+	}
+	if done.Update != nil {
+		return printUpdated(stdout, done)
 	}
 	if err := printPublished(stdout, done); err != nil {
 		return mayBePublished(err, done.Proposal.Branch)

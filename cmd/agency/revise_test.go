@@ -1,0 +1,341 @@
+//go:build unix
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/rustyeddy/agency/internal/develop"
+	"github.com/rustyeddy/agency/internal/llm"
+)
+
+// reviseRig is a publishRig whose run is published as pull request 3, with one
+// inline review comment, 11, and one top-level comment, 21.
+type reviseRig struct{ *publishRig }
+
+func newReviseRig(t *testing.T) *reviseRig {
+	t.Helper()
+	d := newDevRig(t)
+	d.commit(".agency.json", `{"version":1,"default_branch":"main","checks":["test -f summary.txt"]}`)
+	p := publishing(d, approvedRun(d))
+	_, digest, _ := p.preview()
+	if out, err := p.publish(digest); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	r := &reviseRig{p}
+	r.pullIs("open", "Acme/Tiny")
+	r.write(filepath.Join(r.gh, "live"), r.branch)
+	r.write(filepath.Join(r.gh, "pulls"), `[{"number":3,"state":"open","html_url":"`+pullURL+`"}]`)
+	r.inline(11, r.head, "Please say two.")
+	r.write(filepath.Join(r.gh, "review.5"), `{"id":5,"state":"COMMENTED","commit_id":"`+r.head+`"}`)
+	r.top(21, "Say two, please.")
+	r.coder = func(_ context.Context, dir string) error {
+		return os.WriteFile(filepath.Join(dir, "summary.txt"), []byte("two\n"), 0o644)
+	}
+	return r
+}
+
+func (r *reviseRig) pullIs(state, headRepo string) {
+	r.write(filepath.Join(r.gh, "pull"), `{"number":3,"state":"`+state+`","merged":false,"html_url":"`+pullURL+
+		`","head":{"ref":"`+r.branch+`","sha":"@HEAD@","repo":{"full_name":"`+headRepo+`"}},`+
+		`"base":{"ref":"main","sha":"`+r.run.Plan.Base+`","repo":{"full_name":"Acme/Tiny"}}}`)
+}
+
+func (r *reviseRig) inline(id int, commit, body string) {
+	n := strconv.Itoa(id)
+	r.write(filepath.Join(r.gh, "review-comment."+n), `{"id":`+n+
+		`,"pull_request_url":"https://api.github.com/repos/acme/tiny/pulls/3","pull_request_review_id":5,`+
+		`"user":{"login":"someone"},"body":`+jsonText(body)+`,"commit_id":"`+commit+`","original_commit_id":"`+commit+
+		`","path":"summary.txt","line":1}`)
+}
+
+func (r *reviseRig) top(id int, body string) {
+	n := strconv.Itoa(id)
+	r.write(filepath.Join(r.gh, "comment."+n), `{"id":`+n+
+		`,"issue_url":"https://api.github.com/repos/acme/tiny/issues/3","html_url":"`+pullURL+`#issuecomment-`+n+
+		`","user":{"login":"someone"},"body":`+jsonText(body)+`}`)
+}
+
+func jsonText(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func (r *reviseRig) revise(args ...string) (string, error) {
+	r.t.Helper()
+	return runCLI(r.t, append([]string{"develop", "revise", r.run.RunID}, args...)...)
+}
+
+// approval previews with args and returns the digest.
+func (r *reviseRig) approval(args ...string) string {
+	r.t.Helper()
+	out, err := r.revise(args...)
+	if err != nil {
+		r.t.Fatalf("%v\n%s", err, out)
+	}
+	_, digest, ok := strings.Cut(out, "--approve ")
+	if !ok {
+		r.t.Fatalf("no digest:\n%s", out)
+	}
+	return strings.TrimSpace(digest)
+}
+
+func (r *reviseRig) apply(args ...string) (string, error) {
+	r.t.Helper()
+	return r.revise(append(args, "--approve", r.approval(args...))...)
+}
+
+func (r *reviseRig) remoteBranch() string {
+	r.t.Helper()
+	return r.git("--git-dir="+r.bare, "rev-parse", "refs/heads/"+r.branch)
+}
+
+func (r *reviseRig) local() string {
+	r.t.Helper()
+	return r.git("rev-parse", "refs/heads/"+r.branch)
+}
+
+func TestDevelopRevisePreview(t *testing.T) {
+	r := newReviseRig(t)
+	amendment := filepath.Join(t.TempDir(), "amendment.md")
+	r.write(amendment, "Two is meant.\n")
+	journalDir := filepath.Join(r.state, "agency", "journal")
+	before, tree := fileBytes(t, journalDir), fileBytes(t, r.run.Worktree.Path)
+	refs, remote := r.git("for-each-ref"), r.refs()
+
+	args := []string{"--review-comment", "11", "--pr-comment", "21", "--amendment-file", amendment}
+	out, err := r.revise(args...)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{pullURL, "Remote head:   " + r.head, r.branch, "review comment 11", "pr comment 21",
+		`| "Please say two."`, `| "Say two, please."`, `| "Two is meant."`, "Original plan: digest ", "Nothing was written"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the preview lacks %q:\n%s", want, out)
+		}
+	}
+	if !maps.Equal(before, fileBytes(t, journalDir)) || !maps.Equal(tree, fileBytes(t, r.run.Worktree.Path)) ||
+		r.git("for-each-ref") != refs || r.refs() != remote {
+		t.Error("the preview changed something")
+	}
+
+	digest := r.approval(args...)
+	for name, change := range map[string]func(){
+		"comment":   func() { r.top(21, "Say three.") },
+		"inline":    func() { r.inline(11, r.head, "Say three.") },
+		"amendment": func() { r.write(amendment, "Three is meant.\n") },
+	} {
+		change()
+		out, err := r.revise(append(args, "--approve", digest)...)
+		if err == nil || !strings.Contains(err.Error(), "not what was approved") || out != "" {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
+		r.top(21, "Say two, please.")
+		r.inline(11, r.head, "Please say two.")
+		r.write(amendment, "Two is meant.\n")
+	}
+	if r.local() != r.head {
+		t.Error("the branch moved")
+	}
+}
+
+func TestDevelopReviseRefuses(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(r *reviseRig)
+		args   []string
+		want   string
+	}{
+		"no selection": {func(*reviseRig) {}, nil, "select feedback"},
+		"outdated":     {func(r *reviseRig) { r.inline(11, r.run.Plan.Base, "Old.") }, []string{"--review-comment", "11"}, "outdated"},
+		"draft": {func(r *reviseRig) {
+			r.write(filepath.Join(r.gh, "review.5"), `{"id":5,"state":"PENDING","commit_id":"`+r.head+`"}`)
+		}, []string{"--review-comment", "11"}, "submitted review"},
+		"missing": {func(*reviseRig) {}, []string{"--review-comment", "99"}, "cannot be used"},
+		"of another pull request": {func(r *reviseRig) {
+			r.write(filepath.Join(r.gh, "comment.21"), `{"id":21,"issue_url":"https://api.github.com/repos/acme/tiny/issues/4",`+
+				`"html_url":"https://github.com/acme/tiny/pull/4#issuecomment-21","user":{"login":"x"},"body":"b"}`)
+		}, []string{"--pr-comment", "21"}, "not of this pull request"},
+		"closed": {func(r *reviseRig) { r.pullIs("closed", "Acme/Tiny") }, []string{"--pr-comment", "21"}, "closed"},
+		"fork":   {func(r *reviseRig) { r.pullIs("open", "other/tiny") }, []string{"--pr-comment", "21"}, "fork"},
+		"remote head": {func(r *reviseRig) {
+			r.git("--git-dir="+r.bare, "update-ref", "refs/heads/"+r.branch, r.run.Plan.Base)
+		}, []string{"--pr-comment", "21"}, "last published"},
+		"dirty worktree": {func(r *reviseRig) {
+			r.write(filepath.Join(r.run.Worktree.Path, "mine.txt"), "keep\n")
+		}, []string{"--pr-comment", "21"}, "changes or untracked files"},
+		"no worktree": {func(r *reviseRig) {
+			r.git("worktree", "remove", "--force", r.run.Worktree.Path)
+		}, []string{"--pr-comment", "21"}, "is gone"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newReviseRig(t)
+			c.change(r)
+			out, err := r.revise(c.args...)
+			if err == nil || !strings.Contains(err.Error(), c.want) || out != "" {
+				t.Fatalf("lacks %q: %v\n%s", c.want, err, out)
+			}
+			if _, err := os.Lstat(filepath.Join(r.state, "agency", "journal", "sdlc")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("a revision was recorded: %v", err)
+			}
+		})
+	}
+}
+
+func TestDevelopReviseAndPublish(t *testing.T) {
+	r := newReviseRig(t)
+	out, err := r.apply("--review-comment", "11")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	first := r.local()
+	if first == r.head || r.git("rev-parse", first+"~1") != r.head || !strings.Contains(out, `"state": "ready"`) {
+		t.Fatalf("local %s:\n%s", first, out)
+	}
+	// Nothing was pushed, and the original run is as it was.
+	if r.remoteBranch() != r.head || len(r.posts()) != 1 {
+		t.Error("the revision was published")
+	}
+	if out, err := runCLI(t, "develop", "show", r.run.RunID); err != nil || decodeReport(t, out).Outcome != "approved" {
+		t.Errorf("show: %v\n%s", err, out)
+	}
+	if out, err := r.revise("--pr-comment", "21"); err == nil || !strings.Contains(err.Error(), "waiting to be published") || out != "" {
+		t.Errorf("%v\n%s", err, out)
+	}
+
+	out, digest := r.publishPreview()
+	for _, want := range []string{"Expected old: " + r.head, "New commit:   " + first, "revision 1", pullURL} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the preview lacks %q:\n%s", want, out)
+		}
+	}
+	if out, err := r.publish(strings.Repeat("0", 64)); err == nil || out != "" || r.remoteBranch() != r.head {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	out, err = r.publish(digest)
+	if err != nil || !strings.Contains(out, "(pushed)") || r.remoteBranch() != first || len(r.posts()) != 1 {
+		t.Fatalf("%v, %d posts\n%s", err, len(r.posts()), out)
+	}
+	// Again: nothing is pushed, which would fail here.
+	pushURL = func(string) string { return filepath.Join(r.bare, "none") }
+	if out, err := r.publish(digest); err != nil || !strings.Contains(out, "(was already there)") {
+		t.Fatalf("again: %v\n%s", err, out)
+	}
+	pushURL = func(string) string { return r.bare }
+
+	// A second revision starts at the new head.
+	r.coder = func(_ context.Context, dir string) error {
+		return os.WriteFile(filepath.Join(dir, "summary.txt"), []byte("three\n"), 0o644)
+	}
+	out, err = r.apply("--pr-comment", "21")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	second := r.local()
+	if r.git("rev-parse", second+"~1") != first {
+		t.Fatalf("the second revision is not on the first:\n%s", out)
+	}
+	_, digest = r.publishPreview()
+	if out, err := r.publish(digest); err != nil || r.remoteBranch() != second {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// publishPreview returns the preview of publishing a revision and its digest.
+func (r *reviseRig) publishPreview() (out, digest string) {
+	r.t.Helper()
+	out, err := runCLI(r.t, "develop", "publish", r.run.RunID)
+	if err != nil {
+		r.t.Fatalf("%v\n%s", err, out)
+	}
+	_, digest, ok := strings.Cut(out, "--approve ")
+	if !ok {
+		r.t.Fatalf("no digest:\n%s", out)
+	}
+	return out, strings.TrimSpace(digest)
+}
+
+func TestDevelopReviseCannotPublishAFailure(t *testing.T) {
+	for name, set := range map[string]func(r *reviseRig){
+		"failed check": func(r *reviseRig) {
+			// The check of this run wants summary.txt.
+			r.coder = func(_ context.Context, dir string) error {
+				if err := os.Remove(filepath.Join(dir, "summary.txt")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				return os.WriteFile(filepath.Join(dir, "other.txt"), []byte("x\n"), 0o644)
+			}
+		},
+		"verdict of another commit": func(r *reviseRig) {
+			newAgents = func(string, string) (develop.Coder, develop.Reviewer) { // newDevRig restores it.
+				return develop.FakeCoder{Func: func(ctx context.Context, dir string, _ develop.Task) (develop.Result, error) {
+						return develop.Result{Billing: llm.BillingPlan}, r.coder(ctx, dir)
+					}}, develop.FakeReviewer{Result: develop.ReviewResult{Billing: llm.BillingPlan,
+						Answer: `{"verdict":"APPROVE","commit":"` + r.head + `","findings":[]}`}}
+			}
+		},
+		"plan change": func(r *reviseRig) {
+			newAgents = func(string, string) (develop.Coder, develop.Reviewer) { // newDevRig restores it.
+				return develop.FakeCoder{Result: develop.Result{Billing: llm.BillingPlan,
+					Summary: develop.PlanChangeMarker + " the comment rejects the plan"}}, develop.FakeReviewer{}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newReviseRig(t)
+			set(r)
+			out, err := r.apply("--pr-comment", "21")
+			if err == nil || !strings.Contains(err.Error(), "cannot be published") || !strings.Contains(out, `"state": "rejected"`) {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if _, err := os.Stat(r.run.Worktree.Path); err != nil {
+				t.Errorf("the worktree is gone: %v", err)
+			}
+			out, err = runCLI(t, "develop", "publish", r.run.RunID)
+			if err == nil || !strings.Contains(err.Error(), "nothing to publish") || out != "" || r.remoteBranch() != r.head {
+				t.Errorf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestDevelopRevisePublishRaces(t *testing.T) {
+	t.Run("the remote moves before the push", func(t *testing.T) {
+		r := newReviseRig(t)
+		if out, err := r.apply("--pr-comment", "21"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		_, digest := r.publishPreview()
+		base := r.run.Plan.Base
+		// Called after the remote was verified, just before git pushes.
+		pushURL = func(string) string {
+			r.git("--git-dir="+r.bare, "update-ref", "refs/heads/"+r.branch, base)
+			return r.bare
+		}
+		out, err := r.publish(digest)
+		if err == nil || !strings.Contains(err.Error(), "the push failed") || out != "" || r.remoteBranch() != base {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	})
+	t.Run("already applied", func(t *testing.T) {
+		r := newReviseRig(t)
+		if out, err := r.apply("--pr-comment", "21"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		_, digest := r.publishPreview()
+		r.git("push", "-q", r.bare, r.local()+":refs/heads/"+r.branch)
+		pushURL = func(string) string { return filepath.Join(r.bare, "none") }
+		out, err := r.publish(digest)
+		if err != nil || !strings.Contains(out, "(was already there)") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	})
+}

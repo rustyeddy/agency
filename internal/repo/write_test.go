@@ -29,6 +29,42 @@ func tree(t *testing.T, dir string) map[string]string {
 	return files
 }
 
+func TestPushFastForward(t *testing.T) {
+	ctx := context.Background()
+	r, commit := lineRepo(t)
+	base := commit("base")
+	write(t, filepath.Join(r.Root, "file"), "one\n")
+	old := commit("old")
+	write(t, filepath.Join(r.Root, "file"), "two\n")
+	next := commit("next")
+	bare := filepath.Join(t.TempDir(), "bare.git")
+	git(t, r.Root, "init", "-q", "--bare", bare)
+	git(t, r.Root, "push", "-q", bare, old+":refs/heads/agency/x", base+":refs/heads/agency/moved")
+	bin := t.TempDir()
+	write(t, filepath.Join(bin, "gh"), "#!/bin/sh\nexit 1\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ref := func(name string) string {
+		t.Helper()
+		return git(t, r.Root, "--git-dir="+bare, "rev-parse", "refs/heads/"+name)
+	}
+
+	// The remote is not at old, though the update would be a fast-forward.
+	if err := r.PushFastForward(ctx, bare, old, next, "agency/moved"); err == nil || ref("agency/moved") != base {
+		t.Errorf("a moved branch: %v", err)
+	}
+	// Not a descendant of old.
+	if err := r.PushFastForward(ctx, bare, next, old, "agency/x"); err == nil || ref("agency/x") != old {
+		t.Errorf("backwards: %v", err)
+	}
+	// It does not create a branch.
+	if err := r.PushFastForward(ctx, bare, old, next, "agency/new"); err == nil {
+		t.Error("a branch was made")
+	}
+	if err := r.PushFastForward(ctx, bare, old, next, "agency/x"); err != nil || ref("agency/x") != next {
+		t.Errorf("%v", err)
+	}
+}
+
 func TestPush(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()

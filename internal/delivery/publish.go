@@ -23,6 +23,11 @@ type Publication struct {
 	Proposal publish.Proposal
 	Remote   repo.OnRemote     // What GitHub has already.
 	Findings []develop.Finding // Of the approving review; no part of the proposal.
+
+	// Update is set if the run has a revision: it is what would be published
+	// then, and of the fields above only Findings and Proposal.Branch are set.
+	Update  *publish.Update
+	Applied bool // GitHub has the update's new commit already.
 }
 
 // Published is what ApplyPublish did.
@@ -31,6 +36,8 @@ type Published struct {
 	Pull     *repo.PullRequest // As read back.
 	Pushed   bool              // False if GitHub had the branch already.
 	How      string            // How the pull request was come by, in words.
+	// Update is set if a revision was published: then Pull and How are not.
+	Update *publish.Update
 }
 
 // UnfinishedPublishError is that of a publish that failed once its writes could
@@ -48,14 +55,51 @@ func (e *UnfinishedPublishError) Unwrap() error { return e.Err }
 
 // PlanPublish returns what a publish of the run would do. It only reads.
 func (s Service) PlanPublish(ctx context.Context, runID string) (Publication, error) {
+	update, revised, err := s.revisedRun(runID)
+	if err != nil {
+		return Publication{}, err
+	}
+	if revised {
+		planned, err := s.planUpdate(ctx, update)
+		return planned.publication, err
+	}
 	plan, _, err := s.planPublish(ctx, runID)
 	return plan, err
+}
+
+// revisedRun reads the run and whether it has revisions, which a publish is then
+// of. A run without any is left to the first publication.
+func (s Service) revisedRun(runID string) (loadedRun, bool, error) {
+	dir, j, err := s.ExistingJournal()
+	if err != nil {
+		return loadedRun{}, false, err
+	}
+	run, err := develop.Load(j, runID)
+	if err != nil {
+		return loadedRun{}, false, err
+	}
+	attempts, err := revisions(dir, run)
+	if err != nil {
+		return loadedRun{}, false, err
+	}
+	return loadedRun{dir: dir, journal: j, run: run, attempts: attempts}, len(attempts) > 0, nil
 }
 
 // ApplyPublish plans the publish again and, if digest is that of the proposal,
 // publishes it. Everything up to the comparison of the digests is read-only. An
 // error from the writes on is an *UnfinishedPublishError.
 func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Published, error) {
+	update, revised, err := s.revisedRun(runID)
+	if err != nil {
+		return Published{}, err
+	}
+	if revised {
+		planned, err := s.planUpdate(ctx, update)
+		if err != nil {
+			return Published{}, err
+		}
+		return s.applyUpdate(ctx, planned, digest)
+	}
 	plan, local, err := s.planPublish(ctx, runID)
 	if err != nil {
 		return Published{}, err

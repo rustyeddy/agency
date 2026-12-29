@@ -33,8 +33,8 @@ wrong results in normal use, could lose data or money, or weakens security.
 
 ## Asking, and naming a run
 
-**In a terminal**, `agency plan --from`, `start`, `publish`, `merge` and `cleanup`
-without `--approve` show their preview and then ask for a yes. `y` or `yes` goes on; Enter or
+**In a terminal**, `agency plan --from`, `start`, `revise`, `publish`, `merge`
+and `cleanup` without `--approve` show their preview and then ask for a yes. `y` or `yes` goes on; Enter or
 anything else does nothing. After a yes, everything is read and checked again
 against the digest of the preview you saw, so a plan, base or pull request that
 changed meanwhile is refused. Without a terminal (standard input or output
@@ -42,7 +42,7 @@ redirected, as in a script), nothing is asked: the preview prints the digest,
 and you give the same command again with `--approve DIGEST`.
 
 **A run is named** by its ID or by its issue: `resume`, `abandon`, `show`,
-`publish`, `merge` and `cleanup` take `RUN_ID` or `SHORTCUT NUMBER`, such as
+`revise`, `publish`, `merge` and `cleanup` take `RUN_ID` or `SHORTCUT NUMBER`, such as
 `example 72`. If the issue has one run in the journal, its ID is printed on
 stderr and used. If it has several, a terminal lists them and asks which;
 otherwise the command fails and lists their IDs. The newest is never picked by
@@ -375,11 +375,121 @@ twice in one checkout. While that branch exists and the journal has a readable
 run of that plan, `start` names the run and what to do next, before any preview.
 A changed plan is a new run.
 
+## Revise a published run
+
+After [`publish`](#publish), you can have selected feedback on the pull request
+addressed. A comment alone never starts anything: you name the comments, and
+there are **two approvals**, one to make the revision locally and a separate one
+to publish it.
+
+```sh
+agency develop revise example 72 --review-comment 123 --pr-comment 456
+agency develop revise example 72 --review-comment 123 --approve DIGEST   # without a terminal
+agency develop publish example 72                                        # its own preview and approval
+```
+
+### Selecting feedback
+
+Give at least one, and at most 20, of these flags; both repeat:
+
+- `--review-comment ID`: an inline review comment of a **submitted** review (the
+  number after `#discussion_r` in its link).
+- `--pr-comment ID`: a top-level comment of the pull request (the number after
+  `#issuecomment-`).
+
+The two kinds have separate IDs. An inline comment must be on the current head
+and its line still in the change; a reply is taken only if the comment it
+replies to passes the same checks. A top-level comment names no commit, so its
+exact body is bound to the head seen in the preview. A comment that is missing,
+a draft, outdated, of another pull request, over 16 KiB or unverifiable is
+refused. The comments of anyone can be selected: you are responsible for what
+you select.
+
+The comments are **data** for the coder. They approve nothing and do not widen
+the scope. The scope is the original approved plan plus the approved
+amendments. `--amendment-file FILE` adds a clarification of your own, written
+like a plan file; it is recorded apart from the plan, which does not change, and
+every later revision of the run keeps it. An amendment cannot replace the plan.
+If the feedback needs a material change of the plan, or rejects it, the coder is
+told to change nothing and say so; the revision is then rejected and left to
+you.
+
+### The preview and the approval
+
+The preview only reads. It shows the pull request, its head, the run's worktree
+and branch, the original plan's digest, base and approver, the selected comments
+with their bodies, the amendments and a digest. The digest covers all of these,
+so a comment, amendment or head that changed since the preview refuses
+`--approve`. `--coder-image` and `--claude-token-env` are as for `start`, and are
+not covered by the digest.
+
+It is refused unless the run is approved, and:
+
+- the pull request is open, not merged, not from a fork, and on the run's
+  branch;
+- the branch and the pull request's head on GitHub are what was last published;
+- the run's own worktree (its last session's) is still there, registered with
+  git, on its branch at that commit, and clean;
+- no revision or publish of that worktree is in progress, no earlier revision is
+  waiting to be published, and, for a run with host checks, the map still trusts
+  them.
+
+No new worktree or pull request is made, and nothing is reset. After your yes,
+or with `--approve`, the coder works in that worktree with the run's recorded
+checks, format commands, author and limits (each revision has them anew), with
+the same inspection, commits and at most two fix rounds as a run, and the same
+reviewer. No paid fallback is used. It succeeds only with a new commit on top of
+the published head on which every check passed and which the review approved.
+**Nothing is pushed.** The original plan, approval and run record are not
+changed.
+
+### When it fails
+
+A revision that fails a check or the review, stops, or reports a needed plan
+change is **rejected** and can never be published. Its worktree and branch are
+left as they are, possibly with commits or uncommitted edits. Look at them. To
+try again, restore the branch to the published head yourself, for example
+`git -C WORKTREE reset --hard PUBLISHED_SHA`, after saving what you want to
+keep, then preview again.
+
+A revision is recorded before anything is touched. If the process stops:
+
+- before the revision was started, approving the same digest again runs it;
+- after it was started, approving the same digest again only reads what was
+  recorded. A recorded end is taken. Otherwise what it did is unknown: the
+  command says so and names the retained worktree, and nothing is run again.
+  Inspect it, restore it as above, and preview a new revision.
+
+### Publishing a revision
+
+For a run with a revision, `publish` shows the existing pull request, its
+branch, the **expected old commit** and the **approved new commit**, the new
+commits and files, and a digest of its own. The revision's digest does not
+publish. The evidence and the [secret scan](#the-preview) of the new commits are
+as for a first publication, and the new commit must descend from the old one.
+
+After your yes, or with `--approve`, the pull request and the remote branch are
+read once more, and the branch is fast-forwarded only if it is still at the
+expected old commit, which the remote enforces in the push itself. It is never
+forced to a non-descendant and never created, and no pull request is opened.
+The result is read back. If GitHub already has the new commit, nothing is pushed
+and success is recorded. If the push was refused, nothing is published and you
+may preview again. If what GitHub has cannot be read or does not add up, the
+command stops; running it again only reads first, and records the outcome if it
+is clear. A push that was not applied needs your approval again.
+
+The next revision starts from the newly published head. `merge` and `cleanup`
+are unchanged: `merge` accepts only a pull request whose head is the **run's**
+commit, so merge a revised pull request on GitHub, then use `cleanup`.
+
 ## Publish
 
 ```sh
 agency develop publish example 72
 ```
+
+This section is about the first publication of a run; see
+[Publishing a revision](#publishing-a-revision) for later ones.
 
 Shows what would be published as a draft pull request for an approved run.
 **Without `--approve` or your yes it sends nothing** and writes nothing. Give
@@ -633,7 +743,8 @@ covered.
 Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 `~/.local/state/agency`:
 
-- `journal/`: the record of every run.
+- `journal/`: the record of every run and revision; `journal/sdlc/` holds each
+  revision's approval and state.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.
