@@ -42,7 +42,7 @@ func TestMalformedEvent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
-	// Had the bad reading been skipped, the elapsed event would raise an alert.
+	// Had the bad reading been skipped, the timer expiry would raise an alert.
 	events := ineffectiveCycle()
 	events[2].Data = json.RawMessage(`{"percent":"wet"}`)
 

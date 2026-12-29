@@ -189,8 +189,14 @@ deadline heap and a single wake-up timer for all targets.
 > **Implemented:** the [`engine`](../engine/machine.go) package provides this
 > decision API, split into a shared `Definition` and a per-instance `Machine`
 > as described in [ADR 0004](adr/0004-state-machine-api.md). Its signatures
-> differ from the sketch below in places. The dispatcher and runner remain
-> proposals.
+> differ from the sketch below in places. The dispatcher is described in
+> section 3.
+>
+> **Implemented:** an in-memory [`Runtime`](../engine/runtime.go) validates,
+> commits and executes decisions, as described in
+> [ADR 0006](adr/0006-action-execution-and-timers.md). It does not deduplicate
+> event IDs or check executor schemas or policy. The durable runner remains a
+> proposal.
 
 The table is an ordered collection for display and inspection. Build an
 index by `(From, Event)` at registration. Transitions with the same key
@@ -382,6 +388,11 @@ machine to `Idle`. It requests cleanup and reports failure. No third attempt
 is scheduled.
 
 ## 6. Timers and execution order
+
+> **Implemented:** [`Timers`](../engine/timer.go) and the
+> [`Runtime`](../engine/runtime.go) provide this in memory. The caller supplies
+> each timer generation. See
+> [ADR 0006](adr/0006-action-execution-and-timers.md).
 
 Identify a timer by target and name. Setting it again advances its generation.
 Cancellation applies only to the named generation. The timer service tracks
