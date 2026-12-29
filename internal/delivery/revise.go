@@ -4,8 +4,10 @@ package delivery
 // what the SDLC workflow asks its host to do.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,7 @@ import (
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/internal/reviewverdict"
 	"github.com/rustyeddy/agency/internal/target"
 	"github.com/rustyeddy/agency/workflows/sdlc"
 )
@@ -30,6 +33,9 @@ const maxComments = 20
 
 // revisionStore is where revisions are kept, below the journal.
 const revisionStore = "sdlc"
+
+// abandonedReason is the failure of a revision the operator gave up.
+const abandonedReason = "abandoned by the operator; no worktree, branch or commit was deleted"
 
 // ReviseRequest is a revision as the operator asks for it.
 type ReviseRequest struct {
@@ -47,8 +53,6 @@ type Revision struct {
 	Request   sdlc.RevisionRequest
 	PullURL   string
 	Base      string // The plan's base.
-	Plan      string // The plan's digest.
-	Approver  string // Of the original plan.
 	Amendment string // The new one; empty if none.
 }
 
@@ -75,6 +79,11 @@ func revisionName(run develop.Report, n int) string {
 	return "rev-" + hashed(strings.ToLower(run.Plan.Repo), run.RunID) + "-" + strconv.Itoa(n)
 }
 
+// reviewName is the instance of the review of the candidate of a revision.
+func reviewName(revision, candidate string) string {
+	return revision + "-" + candidate[:min(len(candidate), 16)]
+}
+
 func hashed(fields ...string) string {
 	h := sha256.New()
 	for _, f := range fields {
@@ -84,13 +93,22 @@ func hashed(fields ...string) string {
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
-// revisions reads the saved revisions of the run of the journal in dir, the
+// revisions reads the saved revisions of the run of the journal j in dir, the
 // first one first. It writes nothing.
-func revisions(dir string, run develop.Report) ([]sdlc.RevisionStatus, error) {
+func revisions(dir string, j journal.Journal, run develop.Report) ([]sdlc.RevisionStatus, error) {
 	var out []sdlc.RevisionStatus
 	for n := 1; ; n++ {
-		status, found, err := sdlc.PeekRevision(filepath.Join(dir, revisionStore), revisionName(run, n))
+		name := revisionName(run, n)
+		status, found, err := sdlc.PeekRevision(filepath.Join(dir, revisionStore), name)
 		if err != nil || !found {
+			return out, err
+		}
+		_, err = j.Latest(abandonedKind, name)
+		switch {
+		case err == nil:
+			status.State, status.Failure = sdlc.RevisionRejected, abandonedReason
+			status.Unfinished, status.Started = false, false
+		case !errors.Is(err, journal.ErrNotFound):
 			return out, err
 		}
 		out = append(out, status)
@@ -111,6 +129,47 @@ func publishedHead(run develop.Report, attempts []sdlc.RevisionStatus) string {
 // unfinished reports whether a revision neither gave a commit nor was rejected.
 func unfinished(s sdlc.RevisionStatus) bool {
 	return s.State == sdlc.RevisionApproved || s.State == sdlc.RevisionRevising
+}
+
+// onlyRecorded reports whether an unfinished revision may have had effects, so
+// that it is only reconciled.
+func onlyRecorded(s sdlc.RevisionStatus) bool {
+	return s.State == sdlc.RevisionRevising && !(s.Unfinished && !s.Started)
+}
+
+// abandonRevision gives up the last revision of the run, if it is unfinished,
+// and reports whether it was.
+func abandonRevision(dir string, j journal.Journal, run develop.Report) (develop.Report, bool, error) {
+	var none develop.Report
+	attempts, err := revisions(dir, j, run)
+	if err != nil || len(attempts) == 0 || !unfinished(attempts[len(attempts)-1]) {
+		return none, false, err
+	}
+	release, err := develop.LockTarget(run.Plan.Repo, run.Plan.Issue, true)
+	if err != nil {
+		return none, false, err
+	}
+	defer release()
+	// Again, now that no other can change it.
+	if attempts, err = revisions(dir, j, run); err != nil || !unfinished(attempts[len(attempts)-1]) {
+		return none, false, err
+	}
+	name := revisionName(run, len(attempts))
+	if err := appendOnce(j, abandonedKind, name, struct {
+		Reason string `json:"reason"`
+	}{abandonedReason}); err != nil {
+		return none, false, err
+	}
+	report, found, err := develop.LoadRevision(j, name)
+	if err != nil {
+		return none, false, err
+	}
+	if !found {
+		report = run
+		report.RunID, report.Rounds, report.Calls, report.MeteredUSD, report.Commit = name, nil, nil, nil, ""
+	}
+	report.Outcome, report.Reason = develop.OutcomeAbandoned, abandonedReason
+	return report, true, nil
 }
 
 // prReader reads pull requests of the checkout's GitHub.
@@ -135,6 +194,27 @@ func samePull(pr github.Pull, name, branch string) error {
 	return fmt.Errorf("pull request %s cannot be revised: %s", pr.Head.URL, why)
 }
 
+// remoteAt fails unless the pull request id is still the same open one of branch
+// and both it and the branch are at head. It returns its URL.
+func remoteAt(ctx context.Context, local *repo.Repo, reader *github.Reader, id github.PullRequestID, name, branch, head string) (string, error) {
+	pr, err := reader.PullRequest(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if err := samePull(pr, name, branch); err != nil {
+		return "", err
+	}
+	ref, err := local.BranchSHA(ctx, name, branch)
+	if err != nil {
+		return "", err
+	}
+	if pr.Head.SHA != head || ref != head {
+		return "", fmt.Errorf("pull request %s cannot be revised: its branch is at %q and its head at %q, not at the last published %s",
+			pr.Head.URL, ref, pr.Head.SHA, head)
+	}
+	return pr.Head.URL, nil
+}
+
 // loadedRun is the journal and the run of a revision.
 type loadedRun struct {
 	dir      string
@@ -156,7 +236,7 @@ func (s Service) loadRevised(runID string) (loadedRun, error) {
 	if run.Outcome != develop.OutcomeApproved {
 		return none, fmt.Errorf("run %s is not approved (outcome %q): only a published run can be revised", runID, run.Outcome)
 	}
-	attempts, err := revisions(dir, run)
+	attempts, err := revisions(dir, j, run)
 	if err != nil {
 		return none, err
 	}
@@ -169,18 +249,41 @@ func (s Service) PlanRevise(ctx context.Context, req ReviseRequest) (Revision, e
 	if err != nil {
 		return Revision{}, err
 	}
-	plan, _, _, err := s.planRevise(ctx, req, l, len(l.attempts)+1)
-	if err != nil && len(l.attempts) > 0 {
-		if last := l.attempts[len(l.attempts)-1]; unfinished(last) && last.Started {
-			err = fmt.Errorf("%w\nrevision %d was started and did not finish; its worktree %s is retained. To reconcile it from its record, approve its digest again: %s",
-				err, last.Request.Number, last.Request.Worktree, last.Request.Digest)
-		}
-	}
+	plan, _, _, err := s.planRevise(ctx, req, l, len(l.attempts)+1, false)
 	return plan, err
 }
 
-// planRevise plans the n-th revision of the run.
-func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun, n int) (Revision, target.Repo, *repo.Repo, error) {
+// noActiveRun fails if another run of the issue of the run, or of its worktree,
+// is recorded as unfinished, or may be and cannot be read.
+func noActiveRun(j journal.Journal, run develop.Report) error {
+	ids, err := develop.Runs(j)
+	if err != nil {
+		return err
+	}
+	ofIssue := fmt.Sprintf("develop-issue-%d-", run.Plan.Issue)
+	for _, id := range ids {
+		if id == run.RunID {
+			continue
+		}
+		other, err := develop.Load(j, id)
+		if err != nil {
+			// The ID of a run names its issue.
+			if strings.HasPrefix(id, ofIssue) || !strings.HasPrefix(id, "develop-issue-") {
+				return fmt.Errorf("run %q cannot be read, so it cannot be told that it is not active: %w", id, err)
+			}
+			continue
+		}
+		sameIssue := other.Plan.Issue == run.Plan.Issue && strings.EqualFold(other.Plan.Repo, run.Plan.Repo)
+		if other.Outcome == "" && (sameIssue || other.Worktree.Path == run.Worktree.Path) {
+			return fmt.Errorf("run %s of the same issue or worktree has not finished: resume or abandon it first", id)
+		}
+	}
+	return nil
+}
+
+// planRevise plans the n-th revision of the run. locked says that the caller
+// holds the lock of the run's issue.
+func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun, n int, locked bool) (Revision, target.Repo, *repo.Repo, error) {
 	var none Revision
 	fail := func(err error) (Revision, target.Repo, *repo.Repo, error) { return none, target.Repo{}, nil, err }
 	count := len(req.ReviewComments) + len(req.PRComments)
@@ -207,10 +310,22 @@ func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun,
 		}
 	}
 	run, earlier := l.run, l.attempts[:min(n-1, len(l.attempts))]
+	if !locked {
+		busy, err := develop.TargetBusy(run.Plan.Repo, run.Plan.Issue)
+		if err != nil {
+			return fail(err)
+		}
+		if busy {
+			return fail(fmt.Errorf("%w: issue %d of %s", develop.ErrTargetBusy, run.Plan.Issue, run.Plan.Repo))
+		}
+	}
 	if len(earlier) > 0 {
-		last := earlier[len(earlier)-1]
-		if last.State == sdlc.RevisionReady || last.State == sdlc.RevisionPublishing {
+		switch last := earlier[len(earlier)-1]; {
+		case last.State == sdlc.RevisionReady || last.State == sdlc.RevisionPublishing:
 			return fail(&PendingRevisionError{RunID: run.RunID, Number: last.Request.Number})
+		case unfinished(last):
+			return fail(fmt.Errorf("revision %d of run %s did not finish; its worktree %s is retained. Approve its digest again to take it up (%s), "+
+				"or give it up with `agency develop abandon %s`", last.Request.Number, run.RunID, last.Request.Worktree, last.Request.Digest, run.RunID))
 		}
 	}
 	head := publishedHead(run, earlier)
@@ -228,45 +343,21 @@ func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun,
 	if err := local.CheckJournal(l.dir); err != nil {
 		return fail(err)
 	}
-	others, err := develop.Runs(l.journal)
-	if err != nil {
+	if err := noActiveRun(l.journal, run); err != nil {
 		return fail(err)
 	}
-	for _, id := range others {
-		other, err := develop.Load(l.journal, id)
-		if err == nil && id != run.RunID && other.Outcome == "" && other.Worktree.Path == worktree {
-			return fail(fmt.Errorf("run %s, which has not finished, uses worktree %s", id, worktree))
-		}
-	}
-	found, err := local.ReadPull(rctx, r.GitHub, branch)
+	published, err := publicationOf(l.journal, run.RunID, run.Plan.Repo, branch)
 	if err != nil {
 		return fail(err)
-	}
-	if found == nil {
-		return fail(&NoPullError{Branch: branch})
 	}
 	reader, err := prReader(local)
 	if err != nil {
 		return fail(err)
 	}
-	id := github.PullRequestID{Repo: run.Plan.Repo, Number: found.Number}
-	if len(earlier) > 0 && earlier[0].Request.PR.Number != id.Number {
-		return fail(fmt.Errorf("branch %s now has pull request #%d, not #%d which was revised before", branch, id.Number, earlier[0].Request.PR.Number))
-	}
-	pr, err := reader.PullRequest(rctx, id)
+	id := github.PullRequestID{Repo: run.Plan.Repo, Number: published.Pull}
+	url, err := remoteAt(rctx, local, reader, id, r.GitHub, branch, head)
 	if err != nil {
 		return fail(err)
-	}
-	if err := samePull(pr, r.GitHub, branch); err != nil {
-		return fail(err)
-	}
-	ref, err := local.BranchSHA(rctx, r.GitHub, branch)
-	if err != nil {
-		return fail(err)
-	}
-	if pr.Head.SHA != head || ref != head {
-		return fail(fmt.Errorf("pull request %s cannot be revised: its branch is at %q and its head at %q, not at the last published %s",
-			pr.Head.URL, ref, pr.Head.SHA, head))
 	}
 	if err := develop.CheckRevisionWorktree(rctx, local.Root, run.Plan.Repo, worktree, branch, head, run.Plan.Base); err != nil {
 		return fail(err)
@@ -287,6 +378,10 @@ func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun,
 		}
 		comments = append(comments, comment)
 	}
+	// Again: the feedback is bound to this head.
+	if _, err := remoteAt(rctx, local, reader, id, r.GitHub, branch, head); err != nil {
+		return fail(err)
+	}
 
 	var amendments []string
 	for _, a := range earlier {
@@ -303,48 +398,31 @@ func (s Service) planRevise(ctx context.Context, req ReviseRequest, l loadedRun,
 	for _, c := range run.Rounds[len(run.Rounds)-1].Checks {
 		required = append(required, c.Argv)
 	}
-	request := sdlc.RevisionRequest{Number: n, RunID: run.RunID, PR: id, Parent: head, Branch: branch, Worktree: worktree,
+	approval, err := develop.ApprovalOf(l.journal, run.RunID)
+	if err != nil {
+		return fail(err)
+	}
+	request := sdlc.RevisionRequest{Number: n, RunID: run.RunID, PR: id, PlanDigest: run.PlanDigest,
+		Approver: approval.Approver, ApprovedAt: approval.ApprovedAt, Parent: head, Branch: branch, Worktree: worktree,
 		Comments: comments, Amendments: amendments, Required: required}
-	// Everything the request holds, and the plan it is of.
+	// Everything the request holds, and what else is shown.
 	encoded, err := json.Marshal(struct {
-		Request              sdlc.RevisionRequest
-		Plan, URL, Amendment string
-		Host                 bool
-		Image                string
-	}{request, run.PlanDigest, pr.Head.URL, amendment, run.HostChecks, run.CheckImage})
+		Request        sdlc.RevisionRequest
+		URL, Amendment string
+		Host           bool
+		Image          string
+	}{request, url, amendment, run.HostChecks, run.CheckImage})
 	if err != nil {
 		return fail(err)
 	}
 	sum := sha256.Sum256(append([]byte("agency/develop/revise/v1\n"), encoded...))
 	request.Digest = hex.EncodeToString(sum[:])
-
-	_, j, err := s.ExistingJournal()
-	if err != nil {
-		return fail(err)
-	}
-	approver, err := develop.Approver(j, run.RunID)
-	if err != nil {
-		return fail(err)
-	}
-	return Revision{Request: request, PullURL: pr.Head.URL, Base: run.Plan.Base, Plan: run.PlanDigest,
-		Approver: approver, Amendment: amendment}, r, local, nil
+	return Revision{Request: request, PullURL: url, Base: run.Plan.Base, Amendment: amendment}, r, local, nil
 }
 
-// lockRevisions opens the store of the journal in dir and takes the lock of the
-// run's worktree, which every revision and its publishing holds.
-func lockRevisions(dir, worktree string) (*durable.Store, func() error, error) {
-	store, err := durable.OpenStore(filepath.Join(dir, revisionStore))
-	if err != nil {
-		return nil, nil, err
-	}
-	release, err := sdlc.LockRevisions(store, "lock-"+hashed(worktree))
-	if errors.Is(err, durable.ErrLocked) {
-		return nil, nil, fmt.Errorf("another revision or publish is using worktree %s", worktree)
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	return store, release, nil
+// lockRevised takes the lock of the run's issue for a revision or its publishing.
+func lockRevised(run develop.Report) (func(), error) {
+	return develop.LockTarget(run.Plan.Repo, run.Plan.Issue, true)
 }
 
 // ApplyRevise plans the revision again and, if digest is that of the plan, runs
@@ -358,15 +436,15 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 	if err != nil {
 		return none, err
 	}
-	n, started := len(l.attempts)+1, false
+	n, recorded := len(l.attempts)+1, false
 	if n > 1 {
 		if last := l.attempts[n-2]; unfinished(last) && digest == last.Request.Digest {
-			n, started = n-1, last.Started
+			n, recorded = n-1, onlyRecorded(last)
 		}
 	}
 	// Read-only until the digests are compared.
-	if !started {
-		plan, _, _, err := s.planRevise(ctx, req, l, n)
+	if !recorded {
+		plan, _, _, err := s.planRevise(ctx, req, l, n, false)
 		if err != nil {
 			return none, err
 		}
@@ -374,7 +452,7 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 			return none, ErrNotApproved
 		}
 	}
-	store, release, err := lockRevisions(l.dir, l.run.Worktree.Path)
+	release, err := lockRevised(l.run)
 	if err != nil {
 		return none, err
 	}
@@ -383,15 +461,22 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 	if l, err = s.loadRevised(req.RunID); err != nil {
 		return none, err
 	}
-	host := &revisionHost{service: s, run: l.run}
+	host := &revisionHost{service: s, run: l.run, dir: filepath.Join(l.dir, revisionStore)}
 	var request sdlc.RevisionRequest
-	if started {
-		if len(l.attempts) < n {
+	if recorded {
+		if len(l.attempts) != n || !unfinished(l.attempts[n-1]) {
 			return none, ErrNotApproved
 		}
 		request = l.attempts[n-1].Request
+		rctx, cancel := context.WithTimeout(ctx, readTimeout)
+		defer cancel()
+		r, local, err := runCheckout(rctx, l.run)
+		if err != nil {
+			return none, err
+		}
+		host.local, host.name = local, r.GitHub
 	} else {
-		plan, r, local, err := s.planRevise(ctx, req, l, n)
+		plan, r, local, err := s.planRevise(ctx, req, l, n, true)
 		if err != nil {
 			return none, err
 		}
@@ -404,10 +489,13 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 	if request.Digest != digest {
 		return none, ErrNotApproved
 	}
+	if host.store, err = durable.OpenStore(host.dir); err != nil {
+		return none, err
+	}
 	if host.journal, _, err = s.openJournal(l.dir); err != nil {
 		return none, err
 	}
-	w, err := sdlc.OpenRevision(sdlc.RevisionConfig{Store: store, Instance: revisionName(l.run, n), Request: request, Host: host})
+	w, err := sdlc.OpenRevision(sdlc.RevisionConfig{Store: host.store, Instance: revisionName(l.run, n), Request: request, Host: host})
 	if err != nil {
 		return none, err
 	}
@@ -422,8 +510,8 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 	kept := fmt.Sprintf("worktree %s on branch %s is retained", request.Worktree, request.Branch)
 	switch {
 	case errors.Is(runErr, durable.ErrAmbiguousOutcome) || out.Status.State == sdlc.RevisionRevising:
-		return out, fmt.Errorf("revision %d did not finish and what it did is unknown; %s. Look at it; to start over, restore it to %s yourself and preview again: %w",
-			n, kept, request.Parent, runErr)
+		return out, fmt.Errorf("revision %d did not finish and what it did is unknown; %s. Look at it; to start over, give it up with "+
+			"`agency develop abandon %s`, restore it to %s yourself and preview again: %w", n, kept, request.RunID, request.Parent, runErr)
 	case runErr != nil:
 		return out, fmt.Errorf("revision %d: %w (%s)", n, runErr, kept)
 	case out.Status.State != sdlc.RevisionReady:
@@ -436,11 +524,13 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 type revisionHost struct {
 	service  Service
 	run      develop.Report
+	dir      string // Of the store.
+	store    *durable.Store
 	journal  journal.Journal
-	local    *repo.Repo // Nil if the revision is only reconciled.
-	name     string     // The repository as the map has it.
-	coder    develop.Coder
-	reviewer develop.Reviewer
+	local    *repo.Repo
+	name     string           // The repository as the map has it.
+	coder    develop.Coder    // Nil unless the revision may be run.
+	reviewer develop.Reviewer // As coder.
 	report   *develop.Report
 }
 
@@ -449,15 +539,20 @@ var _ sdlc.RevisionHost = (*revisionHost)(nil)
 // Revise implements sdlc.RevisionHost.
 func (h *revisionHost) Revise(ctx context.Context, r sdlc.RevisionRequest) (sdlc.RevisionResult, error) {
 	var none sdlc.RevisionResult
-	if h.local == nil || h.coder == nil {
+	if h.coder == nil {
 		return none, errors.New("this session can only reconcile the revision")
+	}
+	if r.PlanDigest != h.run.PlanDigest {
+		return sdlc.RevisionResult{Outcome: "refused", Reason: "the run's plan is not the one the revision was approved with"}, nil
 	}
 	comments := make([]develop.RevisionComment, len(r.Comments))
 	for i, c := range r.Comments {
 		comments[i] = develop.RevisionComment{Kind: string(c.Kind), ID: c.ID, Author: c.Author, Path: c.Path, Line: c.Line, Body: c.Body}
 	}
-	report, err := develop.Revise(ctx, h.local.Root, develop.ReviseRequest{ID: revisionName(h.run, r.Number), RunID: r.RunID,
-		Parent: r.Parent, Revision: develop.Revision{Amendments: r.Amendments, Comments: comments}}, h.coder, h.reviewer, h.journal)
+	name := revisionName(h.run, r.Number)
+	reviewer := &durableReviewer{host: h, request: r, name: name, inner: h.reviewer}
+	report, err := develop.Revise(ctx, h.local.Root, develop.ReviseRequest{ID: name, RunID: r.RunID,
+		Parent: r.Parent, Revision: develop.Revision{Amendments: r.Amendments, Comments: comments}}, h.coder, reviewer, h.journal)
 	if cerr := ctx.Err(); cerr != nil {
 		return none, cerr
 	}
@@ -468,11 +563,16 @@ func (h *revisionHost) Revise(ctx context.Context, r sdlc.RevisionRequest) (sdlc
 		return sdlc.RevisionResult{Outcome: "refused", Reason: err.Error()}, nil
 	}
 	h.report = &report
-	return revisionResult(report), nil
+	result, err := h.result(ctx, r, report)
+	if err != nil {
+		result.Outcome, result.Reason = "unverified", err.Error()
+	}
+	return result, nil
 }
 
-// revisionResult is what a report says, of its last round.
-func revisionResult(report develop.Report) sdlc.RevisionResult {
+// result is what a report says, of its last round, with the evidence that its
+// commit descends from the parent, and the verdict of its durable review.
+func (h *revisionHost) result(ctx context.Context, r sdlc.RevisionRequest, report develop.Report) (sdlc.RevisionResult, error) {
 	out := sdlc.RevisionResult{Outcome: string(report.Outcome), Reason: report.Reason, Candidate: report.Commit}
 	if n := len(report.Rounds); n > 0 {
 		last := report.Rounds[n-1]
@@ -484,16 +584,156 @@ func revisionResult(report develop.Report) sdlc.RevisionResult {
 		}
 		out.Verdict = last.Verdict
 	}
-	return out
+	if report.Outcome != develop.OutcomeApproved {
+		return out, nil
+	}
+	out.Verdict = nil
+	review, found, err := sdlc.PeekReview(h.dir, reviewName(revisionName(h.run, r.Number), out.Candidate))
+	if err != nil {
+		return out, fmt.Errorf("read the review of %s: %w", out.Candidate, err)
+	}
+	if found && review.State == sdlc.Reviewed && review.Candidate == out.Candidate {
+		out.Verdict = review.Verdict
+	}
+	line, err := h.local.Commits(ctx, r.Parent, out.Candidate)
+	if err != nil {
+		return out, fmt.Errorf("see that %s descends from %s: %w", out.Candidate, r.Parent, err)
+	}
+	// Commits fails unless they are one line from the first to the second.
+	prev := r.Parent
+	for _, c := range line {
+		out.Line = append(out.Line, sdlc.RevisionLink{SHA: c.SHA, Parent: prev})
+		prev = c.SHA
+	}
+	return out, nil
 }
 
 // Recorded implements sdlc.RevisionHost.
-func (h *revisionHost) Recorded(_ context.Context, r sdlc.RevisionRequest) (sdlc.RevisionResult, bool, error) {
+func (h *revisionHost) Recorded(ctx context.Context, r sdlc.RevisionRequest) (sdlc.RevisionResult, bool, error) {
 	report, found, err := develop.LoadRevision(h.journal, revisionName(h.run, r.Number))
 	if err != nil || !found || report.Outcome == "" {
 		return sdlc.RevisionResult{}, false, err
 	}
-	return revisionResult(report), true, nil
+	result, err := h.result(ctx, r, report)
+	return result, err == nil, err
+}
+
+// pullHead reads the pull request of the revision for its review and its
+// publishing: its head, closed if it is, and else only if the branch agrees.
+type pullHead struct {
+	host    *revisionHost
+	request sdlc.RevisionRequest
+}
+
+var _ sdlc.Reader = pullHead{}
+
+// Head implements sdlc.Reader.
+func (p pullHead) Head(ctx context.Context, id github.PullRequestID) (github.Head, error) {
+	var none github.Head
+	reader, err := prReader(p.host.local)
+	if err != nil {
+		return none, err
+	}
+	pr, err := reader.PullRequest(ctx, id)
+	if err != nil {
+		return none, err
+	}
+	if pr.Head.State != github.StateOpen {
+		return pr.Head, nil
+	}
+	if err := samePull(pr, p.host.name, p.request.Branch); err != nil {
+		return none, err
+	}
+	ref, err := p.host.local.BranchSHA(ctx, p.host.name, p.request.Branch)
+	if err != nil {
+		return none, err
+	}
+	if ref != pr.Head.SHA {
+		return none, fmt.Errorf("the branch is at %q and the pull request at %q", ref, pr.Head.SHA)
+	}
+	return pr.Head, nil
+}
+
+// Evidence implements sdlc.Reader. A candidate is judged by the input pinned
+// with it, so only the head is read.
+func (p pullHead) Evidence(ctx context.Context, id github.PullRequestID) (github.Evidence, error) {
+	head, err := p.Head(ctx, id)
+	return github.Evidence{Head: head}, err
+}
+
+// durableReviewer has each commit of a revision reviewed by a durable SDLC
+// review of its own, whose input is saved before the model is called.
+type durableReviewer struct {
+	host    *revisionHost
+	request sdlc.RevisionRequest
+	name    string // Of the revision.
+	inner   develop.Reviewer
+}
+
+// pinnedReviewer calls the model on what the durable review pinned, and keeps
+// what it answered for the run's accounting.
+type pinnedReviewer struct {
+	inner    develop.Reviewer
+	called   bool
+	result   develop.ReviewResult
+	err      error
+	unusable bool // The answer is no verdict about the candidate.
+}
+
+// Review implements sdlc.Reviewer.
+func (p *pinnedReviewer) Review(ctx context.Context, in sdlc.Input) (sdlc.Verdict, error) {
+	var input develop.ReviewInput
+	if err := gob.NewDecoder(bytes.NewReader(in.Payload)).Decode(&input); err != nil {
+		return sdlc.Verdict{}, fmt.Errorf("decode the pinned review input: %w", err)
+	}
+	if input.Commit != in.Candidate {
+		return sdlc.Verdict{}, errors.New("the pinned review input is of another commit")
+	}
+	p.called = true
+	p.result, p.err = p.inner.Review(ctx, input)
+	if p.err != nil {
+		return sdlc.Verdict{}, p.err
+	}
+	verdict, err := reviewverdict.Parse(p.result.Answer, in.Candidate)
+	p.unusable = err != nil
+	return verdict, err
+}
+
+// Review implements develop.Reviewer.
+func (d *durableReviewer) Review(ctx context.Context, in develop.ReviewInput) (develop.ReviewResult, error) {
+	var none develop.ReviewResult
+	// gob, as it keeps bytes of a diff that are not UTF-8.
+	var payload bytes.Buffer
+	if err := gob.NewEncoder(&payload).Encode(in); err != nil {
+		return none, fmt.Errorf("encode the review input: %w", err)
+	}
+	pinned := &pinnedReviewer{inner: d.inner}
+	w, err := sdlc.Open(sdlc.Config{Store: d.host.store, Instance: reviewName(d.name, in.Commit), PR: d.request.PR,
+		Reader: pullHead{host: d.host, request: d.request}, Reviewer: pinned})
+	if err != nil {
+		return none, err
+	}
+	defer w.Close()
+	err = w.RequestCandidateReview(ctx, "candidate", d.request.Parent, in.Commit, payload.Bytes())
+	for progressed := true; progressed && err == nil; {
+		progressed, err = w.Step(ctx)
+	}
+	status := w.Status()
+	switch {
+	case err != nil:
+		return pinned.result, errors.Join(pinned.err, fmt.Errorf("durable review: %w", err))
+	case !pinned.called:
+		return none, fmt.Errorf("the review did not run: the pull request moved or closed, or could not be read: %s", status.Failure)
+	case status.State == sdlc.Reviewed:
+		return pinned.result, nil
+	case status.Failure == "":
+		return pinned.result, errors.Join(errors.New("the pull request moved or closed during the review"), pinned.err)
+	case pinned.err != nil:
+		return pinned.result, pinned.err
+	case pinned.unusable:
+		return pinned.result, nil // The run says what is wrong with it.
+	}
+	return pinned.result, fmt.Errorf("durable review: %s", status.Failure)
 }
 
 // Head implements sdlc.RevisionHost.
@@ -529,5 +769,5 @@ func (h *revisionHost) Push(ctx context.Context, r sdlc.RevisionRequest, p sdlc.
 	if h.service.PushURL != nil {
 		url = h.service.PushURL(h.name)
 	}
-	return h.local.PushFastForward(ctx, url, p.Old, p.New, r.Branch)
+	return h.local.PushFastForward(ctx, url, p.Update.Old, p.Update.New, r.Branch)
 }

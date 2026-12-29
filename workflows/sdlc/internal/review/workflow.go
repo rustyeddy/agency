@@ -45,9 +45,10 @@ type Status struct {
 	RequestID string
 	Evidence  *github.Evidence
 
-	// Verdict is that of the latest request, about Evidence.Head.SHA. It is nil
-	// unless State is Reviewed.
-	Verdict *Verdict
+	// Verdict is that of the latest request, about Candidate if that is set, and
+	// else about Evidence.Head.SHA. It is nil unless State is Reviewed.
+	Verdict   *Verdict
+	Candidate string
 
 	// Failure is why the latest request gave no verdict.
 	Failure string
@@ -174,6 +175,30 @@ func (w *Workflow) RequestReview(ctx context.Context, id string) error {
 	return w.submit(ctx, "request:"+id, eventRequested, attempt{RequestID: id, Evidence: evidence})
 }
 
+// RequestCandidateReview submits a request to review candidate, a commit that is
+// not published, on top of the pull request's head parent. It reads the pull
+// request and refuses unless it is open at parent. The head is checked again
+// just before and after the reviewer, and the verdict must be about candidate.
+// payload is saved with the request and given to the reviewer.
+func (w *Workflow) RequestCandidateReview(ctx context.Context, id, parent, candidate string, payload []byte) error {
+	switch {
+	case id == "":
+		return errors.New("sdlc: empty request ID")
+	case !fullSHA.MatchString(parent) || !fullSHA.MatchString(candidate) || parent == candidate:
+		return errors.New("sdlc: a candidate review needs a full parent SHA and another full candidate SHA")
+	}
+	w.observing.Lock()
+	defer w.observing.Unlock()
+	evidence, err := w.read(ctx)
+	if err != nil {
+		return err
+	}
+	if evidence.Head.State != github.StateOpen || evidence.Head.SHA != parent {
+		return fmt.Errorf("sdlc: pull request %s is %s at %s, not open at the parent %s", w.pr, evidence.Head.State, evidence.Head.SHA, parent)
+	}
+	return w.submit(ctx, "request:"+id, eventRequested, attempt{RequestID: id, Evidence: evidence, Candidate: candidate, Payload: payload})
+}
+
 // read reads fresh evidence, unless the review is paused.
 func (w *Workflow) read(ctx context.Context) (github.Evidence, error) {
 	if err := w.runner.Status().Err; err != nil {
@@ -213,11 +238,29 @@ func (w *Workflow) Step(ctx context.Context) (bool, error) {
 // Status returns a copy of the current status.
 func (w *Workflow) Status() Status {
 	s := w.runner.Status()
-	status := Status{State: s.State, PR: w.pr, Head: s.Data.Head, Verdict: s.Data.Verdict, Failure: s.Data.Failure, Err: s.Err}
-	if a := s.Data.Attempt; a != nil {
-		status.RequestID, status.Evidence = a.RequestID, &a.Evidence
+	status := statusOf(s.State, s.Data)
+	status.PR, status.Err = w.pr, s.Err
+	return status
+}
+
+func statusOf(state engine.State, d data) Status {
+	status := Status{State: state, PR: d.PR, Head: d.Head, Verdict: d.Verdict, Failure: d.Failure}
+	if a := d.Attempt; a != nil {
+		status.RequestID, status.Evidence, status.Candidate = a.RequestID, &a.Evidence, a.Candidate
 	}
 	return status
+}
+
+// Peek reads a saved review without opening it, and whether there is one.
+func Peek(dir, instance string) (Status, bool, error) {
+	saved, found, err := durable.Peek[data](dir, instance)
+	if err != nil || !found {
+		return Status{}, false, err
+	}
+	if saved.Version != version {
+		return Status{}, false, fmt.Errorf("sdlc: instance %q was saved as %q, and this build reads %q", instance, saved.Version, version)
+	}
+	return statusOf(saved.State, saved.Data), true, nil
 }
 
 // Close waits for a step in progress and releases the instance.

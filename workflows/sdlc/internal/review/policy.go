@@ -28,6 +28,12 @@ type Verdict = reviewverdict.Verdict
 type Input struct {
 	RequestID string
 	Evidence  github.Evidence // Evidence.Head.SHA is the commit to review.
+
+	// Candidate, if set, is the commit to review instead: one that is not
+	// published, on top of Evidence.Head.SHA. Payload is what the host pinned
+	// with the request.
+	Candidate string
+	Payload   []byte
 }
 
 // Reviewer reviews one commit. It changes nothing. It must return when its

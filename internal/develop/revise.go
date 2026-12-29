@@ -123,10 +123,10 @@ func LoadRevision(j journal.Journal, id string) (Report, bool, error) {
 	return loaded(id, s), true, nil
 }
 
-// Approver is who approved the plan of the run.
-func Approver(j journal.Journal, runID string) (string, error) {
+// ApprovalOf is the approval of the plan of the run.
+func ApprovalOf(j journal.Journal, runID string) (Approval, error) {
 	s, _, err := loadState(j, runID)
-	return s.Approval.Approver, err
+	return Approval(s.Approval), err
 }
 
 // CheckRevisionWorktree fails unless the worktree at path is one git has

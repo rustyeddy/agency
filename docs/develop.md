@@ -384,9 +384,15 @@ to publish it.
 
 ```sh
 agency develop revise example 72 --review-comment 123 --pr-comment 456
-agency develop revise example 72 --review-comment 123 --approve DIGEST   # without a terminal
+agency develop revise example 72 --review-comment 123 --pr-comment 456 --approve DIGEST   # without a terminal
 agency develop publish example 72                                        # its own preview and approval
 ```
+
+A revision is of the pull request that the run was first published as, which
+`publish` records in the journal. A run published by an earlier version has no
+record: run `publish` for it again. That records the pull request only if it
+still has the title and body `publish` gave it, and works only while the default
+branch is still at the run's base; otherwise the run cannot be revised.
 
 ### Selecting feedback
 
@@ -397,9 +403,10 @@ Give at least one, and at most 20, of these flags; both repeat:
 - `--pr-comment ID`: a top-level comment of the pull request (the number after
   `#issuecomment-`).
 
-The two kinds have separate IDs. An inline comment must be on the current head
-and its line still in the change; a reply is taken only if the comment it
-replies to passes the same checks. A top-level comment names no commit, so its
+The two kinds have separate IDs. An inline comment and the review it belongs to
+must both be on the current head, and its line still in the change; a reply is
+taken only if the comment it replies to passes the same checks and is on the
+same file and line. A top-level comment names no commit, so its
 exact body is bound to the head seen in the preview. A comment that is missing,
 a draft, outdated, of another pull request, over 16 KiB or unverifiable is
 refused. The comments of anyone can be selected: you are responsible for what
@@ -430,16 +437,26 @@ It is refused unless the run is approved, and:
 - the branch and the pull request's head on GitHub are what was last published;
 - the run's own worktree (its last session's) is still there, registered with
   git, on its branch at that commit, and clean;
-- no revision or publish of that worktree is in progress, no earlier revision is
-  waiting to be published, and, for a run with host checks, the map still trusts
-  them.
+- no run, revision or publish of the same issue is active, from any journal (one
+  lock per repository and issue, in the default state directory, shared by runs
+  and exclusive for revisions);
+- the journal holds no other unfinished run of the issue or the worktree, and no
+  record of such a run that cannot be read;
+- no earlier revision is unfinished or waiting to be published, and, for a run
+  with host checks, the map still trusts them.
+
+A selected comment or amendment is shown line by line, quoted; an empty last line
+`| ""` is a final newline.
 
 No new worktree or pull request is made, and nothing is reset. After your yes,
 or with `--approve`, the coder works in that worktree with the run's recorded
 checks, format commands, author and limits (each revision has them anew), with
 the same inspection, commits and at most two fix rounds as a run, and the same
-reviewer. No paid fallback is used. It succeeds only with a new commit on top of
-the published head on which every check passed and which the review approved.
+reviewer. Each commit is reviewed as a [durable review](sdlc.md#embedded-durable-revision)
+whose input is saved before the model is called. No paid fallback is used. It
+succeeds only with a new commit that descends from the published head, on which
+every check passed and which the review approved, while the pull request stayed
+open at that head.
 **Nothing is pushed.** The original plan, approval and run record are not
 changed.
 
@@ -458,7 +475,10 @@ A revision is recorded before anything is touched. If the process stops:
 - after it was started, approving the same digest again only reads what was
   recorded. A recorded end is taken. Otherwise what it did is unknown: the
   command says so and names the retained worktree, and nothing is run again.
-  Inspect it, restore it as above, and preview a new revision.
+
+An unfinished revision is never replaced by a new one. To give it up, run
+`agency develop abandon RUN_ID`; it can then never be published. Nothing is
+deleted: inspect the worktree, restore it as above, and preview a new revision.
 
 ### Publishing a revision
 
@@ -473,10 +493,17 @@ read once more, and the branch is fast-forwarded only if it is still at the
 expected old commit, which the remote enforces in the push itself. It is never
 forced to a non-descendant and never created, and no pull request is opened.
 The result is read back. If GitHub already has the new commit, nothing is pushed
-and success is recorded. If the push was refused, nothing is published and you
-may preview again. If what GitHub has cannot be read or does not add up, the
-command stops; running it again only reads first, and records the outcome if it
-is clear. A push that was not applied needs your approval again.
+and success is recorded; the command says `pushed` only if its own push moved
+the branch. If the push failed and both the branch and the pull request are
+still at the old commit, nothing is published and you may preview again. If
+what GitHub has cannot be read, or is anything else (another commit, or the
+branch and the pull request disagreeing), the outcome is unknown and the command
+stops.
+
+A publish that was saved and did not finish is taken up only by approving the
+same digest. One that had not started is then carried out. One that had started
+only reads GitHub: the new commit there is success, and the old one means it was
+not applied, which needs your approval again; anything else stays stopped.
 
 The next revision starts from the newly published head. `merge` and `cleanup`
 are unchanged: `merge` accepts only a pull request whose head is the **run's**
@@ -745,6 +772,7 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 
 - `journal/`: the record of every run and revision; `journal/sdlc/` holds each
   revision's approval and state.
+- `locks/`: one empty file per issue that a run or revision has locked.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.

@@ -78,7 +78,7 @@ func (s Service) revisedRun(runID string) (loadedRun, bool, error) {
 	if err != nil {
 		return loadedRun{}, false, err
 	}
-	attempts, err := revisions(dir, run)
+	attempts, err := revisions(dir, j, run)
 	if err != nil {
 		return loadedRun{}, false, err
 	}
@@ -133,7 +133,33 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 	if err != nil {
 		return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: err}
 	}
+	// A pull request that this call did not open counts as the run's only if it
+	// holds the text that publishing gives it.
+	if how == pullOpened || pr.Title == proposal.Title && sameLines(pr.Body, proposal.Body) {
+		if err := s.recordPublication(runID, proposal, pr.Number); err != nil {
+			return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: fmt.Errorf("record the publication: %w", err)}
+		}
+	}
 	return Published{Proposal: proposal, Pull: pr, Pushed: !remote.Branch, How: how}, nil
+}
+
+// recordPublication keeps which pull request the run was published as; the first
+// record of a run stands.
+func (s Service) recordPublication(runID string, p publish.Proposal, number int) error {
+	dir, err := s.JournalPath()
+	if err != nil {
+		return err
+	}
+	j, _, err := s.openJournal(dir)
+	if err != nil {
+		return err
+	}
+	return appendOnce(j, publicationKind, runID, publicationRecord{Repo: p.Repo, Pull: number, Branch: p.Branch, Commit: p.Commit})
+}
+
+// sameLines compares two texts, whatever their line endings.
+func sameLines(a, b string) bool {
+	return strings.ReplaceAll(a, "\r\n", "\n") == strings.ReplaceAll(b, "\r\n", "\n")
 }
 
 // planPublish is PlanPublish, which also returns the opened checkout.

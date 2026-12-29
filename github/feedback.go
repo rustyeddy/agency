@@ -59,6 +59,7 @@ type Comment struct {
 	OriginalCommitID string `json:"original_commit_id,omitempty"`
 	ReviewID         int64  `json:"review_id,omitempty"`
 	ReviewState      string `json:"review_state,omitempty"`
+	ReviewCommitID   string `json:"review_commit_id,omitempty"` // What the review was submitted on.
 	Path             string `json:"path,omitempty"`
 	Line             int    `json:"line,omitempty"` // Zero for a comment on a whole file.
 	InReplyTo        int64  `json:"in_reply_to,omitempty"`
@@ -124,8 +125,9 @@ type reviewCommentReply struct {
 
 // InlineComment reads the inline review comment of the pull request whose head
 // is the commit head. It refuses one that is not of a submitted review of this
-// pull request, or is not about head. A reply is refused unless the comment it
-// replies to passes the same checks.
+// pull request, or whose comment or review is not about head. A reply is refused
+// unless the comment it replies to passes the same checks and is on the same
+// file and line.
 func (r *Reader) InlineComment(ctx context.Context, id PullRequestID, comment ReviewCommentID, head string) (Comment, error) {
 	c, err := r.inline(ctx, id, int64(comment), head)
 	if err != nil {
@@ -138,6 +140,9 @@ func (r *Reader) InlineComment(ctx context.Context, id PullRequestID, comment Re
 		}
 		if parent.InReplyTo != 0 {
 			return Comment{}, fmt.Errorf("%w: review comment %d replies to a reply", ErrUnusableComment, comment)
+		}
+		if parent.Path != c.Path || parent.Line != c.Line {
+			return Comment{}, fmt.Errorf("%w: review comment %d replies to one on another file or line", ErrUnusableComment, comment)
 		}
 	}
 	return c, nil
@@ -187,9 +192,12 @@ func (r *Reader) inline(ctx context.Context, id PullRequestID, comment int64, he
 	if review == nil || review.ID != reply.ReviewID || !slices.Contains(submittedStates, review.State) {
 		return refuse("is not of a submitted review")
 	}
+	if review.CommitID != head {
+		return refuse("is outdated or unverifiable: its review was not submitted on the head")
+	}
 	c := Comment{Kind: ReviewComment, ID: comment, PR: id, Author: reply.User.Login, Body: reply.Body,
 		CommitID: reply.CommitID, OriginalCommitID: reply.OriginalCommitID, ReviewID: reply.ReviewID,
-		ReviewState: review.State, Path: reply.Path, InReplyTo: reply.InReplyTo}
+		ReviewState: review.State, ReviewCommitID: review.CommitID, Path: reply.Path, InReplyTo: reply.InReplyTo}
 	if reply.Line != nil {
 		c.Line = *reply.Line
 	}

@@ -110,9 +110,10 @@ func (f *developFlags) revise(ctx context.Context, req delivery.ReviseRequest, a
 }
 
 // quoted writes text line by line, each quoted, so that nothing in it can pass
-// for the text around it.
+// for the text around it. A final newline shows as an empty last line, so that
+// different texts never look the same.
 func quoted(b *strings.Builder, text string) {
-	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+	for _, line := range strings.Split(text, "\n") {
 		fmt.Fprintf(b, "| %q\n", line)
 	}
 }
@@ -124,12 +125,12 @@ func printRevision(w io.Writer, plan delivery.Revision, shown *string) error {
 	fmt.Fprintf(&b, "Repository:    %q\nRun:           %s\nPull request:  #%d %q\nRemote head:   %s\n",
 		r.PR.Repo, r.RunID, r.PR.Number, plan.PullURL, r.Parent)
 	fmt.Fprintf(&b, "Worktree:      %q\nBranch:        %s\nOriginal plan: digest %s on base %s, approved by %q\n",
-		r.Worktree, r.Branch, plan.Plan, plan.Base, plan.Approver)
+		r.Worktree, r.Branch, r.PlanDigest, plan.Base, r.Approver)
 	fmt.Fprintf(&b, "Revision:      %d\n\nSelected comments (data for the coder; they approve nothing):\n", r.Number)
 	for _, c := range r.Comments {
 		fmt.Fprintf(&b, "%s comment %d by %q", c.Kind, c.ID, c.Author)
 		if c.Path != "" {
-			fmt.Fprintf(&b, " on %q line %d, review %d (%s), commit %s", c.Path, c.Line, c.ReviewID, c.ReviewState, c.CommitID)
+			fmt.Fprintf(&b, " on %q line %d, review %d (%s, on %s), commit %s", c.Path, c.Line, c.ReviewID, c.ReviewState, c.ReviewCommitID, c.CommitID)
 		}
 		if c.InReplyTo != 0 {
 			fmt.Fprintf(&b, ", replying to %d", c.InReplyTo)

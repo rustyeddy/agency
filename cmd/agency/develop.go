@@ -122,7 +122,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 
 	abandon := &cobra.Command{
 		Use:   "abandon {RUN_ID | SHORTCUT NUMBER}",
-		Short: "Give up an unfinished run for good; nothing is deleted",
+		Short: "Give up an unfinished run, or an approved run's unfinished revision, for good; nothing is deleted",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)

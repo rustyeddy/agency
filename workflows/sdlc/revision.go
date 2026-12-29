@@ -4,7 +4,7 @@ package sdlc
 // as a separate approval, its publication. The host does the work.
 
 import (
-	"github.com/rustyeddy/agency/engine/durable"
+	"github.com/rustyeddy/agency/internal/publish"
 	"github.com/rustyeddy/agency/workflows/sdlc/internal/revise"
 )
 
@@ -21,10 +21,14 @@ type (
 	RevisionResult = revise.Result
 	// RevisionCheck is what one check did.
 	RevisionCheck = revise.Check
+	// RevisionLink is one commit of a candidate with its parent.
+	RevisionLink = revise.Link
 	// RevisionHost does the work of a revision.
 	RevisionHost = revise.Host
 	// Publication is one approval to publish a revision.
 	Publication = revise.Publication
+	// RevisionUpdate is what a Publication approves.
+	RevisionUpdate = publish.Update
 	// RemoteHead is where the remote has a pull request.
 	RemoteHead = revise.RemoteHead
 )
@@ -47,10 +51,4 @@ func OpenRevision(cfg RevisionConfig) (*Revision, error) { return revise.Open(cf
 // one. It writes nothing.
 func PeekRevision(dir, instance string) (RevisionStatus, bool, error) {
 	return revise.Peek(dir, instance)
-}
-
-// LockRevisions takes exclusive ownership of name until release is called or the
-// process ends, to keep revisions of one target apart.
-func LockRevisions(store *durable.Store, name string) (release func() error, err error) {
-	return revise.Lock(store, name)
 }

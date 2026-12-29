@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 
+	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/publish"
 	"github.com/rustyeddy/agency/internal/repo"
@@ -141,7 +143,7 @@ func (s Service) applyUpdate(ctx context.Context, plan plannedUpdate, digest str
 	if plan.status.State == sdlc.RevisionPublished {
 		return done, nil
 	}
-	store, release, err := lockRevisions(plan.dir, plan.run.Worktree.Path)
+	release, err := lockRevised(plan.run)
 	if err != nil {
 		return none, err
 	}
@@ -170,6 +172,10 @@ func (s Service) applyUpdate(ctx context.Context, plan plannedUpdate, digest str
 		return none, err
 	}
 	host := &revisionHost{service: s, run: plan.run, journal: journal, local: plan.local, name: plan.name}
+	store, err := durable.OpenStore(filepath.Join(plan.dir, revisionStore))
+	if err != nil {
+		return none, err
+	}
 	w, err := sdlc.OpenRevision(sdlc.RevisionConfig{Store: store, Instance: revisionName(plan.run, update.Revision),
 		Request: plan.status.Request, Host: host})
 	if err != nil {
@@ -180,7 +186,7 @@ func (s Service) applyUpdate(ctx context.Context, plan plannedUpdate, digest str
 	// A context of its own, so that the reads' time cannot cut a write short.
 	wctx, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
-	if err := w.Publish(wctx, sdlc.Publication{Digest: digest, Old: update.Old, New: update.New}); err != nil {
+	if err := w.Publish(wctx, sdlc.Publication{Digest: digest, Update: *update}); err != nil {
 		return none, &UnfinishedUpdateError{Branch: update.Branch, Err: err}
 	}
 	status := w.Status()
@@ -191,6 +197,7 @@ func (s Service) applyUpdate(ctx context.Context, plan plannedUpdate, digest str
 		}
 		return none, &UnfinishedUpdateError{Branch: update.Branch, Err: errors.New("not published: " + why)}
 	}
-	done.Pushed = !plan.publication.Applied
+	// Only what the workflow's own push did, not what was seen before it.
+	done.Pushed = status.Pushed
 	return done, nil
 }

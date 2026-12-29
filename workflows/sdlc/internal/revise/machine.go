@@ -39,6 +39,12 @@ type publishing struct {
 	Publication Publication `json:"publication"`
 }
 
+// publishDone is the data of eventPublished. Pushed says that the workflow's own
+// push moved the branch.
+type publishDone struct {
+	Pushed bool `json:"pushed"`
+}
+
 // publishFailed is the data of eventPublishFailed.
 type publishFailed struct {
 	Reason string `json:"reason"`
@@ -51,6 +57,7 @@ type data struct {
 	Result      *Result      `json:"result,omitempty"`
 	Failure     string       `json:"failure,omitempty"`
 	Publication *Publication `json:"publication,omitempty"` // The last approved one.
+	Pushed      bool         `json:"pushed,omitempty"`
 }
 
 func cloneData(d data) data {
@@ -62,6 +69,7 @@ func cloneData(d data) data {
 	}
 	if d.Result != nil {
 		r := *d.Result
+		r.Line = slices.Clone(r.Line)
 		r.Checks = slices.Clone(r.Checks)
 		for i := range r.Checks {
 			r.Checks[i].Argv = slices.Clone(r.Checks[i].Argv)
@@ -75,6 +83,8 @@ func cloneData(d data) data {
 	}
 	if d.Publication != nil {
 		p := *d.Publication
+		p.Update.Commits = slices.Clone(p.Update.Commits)
+		p.Update.Files = slices.Clone(p.Update.Files)
 		d.Publication = &p
 	}
 	return d
@@ -117,14 +127,22 @@ func finished(d *data, e engine.Event) ([]engine.Action, error) {
 	return nil, nil
 }
 
-// pinned guards a publish: it must move the branch from the parent to the
-// candidate that was accepted.
+// pinned guards a publish: see approves.
 func pinned(d data, e engine.Event) bool {
 	p, err := decode[Publication](e)
-	return err == nil && p.Digest != "" && d.Result != nil && p.Old == d.Request.Parent && p.New == d.Result.Candidate
+	return err == nil && approves(d.Request, d.Result, p) == nil
 }
 
-func publish(d *data, e engine.Event) ([]engine.Action, error) {
+func published(d *data, e engine.Event) ([]engine.Action, error) {
+	done, err := decode[publishDone](e)
+	if err != nil {
+		return nil, err
+	}
+	d.Pushed = done.Pushed
+	return nil, nil
+}
+
+func startPublish(d *data, e engine.Event) ([]engine.Action, error) {
 	p, err := decode[Publication](e)
 	if err != nil {
 		return nil, err
@@ -147,8 +165,8 @@ func definition() (*engine.Definition[data], error) {
 		{From: Approved, Event: eventBegin, To: Revising, Callback: begin},
 		{From: Revising, Event: eventFinished, Guard: accepted, To: Ready, Callback: finished},
 		{From: Revising, Event: eventFinished, Guard: refused, To: Rejected, Callback: finished},
-		{From: Ready, Event: eventPublish, Guard: pinned, To: Publishing, Callback: publish},
-		{From: Publishing, Event: eventPublished, To: Published},
+		{From: Ready, Event: eventPublish, Guard: pinned, To: Publishing, Callback: startPublish},
+		{From: Publishing, Event: eventPublished, To: Published, Callback: published},
 		{From: Publishing, Event: eventPublishFailed, To: Ready, Callback: unpublished},
 	})
 }

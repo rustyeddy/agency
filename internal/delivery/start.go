@@ -210,6 +210,12 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	if err := s.hasRun(ctx, local, plan); err != nil {
 		return none, err
 	}
+	// Shared with other runs; it keeps a revision of the issue out.
+	release, err := develop.LockTarget(plan.Repo, plan.Issue, false)
+	if err != nil {
+		return none, err
+	}
+	defer release()
 	worktree, err := newWorktreeDir(req.WorktreeDir, t.Shortcut, t.Number)
 	if err != nil {
 		return none, err
@@ -272,6 +278,11 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 	if err := local.CheckJournal(dir); err != nil {
 		return none, err
 	}
+	release, err := develop.LockTarget(run.Plan.Repo, run.Plan.Issue, false)
+	if err != nil {
+		return none, err
+	}
+	defer release()
 	worktree, err := newWorktreeDir(opts.WorktreeDir, r.Shortcut, t.Number)
 	if err != nil {
 		return none, err

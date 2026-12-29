@@ -35,6 +35,21 @@ const (
 type attempt struct {
 	RequestID string          `json:"request_id"`
 	Evidence  github.Evidence `json:"evidence"`
+
+	// Candidate is set for the review of a commit that is not published: it is
+	// reviewed, while Evidence.Head.SHA stays the head of the pull request, which
+	// must not move.
+	Candidate string `json:"candidate,omitempty"`
+	// Payload is the host's input of the review, pinned with the request.
+	Payload []byte `json:"payload,omitempty"`
+}
+
+// commit is the commit the attempt reviews.
+func (a attempt) commit() string {
+	if a.Candidate != "" {
+		return a.Candidate
+	}
+	return a.Evidence.Head.SHA
 }
 
 // outcome is the data of the result events.
@@ -66,6 +81,7 @@ func cloneData(d data) data {
 		a.Evidence.Reviews = slices.Clone(a.Evidence.Reviews)
 		a.Evidence.CheckRuns = slices.Clone(a.Evidence.CheckRuns)
 		a.Evidence.Statuses = slices.Clone(a.Evidence.Statuses)
+		a.Payload = slices.Clone(a.Payload)
 		d.Attempt = &a
 	}
 	if d.Verdict != nil {

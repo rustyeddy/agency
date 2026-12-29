@@ -26,7 +26,20 @@ func TestInlineComment(t *testing.T) {
 		t.Fatalf("%v %+v", err, got)
 	}
 
+	// A reply on the same file and line as what it replies to is taken.
+	parent := func(extra string) string { return inlineReply(`,"id":10` + extra) }
+	reply := inlineReply(`,"in_reply_to_id":10`)
+	f = &fake{replies: map[string][]string{inlinePath: {reply}, parentPath: {parent("")}, reviewPath: {review}}}
+	if got, err := reader(t, f).InlineComment(t.Context(), id, 11, sha); err != nil || got.InReplyTo != 10 || got.ReviewCommitID != sha {
+		t.Fatalf("reply: %v %+v", err, got)
+	}
+
 	for name, replies := range map[string]map[string][]string{
+		"review of another commit": {inlinePath: {inlineReply("")}, reviewPath: {`{"id":5,"state":"COMMENTED","commit_id":"` + otherSHA + `"}`}},
+		"review of no commit":      {inlinePath: {inlineReply("")}, reviewPath: {`{"id":5,"state":"COMMENTED"}`}},
+		"parent on another file":   {inlinePath: {reply}, parentPath: {parent(`,"path":"b.go"`)}, reviewPath: {review}},
+		"parent on another line":   {inlinePath: {reply}, parentPath: {parent(`,"line":9`)}, reviewPath: {review}},
+
 		"missing":           {},
 		"outdated commit":   {inlinePath: {inlineReply(`,"commit_id":"` + otherSHA + `"`)}, reviewPath: {review}},
 		"outdated line":     {inlinePath: {inlineReply(`,"line":null`)}, reviewPath: {review}},
