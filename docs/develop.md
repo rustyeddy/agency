@@ -752,7 +752,10 @@ one.
   check runs are refused. No checks at all are allowed, and shown as
   `none reported`;
 - the repository allows a merge commit or, failing that, a squash;
-- the run could be [cleaned up](#clean-up).
+- the run could be [cleaned up](#clean-up), with one exception: if the only fault
+  is that a worktree has no [ownership marker](#clean-up), the merge is offered
+  without any cleanup. The preview and the result say so, and the approval covers
+  no removal.
 
 **Which commit and pull request.** The commit to merge is that of the last
 published [revision](#revise-a-published-run), or the run's own if none was
@@ -793,11 +796,17 @@ changed, it:
    branch, the checkout is not touched. A dirty or divergent checkout is left as
    it is: nothing is stashed, reset or rebased;
 6. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
-   ignored files included.
+   ignored files included, unless the preview said that it removes nothing.
+
+The checkout is reported as updated only if its branch is seen to have moved
+forward to what was merged, or past it along GitHub's branch. A pull that
+succeeds and has nothing to move, because the branch is up to date or ahead, is
+reported as such.
 
 An update of the checkout that is known to have failed, leaving the branch where
 it was, does not stop the cleanup. One whose outcome is not known, for example
-because it was interrupted or ran out of time, pauses the local work: nothing is
+because it was interrupted or ran out of time, or because the pull succeeded but
+its result cannot be verified, pauses the local work: nothing is
 removed until the update has been [looked at](#the-saved-local-work). Any error after
 the merge says that the pull request **is merged**, and names the command that
 finishes the work. A new preview is refused then. If GitHub confirms the merge but gives another head
@@ -875,10 +884,15 @@ more); the digest covers them all, including every file in a directory that git
 names as a whole. git does not report named pipes, sockets and the like, so one
 in a worktree is deleted without being listed.
 
-The digest also covers which worktree is at each path, told by its `.git` file,
-that file's time and inode and the directory's inode, so one made anew after the
-preview needs a new preview. A filesystem that gives the new one the same inodes
-and, with coarse file times, the same time, cannot show it.
+**Ownership.** When `agency` makes a session's worktree, it writes the session's
+token, which the journal records, to the file `agency-owner` in git's directory
+of that worktree. A worktree is removed only if that marker is there and matches.
+git deletes it with the worktree, so one made anew at the same path does not have
+it. The marker is never added later. A worktree without it, from an older
+`agency` or made anew, is not removed: look at it, and if it is yours to delete,
+run `git worktree remove` on it yourself. `cleanup` can then delete its branch.
+The digest covers the marker and which worktree is at each path, told by its
+`.git` file, that file's time and inode and the directory's inode.
 
 **It removes**, for each session, the worktree (`git worktree remove`, never
 with `--force`) and then the branch, only if it is still at the same commit.
@@ -886,6 +900,7 @@ Parent directories and the journal's record stay.
 
 **It refuses, removing nothing,** if any session has:
 
+- a worktree without its ownership marker, or with another session's;
 - a branch with a commit that is not in the pull request, or a head commit your
   checkout lacks (run `git fetch origin`);
 - changed, staged or untracked files, files marked assume-unchanged or
@@ -930,23 +945,26 @@ Approving the **same digest** again takes up only what is left of that plan:
 - A step that failed, or was not tried, is tried again after the same checks as
   before: a new file, another list of ignored files, a changed or checked-out
   branch, another worktree of the branch, or a worktree made anew at the same
-  path stops it. Before the plan is saved, a random mark is written to the file
-  `agency-cleanup` in git's directory of each worktree. git deletes it with the
-  worktree, so a new one does not have it.
+  path, which does not have the saved [ownership marker](#clean-up), stops it.
 - A removal that was started and not saved as finished, or that failed after git
   may have changed something, counts as done only if git no longer lists the
   worktree **and** nothing is at its path, or the branch is gone. It is done again
   only if it is exactly as approved. Otherwise, for example if a worktree is
   partly removed, the command stops and changes nothing: look at it, and remove
   it by hand.
-- Each try of the update first saves where the default branch is in the checkout
-  and on GitHub, and pulls only if the checkout's is still there. A try that was
-  started counts as done only if the checkout is on the default branch, and that
-  moved forward from where it was to the saved GitHub tip, or past it along
-  GitHub's branch. If the checkout is on it and it did not move, it is tried
-  again. Anything else, such as another branch checked out, even if the default
-  branch did not move, or a commit short of the saved tip, stops the command, and
-  nothing is overwritten.
+- Each try of the update first saves what the checkout is on, and where the
+  default branch is there and on GitHub, and pulls only if the checkout's is still
+  there. A try that was started counts as done only if the checkout was and is on
+  the default branch, and that moved forward from where it was to the saved GitHub
+  tip, or past it along GitHub's branch. If the checkout is still on what it was
+  on and the default branch did not move, it is tried again (on another branch it
+  is then skipped). Anything else, such as another branch checked out, even if the
+  default branch did not move or does not exist, or a commit short of the saved
+  tip, stops the command, and nothing is overwritten.
+- An error found before an action, such as a dirty checkout or a changed
+  worktree, is a known failure: nothing was done by that step. An action that was
+  started and whose result cannot be read or verified is uncertain, and is only
+  looked at, as above, before anything else is done.
 
 A new preview of `cleanup` shows what still exists, and is approved by its own
 digest. It does not pull.

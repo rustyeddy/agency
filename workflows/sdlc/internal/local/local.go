@@ -65,10 +65,13 @@ type Pins struct {
 	Items    []Item `json:"items"`
 	// Update says that the checkout is to be fast-forwarded. Before is the commit
 	// its default branch was at, or empty if it had none, and Tip that of GitHub's
-	// default branch after the merge. Both are of the latest try.
+	// default branch after the merge. On is the branch the checkout was on,
+	// "HEAD" if it was detached, or empty if that was not saved. All three are of
+	// the latest try.
 	Update bool   `json:"update"`
 	Before string `json:"before"`
 	Tip    string `json:"tip"`
+	On     string `json:"on,omitempty"`
 }
 
 func (p Pins) validate() error {
@@ -101,7 +104,9 @@ const (
 	Done    Outcome = "done"
 	Gone    Outcome = "gone"    // There was nothing left to do.
 	Skipped Outcome = "skipped" // The checkout is on another branch.
-	Failed  Outcome = "failed"
+	// Unchanged is an update that ran and had nothing to move.
+	Unchanged Outcome = "unchanged"
+	Failed    Outcome = "failed"
 )
 
 // Result is what a step came to.
@@ -119,7 +124,7 @@ type Step struct {
 
 // Settled reports whether nothing is left to do of the step.
 func (s Step) Settled() bool {
-	return s.Outcome == Done || s.Outcome == Gone || s.Outcome == Skipped
+	return s.Outcome == Done || s.Outcome == Gone || s.Outcome == Skipped || s.Outcome == Unchanged
 }
 
 // Host does the steps. Pins holds no items.
@@ -132,8 +137,9 @@ type Host interface {
 	// result means that it is finished; nil, that what was approved is untouched
 	// and safe to do; an error, that neither can be told.
 	Look(context.Context, Pins, Kind, Item) (*Result, error)
-	// Refs reads Pins.Before and Pins.Tip anew, before the update is tried again.
-	Refs(context.Context, Pins) (before, tip string, err error)
+	// Refs reads Pins.Before, Pins.Tip and Pins.On anew, before the update is
+	// tried again.
+	Refs(context.Context, Pins) (before, tip, on string, err error)
 }
 
 // work is the data of an action.
@@ -154,6 +160,7 @@ type stepped struct {
 type retry struct {
 	Before string `json:"before"`
 	Tip    string `json:"tip"`
+	On     string `json:"on,omitempty"`
 }
 
 // request is the data of eventRequested.
@@ -299,7 +306,7 @@ func definition() (*engine.Definition[data], error) {
 				return nil, err
 			}
 			if v != (retry{}) {
-				d.Pins.Before, d.Pins.Tip = v.Before, v.Tip
+				d.Pins.Before, d.Pins.Tip, d.Pins.On = v.Before, v.Tip, v.On
 			}
 			for i := range d.Steps {
 				if !d.Steps[i].Settled() {
@@ -452,7 +459,7 @@ func (w *Workflow) run(ctx context.Context, digest string) (Status, error) {
 	var v retry
 	if slices.ContainsFunc(s.Steps, func(step Step) bool { return step.Kind == Update && !step.Settled() }) {
 		var err error
-		if v.Before, v.Tip, err = w.host.Refs(ctx, s.Pins); err != nil {
+		if v.Before, v.Tip, v.On, err = w.host.Refs(ctx, s.Pins); err != nil {
 			return s, err
 		}
 	}

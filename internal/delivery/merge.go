@@ -36,6 +36,9 @@ type Merge struct {
 	Method  string
 	Passed  int // How many checks passed; zero means none were reported.
 	Cleanup develop.Cleanup
+	// Unowned says why the merge removes nothing: a worktree of the run has no
+	// ownership marker. Cleanup then has no items.
+	Unowned *develop.UnownedError
 
 	name string // The repository as the map has it, for requests to GitHub.
 }
@@ -56,7 +59,12 @@ func (m Merge) Digest() string {
 // Merged is what ApplyMerge did once the pull request was merged.
 type Merged struct {
 	Merge
-	Updated bool // The checkout was updated. If not, and no error says why, it is on another branch.
+	Updated bool // The checkout was updated.
+	// Unchanged says that the pull ran and had nothing to move. If neither is
+	// set, and no error says why, the checkout is on another branch.
+	Unchanged bool
+	// Kept says that the approval held no removals, so nothing was removed.
+	Kept bool
 }
 
 // MergedAlreadyError is that of a plan for a pull request that is merged.
@@ -344,14 +352,10 @@ func (s Service) finishSaved(ctx context.Context, l loadedRun, pins sdlc.MergePi
 func (s Service) finishMerge(ctx context.Context, l loadedRun, local *repo.Repo, name string, m Merge, digest string) (Merged, error) {
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	err := m.Cleanup.Mark()
-	if err != nil {
-		return Merged{Merge: m}, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,
-			Pull: errors.New("it was not tried"), Cleanup: fmt.Errorf("%w; nothing was removed", err)}
-	}
 	pins := localPins(m.Cleanup, digest, m.Pull.URL, m.Branch)
 	pins.Update = true
-	pins.Before, pins.Tip, err = (&localHost{local: local, name: name}).Refs(rctx, pins)
+	var err error
+	pins.Before, pins.Tip, pins.On, err = (&localHost{local: local, name: name}).Refs(rctx, pins)
 	if err != nil {
 		return Merged{Merge: m}, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,
 			Pull: err, Cleanup: errors.New("nothing was removed")}
@@ -365,7 +369,9 @@ func (s Service) mergeTail(ctx context.Context, l loadedRun, local *repo.Repo, n
 	after, runErr := s.runLocal(ctx, l, local, name, pins)
 	report := reportLocal(pins, before, after, runErr)
 	m.Cleanup = report.removed
-	done := Merged{Merge: m, Updated: report.updated}
+	// Every session is an item, so a saved plan without any is one that was
+	// approved to remove nothing.
+	done := Merged{Merge: m, Updated: report.updated, Unchanged: report.unchanged, Kept: len(pins.Items) == 0}
 	if report.pullErr != nil || report.left != nil {
 		return done, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,
 			Pull: report.pullErr, Cleanup: report.left}
@@ -424,6 +430,14 @@ func (s Service) approvedTail(ctx context.Context, local *repo.Repo, runID strin
 		if last := l.attempts[n-1]; last.State != sdlc.RevisionPublished && last.State != sdlc.RevisionRejected {
 			return none, fmt.Errorf("revision %d of run %s is %s", last.Request.Number, runID, last.State)
 		}
+	}
+	// An approval to remove nothing stays one, whatever is there now.
+	kept, err := noCleanup(local.Root, l.run.Plan.Repo, l.run.RunID, pins.BaseBranch, pins.Commit, pins.Pull)
+	if err != nil {
+		return none, err
+	}
+	if kept.Digest() == pins.Cleanup {
+		return kept, nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -704,5 +718,8 @@ func readMerge(ctx context.Context, local *repo.Repo, name string, l loadedRun, 
 	}
 
 	m.Cleanup, err = cleanupFor(ctx, local.Root, l.dir, run, m.Branch, m.Commit, m.Pull.Number)
+	if errors.As(err, &m.Unowned) {
+		m.Cleanup, err = noCleanup(local.Root, run.Plan.Repo, run.RunID, m.Branch, m.Commit, m.Pull.Number)
+	}
 	return m, err
 }

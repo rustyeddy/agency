@@ -5,7 +5,6 @@ package develop
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -45,10 +44,36 @@ type CleanupItem struct {
 	// ID tells the worktree from another made later at the same path, as far as
 	// the filesystem can; empty without a worktree. It is part of the digest.
 	ID string
-	// Mark is what Cleanup.Mark left in git's directory of the worktree, which a
-	// worktree made later does not have; empty if it was not marked. It is not
-	// part of the digest.
+	// Mark is the ownership marker in git's directory of the worktree, left there
+	// when the session's worktree was made, which a worktree made later does not
+	// have; empty without a worktree. It is part of the digest.
 	Mark string
+}
+
+// UnownedError is that of a plan whose only fault is that worktrees have no
+// ownership marker: an older agency made them, or they were made anew. Nothing
+// shows that they are the run's, so they are not removed.
+type UnownedError struct {
+	Checkout  string
+	Worktrees []string
+}
+
+func (e *UnownedError) Error() string {
+	var how []string
+	for _, w := range e.Worktrees {
+		how = append(how, fmt.Sprintf("`git -C %q worktree remove %q`", e.Checkout, w))
+	}
+	return fmt.Sprintf("no ownership marker on worktree %s: an older agency made it, or it was made anew, so agency will not remove it. "+
+		"Look at it, and if it is yours to delete run %s; then preview the cleanup again to delete the branch",
+		quoted(e.Worktrees), strings.Join(how, " and "))
+}
+
+func quoted(paths []string) string {
+	q := make([]string, len(paths))
+	for i, p := range paths {
+		q[i] = strconv.Quote(p)
+	}
+	return strings.Join(q, ", ")
 }
 
 // UnknownOutcomeError is that of a removal whose write was started and may or may
@@ -67,9 +92,9 @@ func (c Cleanup) Empty() bool {
 // Digest is the lowercase hex SHA-256 of what would be removed, made as that of
 // a publish proposal is.
 func (c Cleanup) Digest() string {
-	fields := []string{"agency/develop/cleanup/v2", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, c.checkout, strconv.Itoa(len(c.Items))}
+	fields := []string{"agency/develop/cleanup/v3", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, c.checkout, strconv.Itoa(len(c.Items))}
 	for _, i := range c.Items {
-		fields = append(fields, i.Worktree, i.ID, strconv.Itoa(len(i.Ignored)))
+		fields = append(fields, i.Worktree, i.ID, i.Mark, strconv.Itoa(len(i.Ignored)))
 		fields = append(fields, i.Ignored...)
 		fields = append(fields, i.Branch, i.Commit)
 	}
@@ -85,6 +110,10 @@ func (c Cleanup) Digest() string {
 // request was merged with the head commit mergedHead. It only reads, and fails
 // if any session has something that cannot be removed without loss. It does not
 // ask whether the pull request was merged: that is the caller's to confirm.
+//
+// A worktree is removed only if its ownership marker is that of its session. One
+// with another marker fails the plan. If the only fault is that markers are
+// missing, the error is an *UnownedError.
 func PlanCleanup(ctx context.Context, checkout string, r Report, defaultBranch, mergedHead string) (Cleanup, error) {
 	root, err := filepath.EvalSymlinks(checkout)
 	if err != nil {
@@ -94,12 +123,23 @@ func PlanCleanup(ctx context.Context, checkout string, r Report, defaultBranch, 
 		return Cleanup{}, fmt.Errorf("the merged head %q is not a full commit SHA", mergedHead)
 	}
 	c := Cleanup{Repo: r.Plan.Repo, RunID: r.RunID, Head: mergedHead, checkout: root, defaultBranch: defaultBranch}
+	var unowned []string
 	for _, s := range r.Sessions {
 		item, err := c.look(ctx, s.Path, s.Branch)
 		if err != nil {
 			return Cleanup{}, err
 		}
+		switch {
+		case item.Worktree == "":
+		case item.Mark == "":
+			unowned = append(unowned, item.Worktree)
+		case item.Mark != s.token:
+			return Cleanup{}, fmt.Errorf("worktree %q has the ownership marker of another session, so it is not the run's: look at it and remove it by hand", item.Worktree)
+		}
 		c.Items = append(c.Items, item)
+	}
+	if unowned != nil {
+		return Cleanup{}, &UnownedError{Checkout: root, Worktrees: unowned}
 	}
 	return c, nil
 }
@@ -183,7 +223,7 @@ func (i CleanupItem) WithoutWorktree() CleanupItem {
 func (c Cleanup) Untouched(ctx context.Context, item CleanupItem) error {
 	now, err := c.look(ctx, item.Path, item.Branch)
 	if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || now.ID != item.ID ||
-		item.Mark != "" && now.Mark != item.Mark || !slices.Equal(now.Ignored, item.Ignored)) {
+		now.Mark != item.Mark || item.Worktree != "" && item.Mark == "" || !slices.Equal(now.Ignored, item.Ignored)) {
 		err = fmt.Errorf("worktree %q or branch %s changed since the plan", item.Path, item.Branch)
 	}
 	return err
@@ -427,9 +467,9 @@ func identity(dir string) (id, admin string, err error) {
 	return hex.EncodeToString(sum[:]), admin, nil
 }
 
-// markFile is the file, in git's directory of a worktree, that Mark leaves.
-// git deletes it with the worktree.
-const markFile = "agency-cleanup"
+// markFile is the ownership marker, in git's directory of a worktree. git
+// deletes it with the worktree.
+const markFile = "agency-owner"
 
 func readMark(admin string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(admin, markFile))
@@ -439,49 +479,30 @@ func readMark(admin string) (string, error) {
 	return string(data), err
 }
 
-// Mark gives each worktree of c a random mark, or takes the one it has, so that
-// a removal that is taken up later can tell it from a replacement whatever the
-// filesystem records. It writes into git's directory of the worktree, so it is
-// only for an approved plan.
-func (c *Cleanup) Mark() error {
-	c.Items = slices.Clone(c.Items)
-	for n, item := range c.Items {
-		if item.Worktree == "" {
-			continue
-		}
-		id, admin, err := identity(item.Worktree)
-		if err == nil && id != item.ID {
-			err = errors.New("it changed since the plan")
-		}
-		if err == nil {
-			c.Items[n].Mark, err = mark(admin)
-		}
-		if err != nil {
-			return fmt.Errorf("worktree %q: %w", item.Path, err)
-		}
-	}
-	return nil
-}
-
-// mark is the mark in admin, which it makes if there is none. One that is there
-// is never overwritten.
-func mark(admin string) (string, error) {
-	if have, err := readMark(admin); err != nil || have != "" {
-		return have, err
+// own marks the linked worktree at dir, which was just added, as that of the
+// session with token. It is only for a worktree this process made: one that has
+// a marker already is refused, and none is marked later.
+func own(dir, token string) error {
+	_, admin, err := identity(dir)
+	if err != nil {
+		return err
 	}
 	f, err := os.OpenFile(filepath.Join(admin, markFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return "", err
+		return err
 	}
-	made := rand.Text()
-	_, err = f.WriteString(made)
+	_, err = f.WriteString(token)
 	if err == nil {
 		err = f.Sync()
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
-		return "", errors.Join(err, os.Remove(f.Name()))
+		return errors.Join(err, os.Remove(f.Name()))
 	}
-	return made, nil
+	have, err := readMark(admin)
+	if err == nil && have != token {
+		err = errors.New("the ownership marker does not read back")
+	}
+	return err
 }
 
 // merged fails unless commit is an ancestor of the merged head.

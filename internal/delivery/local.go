@@ -157,8 +157,10 @@ func (s Service) runLocal(ctx context.Context, l loadedRun, local *repo.Repo, na
 type localReport struct {
 	removed develop.Cleanup // Its items hold only what this call removed.
 	updated bool            // The checkout was updated, by this call or an earlier one.
-	pullErr error           // Why the checkout was not updated, or nil.
-	left    error           // Why the removal was not finished, or nil.
+	// unchanged says that the pull had nothing to move.
+	unchanged bool
+	pullErr   error // Why the checkout was not updated, or nil.
+	left      error // Why the removal was not finished, or nil.
 }
 
 // reportLocal compares the work as it was before the call with what it is after.
@@ -202,6 +204,8 @@ func reportLocal(p sdlc.LocalPins, before, after sdlc.LocalStatus, runErr error)
 				r.pullErr = fmt.Errorf("%w: %w", ErrUpdateUnknown, runErr)
 			case step.Outcome == sdlc.LocalDone:
 				r.updated = true
+			case step.Outcome == sdlc.LocalUnchanged:
+				r.unchanged = true
 			case step.Outcome == sdlc.LocalFailed:
 				r.pullErr = errors.New(step.Detail)
 			case step.Outcome == "" && runErr != nil:
@@ -313,23 +317,54 @@ func (h *localHost) gone(ctx context.Context, c develop.Cleanup, kind sdlc.Local
 }
 
 // Refs implements sdlc.LocalHost.
-func (h *localHost) Refs(ctx context.Context, p sdlc.LocalPins) (string, string, error) {
+func (h *localHost) Refs(ctx context.Context, p sdlc.LocalPins) (string, string, string, error) {
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
+	on, err := h.on(rctx)
+	if err != nil {
+		return "", "", "", err
+	}
 	before, err := h.local.LocalBranch(rctx, p.Branch)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	tip, err := h.local.BranchSHA(rctx, h.name, p.Branch)
-	return before, tip, err
+	return before, tip, on, err
+}
+
+// detached is what LocalPins.On holds for a detached HEAD; no branch has the
+// name.
+const detached = "HEAD"
+
+// on is the branch the checkout is on, as LocalPins.On holds it.
+func (h *localHost) on(ctx context.Context) (string, error) {
+	on, err := h.local.CurrentBranch(ctx)
+	if err == nil && on == "" {
+		on = detached
+	}
+	return on, err
+}
+
+// savedOn is the branch the checkout was on when the update was saved. Without
+// p.On, only a checkout on the default branch is taken as not switched.
+func savedOn(p sdlc.LocalPins) string {
+	if p.On == "" {
+		return p.Branch
+	}
+	return p.On
 }
 
 // update fast-forwards a clean checkout that is on the default branch. An error
-// means that what became of it is not known.
+// means that what became of it is not known, or that the checkout was switched
+// since the update was saved, so that nothing more may be done.
 func (h *localHost) update(ctx context.Context, p sdlc.LocalPins) (sdlc.LocalResult, error) {
 	wctx, cancel := context.WithTimeout(ctx, mergeTimeout)
 	defer cancel()
-	on, err := h.local.CurrentBranch(wctx)
+	on, err := h.on(wctx)
+	if was := savedOn(p); err == nil && on != was {
+		return sdlc.LocalResult{}, fmt.Errorf("the checkout %q was on %q and is now on %q, so it was not pulled and nothing more is done: look at the checkout",
+			h.local.Root, was, on)
+	}
 	if err == nil && on != p.Branch {
 		return sdlc.LocalResult{Outcome: sdlc.LocalSkipped}, nil
 	}
@@ -365,7 +400,64 @@ func (h *localHost) update(ctx context.Context, p sdlc.LocalPins) (sdlc.LocalRes
 	case err != nil:
 		return sdlc.LocalResult{Outcome: sdlc.LocalFailed, Detail: err.Error()}, nil
 	}
-	return sdlc.LocalResult{Outcome: sdlc.LocalDone}, nil
+	return h.pulled(ctx, p)
+}
+
+// pulled is what a pull that succeeded is seen to have done. An error means that
+// it cannot be told.
+func (h *localHost) pulled(ctx context.Context, p sdlc.LocalPins) (sdlc.LocalResult, error) {
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	var none sdlc.LocalResult
+	on, err := h.local.CurrentBranch(rctx)
+	if err == nil && on != p.Branch {
+		err = fmt.Errorf("the checkout is now on %q", on)
+	}
+	var now string
+	if err == nil {
+		now, err = h.local.LocalBranch(rctx, p.Branch)
+	}
+	if err == nil && now == p.Before {
+		// Up to date or ahead: it must hold what was merged all the same.
+		contains := now != "" && now == p.Tip
+		if !contains && now != "" && p.Tip != "" {
+			contains, err = h.local.IsAncestor(rctx, p.Tip, now)
+		}
+		if err == nil && contains {
+			return sdlc.LocalResult{Outcome: sdlc.LocalUnchanged}, nil
+		}
+		if err == nil {
+			return sdlc.LocalResult{Outcome: sdlc.LocalFailed, Detail: fmt.Sprintf("git pull succeeded, but branch %q did not move and lacks GitHub's %q", p.Branch, p.Tip)}, nil
+		}
+	}
+	if err == nil {
+		var forward bool
+		forward, _, err = h.forward(rctx, p, now)
+		if err == nil && forward {
+			return sdlc.LocalResult{Outcome: sdlc.LocalDone}, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("branch %q is at %q, not seen to be a fast-forward from %q to GitHub's %q", p.Branch, now, p.Before, p.Tip)
+		}
+	}
+	return none, fmt.Errorf("git pull succeeded in the checkout %q, but its result cannot be verified: %w", h.local.Root, err)
+}
+
+// forward reports whether tip is a move forward from p.Before to p.Tip, or past
+// it along GitHub's branch, whose commit it also returns.
+func (h *localHost) forward(ctx context.Context, p sdlc.LocalPins, tip string) (bool, string, error) {
+	remote, err := h.local.BranchSHA(ctx, h.name, p.Branch)
+	if err != nil || tip == "" || tip == p.Before || p.Before == "" || p.Tip == "" {
+		return false, remote, err
+	}
+	forward, err := h.local.IsAncestor(ctx, p.Before, tip)
+	if err == nil && forward && tip != p.Tip {
+		forward, err = h.local.IsAncestor(ctx, p.Tip, tip)
+	}
+	if err == nil && forward && tip != remote {
+		forward, err = h.local.IsAncestor(ctx, tip, remote)
+	}
+	return forward, remote, err
 }
 
 // Look implements sdlc.LocalHost.
@@ -404,38 +496,31 @@ func (h *localHost) Look(ctx context.Context, p sdlc.LocalPins, kind sdlc.LocalK
 // updated reports whether a started update of the checkout is seen to be done:
 // the checkout is on the branch, which moved forward from where it was to the
 // tip read after the merge, or past it along GitHub's. False with no error means
-// that the checkout is still on the branch and that is where it was, or that
-// there is no such branch, so that the update may be tried. A switched checkout
-// is an error even if the branch did not move.
+// that the checkout is still on what it was on, p.On, and the branch where it
+// was, so that the update may be tried: on another branch it is then skipped. A
+// switched checkout is an error even if the branch did not move, or there is
+// none. Without p.On, only a checkout on the branch is taken as not switched.
 func (h *localHost) updated(ctx context.Context, p sdlc.LocalPins) (bool, error) {
 	tip, err := h.local.LocalBranch(ctx, p.Branch)
-	if err != nil || tip == "" && p.Before == "" {
+	if err != nil {
 		return false, err
 	}
-	on, err := h.local.CurrentBranch(ctx)
-	if err == nil && on == p.Branch && tip == p.Before {
+	on, err := h.on(ctx)
+	was := savedOn(p)
+	if err == nil && on == was && tip == p.Before {
 		return false, nil
 	}
 	var remote string
-	if err == nil {
-		remote, err = h.local.BranchSHA(ctx, h.name, p.Branch)
-	}
 	forward := false
-	if err == nil && on == p.Branch && tip != "" && p.Before != "" && p.Tip != "" {
-		forward, err = h.local.IsAncestor(ctx, p.Before, tip)
-		if err == nil && forward && tip != p.Tip {
-			forward, err = h.local.IsAncestor(ctx, p.Tip, tip)
-		}
-		if err == nil && forward && tip != remote {
-			forward, err = h.local.IsAncestor(ctx, tip, remote)
-		}
+	if err == nil && on == was && on == p.Branch {
+		forward, remote, err = h.forward(ctx, p, tip)
 	}
 	if err == nil && forward {
 		return true, nil
 	}
-	why := fmt.Errorf("the update of %q in %q was started; the checkout is now on %q and the branch at %q: not where it was (%q), "+
-		"nor seen to be a fast-forward from there to GitHub's after the merge (%q, now %q). Nothing is overwritten: look at the checkout",
-		p.Branch, p.Checkout, on, tip, p.Before, p.Tip, remote)
+	why := fmt.Errorf("the update of %q in %q was started; the checkout was on %q and is now on %q, and the branch was at %q and is at %q: "+
+		"not as it was, nor seen to be a fast-forward to GitHub's after the merge (%q, now %q). Nothing is overwritten: look at the checkout",
+		p.Branch, p.Checkout, was, on, p.Before, tip, p.Tip, remote)
 	if err != nil {
 		why = fmt.Errorf("%w: %w", why, err)
 	}

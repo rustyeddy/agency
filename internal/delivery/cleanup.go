@@ -159,9 +159,6 @@ func (s Service) ApplyCleanup(ctx context.Context, runID, digest string) (Cleanu
 	if digest != fresh.Digest() {
 		return fresh, ErrNotApproved
 	}
-	if err := fresh.Mark(); err != nil {
-		return fresh, fmt.Errorf("%w; nothing was removed", err)
-	}
 	pins := localPins(fresh.Cleanup, digest, fresh.PullURL, fresh.defaultBranch)
 	return s.cleanupTail(ctx, l, local, name, pins, sdlc.LocalStatus{})
 }
@@ -209,22 +206,42 @@ func (s Service) cleanupTail(ctx context.Context, l loadedRun, local *repo.Repo,
 
 // cleanupFor plans the cleanup of run, whose pull request number has the head
 // commit head. It refuses one that would remove the journal in dir, with a
-// *JournalInsideError.
+// *JournalInsideError. An error that wraps *develop.UnownedError means that this
+// is all that is wrong.
 func cleanupFor(ctx context.Context, checkout, dir string, run develop.Report, defaultBranch, head string, number int) (develop.Cleanup, error) {
-	plan, err := develop.PlanCleanup(ctx, checkout, run, defaultBranch, head)
-	if err != nil {
-		return plan, fmt.Errorf("run %s cannot be cleaned up: %w", run.RunID, err)
+	plan, planErr := develop.PlanCleanup(ctx, checkout, run, defaultBranch, head)
+	var unowned *develop.UnownedError
+	var worktrees []string
+	switch {
+	case errors.As(planErr, &unowned):
+		worktrees = unowned.Worktrees
+		planErr = fmt.Errorf("run %s cannot be cleaned up: %w", run.RunID, planErr)
+	case planErr != nil:
+		return plan, fmt.Errorf("run %s cannot be cleaned up: %w", run.RunID, planErr)
 	}
 	plan.Pull = number
-	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
 		return plan, err
 	}
 	for _, i := range plan.Items {
-		if i.Worktree != "" && develop.Under(i.Worktree, dir) {
-			return plan, &JournalInsideError{RunID: run.RunID, Journal: dir, Worktree: i.Worktree}
+		if i.Worktree != "" {
+			worktrees = append(worktrees, i.Worktree)
 		}
 	}
-	return plan, nil
+	for _, w := range worktrees {
+		if develop.Under(w, dir) {
+			return plan, &JournalInsideError{RunID: run.RunID, Journal: dir, Worktree: w}
+		}
+	}
+	return plan, planErr
+}
+
+// noCleanup is the cleanup of a merge that removes nothing.
+func noCleanup(checkout, repoName, runID, defaultBranch, head string, number int) (develop.Cleanup, error) {
+	root, err := filepath.EvalSymlinks(checkout)
+	c := develop.Cleanup{Repo: repoName, RunID: runID, Pull: number, Head: head}
+	return develop.RestoreCleanup(c, root, defaultBranch), err
 }
 
 // mergedPull returns the default branch of the repository name and the merged

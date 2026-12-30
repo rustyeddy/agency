@@ -1273,6 +1273,9 @@ func TestAbandonAndLoad(t *testing.T) {
 		t.Fatalf("loaded %+v, %v", got, err)
 	}
 	session := Session{Path: opts.Dir, Branch: planFor(f.base).Branch(), Start: f.base, Exists: true}
+	if len(got.Sessions) == 1 {
+		session.token = got.Sessions[0].token // Random.
+	}
 	if !slices.Equal(got.Sessions, []Session{session}) || got.Worktree != (Worktree{Path: opts.Dir, Branch: session.Branch, Base: f.base}) {
 		t.Errorf("sessions %+v, worktree %+v", got.Sessions, got.Worktree)
 	}

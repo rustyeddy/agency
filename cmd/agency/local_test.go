@@ -146,6 +146,78 @@ func TestDevelopCleanupInterruptedReplaced(t *testing.T) {
 	}
 }
 
+// disown removes the ownership marker of the run's worktree, as one made by an
+// older agency has none.
+func (p *publishRig) disown() {
+	p.t.Helper()
+	admin := p.git("-C", p.run.Worktree.Path, "rev-parse", "--absolute-git-dir")
+	if err := os.Remove(filepath.Join(admin, "agency-owner")); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// An unmarked worktree is not removed, and no mark is made for it. Once it is
+// removed by hand, the branch can be.
+func TestDevelopCleanupUnowned(t *testing.T) {
+	p := newCleanupRig(t)
+	_, digest := p.cleanupDigest()
+	p.disown()
+	for _, args := range [][]string{nil, {"--approve", digest}, nil} {
+		out, err := p.cleanup(args...)
+		if err == nil || out != "" || !strings.Contains(err.Error(), "no ownership marker") || !strings.Contains(err.Error(), "worktree remove") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		p.stillThere()
+	}
+	p.git("worktree", "remove", p.run.Worktree.Path)
+	p.removeAll()
+}
+
+// A run without the marker can still be merged, which removes nothing, also
+// when it is taken up again.
+func TestDevelopMergeUnowned(t *testing.T) {
+	p := newMergeRig(t)
+	p.disown()
+	out, digest := p.mergeDigest()
+	if !strings.Contains(out, "will remove no worktree or branch") || strings.Contains(out, "To remove:") {
+		t.Fatalf("%s", out)
+	}
+	for range 2 {
+		out, err := p.merge("--approve", digest)
+		if err != nil || !strings.Contains(out, "nothing was removed") || strings.Contains(out, "Removed:") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		p.stillThere()
+	}
+}
+
+// A checkout that is ahead is pulled without moving, which is not an update.
+func TestDevelopMergeCheckoutAhead(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	// The merge commit does not exist yet, so the first try fails on a dirty
+	// checkout, and then the branch is put ahead of the merge.
+	dirty := filepath.Join(p.checkout, "dirty.txt")
+	p.write(dirty, "x")
+	if out, err := p.merge("--approve", digest); err == nil {
+		t.Fatalf("no error\n%s", out)
+	}
+	if err := os.Remove(dirty); err != nil {
+		t.Fatal(err)
+	}
+	p.git("fetch", "-q", p.bare, "main")
+	ahead := p.git("-c", "user.name=t", "-c", "user.email=t@example.com",
+		"commit-tree", p.remoteMain()+"^{tree}", "-p", p.remoteMain(), "-m", "ahead")
+	p.git("reset", "-q", "--hard", ahead)
+	out, err := p.merge("--approve", digest)
+	if err != nil || !strings.Contains(out, "nothing to update") || strings.Contains(out, "Checkout:     updated") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if p.git("rev-parse", "HEAD") != ahead {
+		t.Error("the checkout moved")
+	}
+}
+
 // The mark tells a replacement apart even where the filesystem records nothing
 // that does, as when it gives the same inode and coarse file times.
 func TestDevelopCleanupInterruptedUnmarked(t *testing.T) {
@@ -156,10 +228,7 @@ func TestDevelopCleanupInterruptedUnmarked(t *testing.T) {
 		t.Fatalf("no error\n%s", out)
 	}
 	resume()
-	admin := p.git("-C", p.run.Worktree.Path, "rev-parse", "--absolute-git-dir")
-	if err := os.Remove(filepath.Join(admin, "agency-cleanup")); err != nil {
-		t.Fatal(err)
-	}
+	p.disown()
 	out, err := p.cleanup("--approve", digest)
 	if err == nil || out != "" || !strings.Contains(err.Error(), "changed since the plan") {
 		t.Fatalf("%v\n%s", err, out)

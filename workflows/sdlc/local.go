@@ -34,10 +34,11 @@ const (
 
 // The outcomes of a step.
 const (
-	LocalDone    = local.Done
-	LocalGone    = local.Gone
-	LocalSkipped = local.Skipped
-	LocalFailed  = local.Failed
+	LocalDone      = local.Done
+	LocalGone      = local.Gone
+	LocalSkipped   = local.Skipped
+	LocalUnchanged = local.Unchanged
+	LocalFailed    = local.Failed
 )
 
 // OpenLocal opens the local work of an approval. It calls no host.

@@ -143,6 +143,8 @@ type Session struct {
 	// Exists is whether something was at Path when the report was made. A
 	// session's worktree may never have been made.
 	Exists bool `json:"exists"`
+
+	token string // What the ownership marker of its worktree holds.
 }
 
 // Report is what a delivery did, whether or not it succeeded.
@@ -453,6 +455,12 @@ func (d *delivery) run(ctx context.Context, checkout string) error {
 	}
 	wt, err := addWorktree(ctx, checkout, d.plan.Repo, s.Start, s.Branch, s.Path)
 	d.report.Worktree = wt
+	// A non-empty Worktree is one this call made, whatever the error.
+	if wt.Path != "" {
+		if merr := own(wt.Path, s.Token); merr != nil {
+			err = errors.Join(err, fmt.Errorf("mark worktree %s as the run's: %w", wt.Path, merr))
+		}
+	}
 	if serr := d.save(stepNone); serr != nil {
 		return errors.Join(serr, err)
 	}

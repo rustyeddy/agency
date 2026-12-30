@@ -138,6 +138,8 @@ func (f *developFlags) printMerged(stdout io.Writer, done delivery.Merged, unfin
 		problems = append(problems, fmt.Errorf("the checkout %s: %w; finish with %s", was, pullErr, pull))
 	case done.Updated:
 		b.WriteString("Checkout:     updated with git pull --ff-only\n")
+	case done.Unchanged:
+		b.WriteString("Checkout:     nothing to update: git pull --ff-only did not move it\n")
 	default:
 		fmt.Fprintf(&b, "Checkout:     not touched, as it is not on %q\n", done.Branch)
 	}
@@ -147,6 +149,10 @@ func (f *developFlags) printMerged(stdout io.Writer, done delivery.Merged, unfin
 	} else if !done.Cleanup.Empty() {
 		writeRemoved(&b, done.Cleanup)
 		b.WriteString("\nThe journal's record stays.\n")
+	}
+	if done.Kept {
+		fmt.Fprintf(&b, "Cleanup:      nothing was removed, as ownership of the run's worktrees was not verified; `%s` says how to remove them\n",
+			f.command("cleanup", done.Cleanup.RunID))
 	}
 
 	if _, err := io.WriteString(stdout, b.String()); err != nil {
@@ -186,7 +192,9 @@ func printMerge(w io.Writer, m delivery.Merge, shown *string) error {
 	fmt.Fprintf(&b, "Commit:       %s\nBase:         %q at %s\nMethod:       %s\nChecks:       %s\n",
 		m.Commit, m.Branch, m.Base, m.Method, checks)
 	writeCleanupItems(&b, m.Cleanup)
-	if m.Cleanup.Empty() {
+	if m.Unowned != nil {
+		fmt.Fprintf(&b, "No cleanup:   the merge will remove no worktree or branch: %v\n", m.Unowned)
+	} else if m.Cleanup.Empty() {
 		b.WriteString("Nothing is left to remove.\n")
 	}
 	d := m.Digest()

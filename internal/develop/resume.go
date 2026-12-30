@@ -255,5 +255,5 @@ func loaded(runID string, s runState) Report {
 // report is s for a Report, with whether its worktree is there now.
 func (s storedSession) report() Session {
 	_, err := os.Lstat(s.Path)
-	return Session{Path: s.Path, Branch: s.Branch, Start: s.Start, Exists: err == nil}
+	return Session{Path: s.Path, Branch: s.Branch, Start: s.Start, Exists: err == nil, token: s.Token}
 }

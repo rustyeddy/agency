@@ -29,8 +29,11 @@ func cleanupFixture(t *testing.T) (checkout string, r Report, head string) {
 	head = gitT(t, checkout, "rev-parse", "HEAD")
 	r = Report{RunID: "run", Plan: Plan{Repo: "acme/tiny"}}
 	for _, name := range []string{"one", "two"} {
-		s := Session{Path: filepath.Join(root, name), Branch: "agency/" + name}
+		s := Session{Path: filepath.Join(root, name), Branch: "agency/" + name, token: "token-" + name}
 		gitT(t, checkout, "worktree", "add", "-q", "-b", s.Branch, s.Path, head)
+		if err := own(s.Path, s.token); err != nil {
+			t.Fatal(err)
+		}
 		r.Sessions = append(r.Sessions, s)
 	}
 	return checkout, r, head
@@ -173,6 +176,47 @@ func TestCleanupIgnoresGrafts(t *testing.T) {
 	// The graft makes the unmerged commit a parent of the merged head.
 	write(t, filepath.Join(checkout, ".git", "info", "grafts"), head+" "+gitT(t, s.Path, "rev-parse", "HEAD")+"\n", 0o644)
 	if _, err := PlanCleanup(context.Background(), checkout, r, "main", head); err == nil || !strings.Contains(err.Error(), "not in the pull request") {
+		t.Fatal(err)
+	}
+}
+
+// A replacement between the plan and the removal is kept, even where nothing
+// the filesystem records tells it apart: here the item is given the ID of the
+// replacement, so that only the ownership marker differs.
+func TestCleanupKeepsAReplacement(t *testing.T) {
+	checkout, r, head := cleanupFixture(t)
+	c, err := PlanCleanup(context.Background(), checkout, r, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := r.Sessions[0]
+	gitT(t, checkout, "worktree", "remove", s.Path)
+	gitT(t, checkout, "worktree", "add", "-q", s.Path, s.Branch)
+	if c.Items[0].ID, _, err = identity(c.Items[0].Worktree); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Remove(context.Background()); err == nil || !strings.Contains(err.Error(), "changed since the plan") {
+		t.Fatal(err)
+	}
+	var unowned *UnownedError
+	if _, err := PlanCleanup(context.Background(), checkout, r, "main", head); !errors.As(err, &unowned) || len(unowned.Worktrees) != 1 {
+		t.Fatal(err)
+	}
+	// Another session's marker is not merely a missing one.
+	if err := own(s.Path, "another"); err != nil {
+		t.Fatal(err)
+	}
+	unowned = nil
+	if _, err := PlanCleanup(context.Background(), checkout, r, "main", head); err == nil || errors.As(err, &unowned) ||
+		!strings.Contains(err.Error(), "another session") {
+		t.Fatal(err)
+	}
+	// Once it is removed by hand, the branch can be.
+	gitT(t, checkout, "worktree", "remove", s.Path)
+	if c, err = PlanCleanup(context.Background(), checkout, r, "main", head); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Remove(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
