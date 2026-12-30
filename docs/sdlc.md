@@ -245,10 +245,10 @@ The workflow holds no git, GitHub or model code. The host gives it a
 approval, the pull request, the parent commit, the branch and worktree, the
 selected comments, the approved amendments and the required checks) and a
 `RevisionHost` that runs the coder, checks and review, reads the remote and
-pushes. `agency develop` runs its existing bounded loop, with its existing
-independent reviewer, as that host.
+pushes. `agency develop` runs the [durable rounds](#embedded-durable-rounds),
+with its existing independent reviewer, as that host.
 
-Each commit that loop has reviewed goes through a durable review of its own:
+Each commit those rounds have reviewed goes through a durable review of its own:
 `Open` with a `Reader` for the pull request, then `RequestCandidateReview(ctx, id,
 parent, candidate, payload)` and `Step`. The parent, the candidate and the
 reviewer's input are saved before the reviewer is called. The pull request must
@@ -499,8 +499,10 @@ status, err := w.Request(ctx, pins) // only for a committed candidate
 
 ## Embedded durable rounds
 
-[`develop start`](develop.md#runs) runs its main loop through `sdlc-round/1`, one
-instance for each run, kept across its sessions. The states are `idle`,
+[`develop start`, `resume`](develop.md#runs) and
+[`revise`](develop.md#revise-a-published-run) run their loop through
+`sdlc-round/1`, one instance for each run, kept across its sessions, and one for
+each revision, under the revision's ID. The states are `idle`,
 `coding`, `committing`, `validating`, `approved`, `blocked` and `halted`. The
 workflow runs no command, calls no model and uses no Git: the host gives
 `OpenRounds` a store, an instance ID and a host of the three steps, and calls
@@ -516,7 +518,9 @@ The types of the host are in the module's `internal/rounds`, so it is for hosts
 in this module only.
 
 - **Pins:** the run ID, repository, plan digest, approver, exact base, check
-  commands and the fix limit (2). Each step also carries its round, the round's
+  commands and the fix limit (2). The base is the first round's parent: the
+  plan's base for a run and the published head for a revision, whose ID is also
+  the run ID here. Each step also carries its round, the round's
   parent, and the session it is bound to: worktree path, branch and ownership
   token.
 - **Saved:** the current round, candidate, feedback, previous findings, the
@@ -541,7 +545,8 @@ in this module only.
 - **Reconcile:** see the [table of `resume`](develop.md#runs). It writes nothing.
   `Settle` reconciles and finishes what was saved.
 
-`revise`, publication, merge and cleanup do not use it.
+A revision is not resumed: its instance is not opened again. Publication, merge
+and cleanup do not use this workflow.
 
 ## Not in this step
 

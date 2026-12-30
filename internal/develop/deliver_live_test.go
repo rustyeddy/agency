@@ -56,7 +56,7 @@ func TestLiveDeliver(t *testing.T) {
 	}
 	report, err := Deliver(context.Background(), checkout, plan,
 		Approval{PlanDigest: plan.Digest(), Approver: "tester"}, coder, CodexReviewer{},
-		DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, Timeout: 20 * time.Minute,
+		DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, Timeout: 20 * time.Minute, Rounds: testRunner(t),
 			CheckOptions: CheckOptions{Image: "docker.io/library/golang:1.25.1-bookworm"},
 			Checks:       []Check{check("go", "vet", "./..."), check("go", "test", "./...")}})
 	for i, r := range report.Rounds {
@@ -95,7 +95,7 @@ func TestLivePaid(t *testing.T) {
 	report, err := Deliver(context.Background(), checkout, plan, Approval{PlanDigest: plan.Digest(), Approver: "tester"},
 		FakeCoder{Err: llm.ErrQuota, Result: Result{Billing: llm.BillingPlan}},
 		FakeReviewer{Err: llm.ErrQuota, Result: ReviewResult{Billing: llm.BillingPlan}},
-		DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, Timeout: 10 * time.Minute, MaxUSD: limit, MaxCalls: 4,
+		DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, Timeout: 10 * time.Minute, MaxUSD: limit, MaxCalls: 4, Rounds: testRunner(t),
 			PaidCoder:    &OpenRouterCoder{KeyEnv: keyEnv, Prices: prices, Timeout: 5 * time.Minute},
 			PaidReviewer: OpenRouterReviewer{KeyEnv: keyEnv, Prices: prices},
 			CheckOptions: CheckOptions{Image: "docker.io/library/golang:1.25.1-bookworm"},

@@ -53,6 +53,7 @@ func (r *validateRig) options() develop.DeliverOptions {
 		Checks:   []develop.Check{{Argv: []string{"sh", "-c", `echo x >>"$0"`, r.checkLog}}},
 		Admit:    func(ctx context.Context, a develop.Admission) error { return Admit(ctx, r.journalDir, a) },
 		Validate: r.validate,
+		Rounds:   roundRunner{r.journalDir},
 	}
 }
 
@@ -64,6 +65,7 @@ func (r *validateRig) deliver(ctx context.Context, opts develop.DeliverOptions) 
 func (r *validateRig) resume(runID string, maxCalls int) (develop.Report, error) {
 	return develop.Resume(context.Background(), r.checkout, runID, r.coder, r.reviewer, develop.ResumeOptions{
 		Dir: filepath.Join(filepath.Dir(r.path), "resumed"), Journal: r.j, Validate: r.validate, MaxCalls: maxCalls,
+		Rounds: roundRunner{r.journalDir},
 	})
 }
 

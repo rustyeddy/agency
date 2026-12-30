@@ -80,8 +80,10 @@ func (h *roundHost) Code(ctx context.Context, s rounds.Step) (rounds.Coded, erro
 		return res, h.keep(errors.Join(err, d.log.broken))
 	case errors.Is(err, errNoChange):
 		h.unchanged = err
-		// As in mayRerun.
 		res.Status = rounds.Unchanged
+		// Format commands run only on what a coder changed, so results of theirs
+		// mean that it did, though they undid it. The index can also hide a change,
+		// such as of line endings.
 		res.Rerunnable = i > 0 && r.Format == nil && d.tree.intact(ctx, s.Parent) == nil
 	case err != nil:
 		h.keep(err)
@@ -200,10 +202,19 @@ func (t *tree) holds(ctx context.Context, staged string) (bool, error) {
 	return true, nil
 }
 
+// first is the commit that the first round is made on: the plan's base, except
+// in a revision, which starts at what was published.
+func (d *delivery) first() string {
+	if d.revision != nil {
+		return d.sessions[0].Start
+	}
+	return d.plan.Base
+}
+
 // parentOf is the commit that round i is made on.
 func (h *roundHost) parentOf(i int) string {
 	if i == 0 {
-		return h.d.plan.Base
+		return h.d.first()
 	}
 	return h.d.report.Rounds[i-1].Commit
 }
@@ -341,7 +352,7 @@ func (t *tree) isIntended(ctx context.Context, sha string, in *rounds.Intent) (b
 		len(people) == 2 && strings.HasPrefix(people[0], want) && strings.HasPrefix(people[1], want), nil
 }
 
-// Validate checks and reviews the candidate, as a round of the legacy loop is.
+// Validate checks and reviews the candidate.
 func (h *roundHost) Validate(ctx context.Context, s rounds.Step) (rounds.Validated, error) {
 	d, i := h.d, s.Round-1
 	res := rounds.Validated{Round: s.Round, Status: rounds.NotRun, Commit: s.Commit,
@@ -468,7 +479,7 @@ func uncertain(pos rounds.Position, err error) error {
 // pins is what the rounds of the run are bound to.
 func (d *delivery) pins() rounds.Pins {
 	p := rounds.Pins{RunID: d.log.id, Repo: d.plan.Repo, PlanDigest: d.report.PlanDigest,
-		Approver: d.approval.Approver, Base: d.plan.Base, MaxFixes: maxFixRounds}
+		Approver: d.approval.Approver, Base: d.first(), MaxFixes: maxFixRounds}
 	for _, c := range d.opts.Checks {
 		p.Checks = append(p.Checks, c.Argv)
 	}
@@ -499,7 +510,8 @@ func (d *delivery) recoverRounds(ctx context.Context) error {
 	return nil
 }
 
-// durableRounds is rounds, driven by the round workflow.
+// durableRounds has the round workflow go on in this session until a commit is
+// approved or the run ends.
 func (d *delivery) durableRounds(ctx context.Context) error {
 	h := &roundHost{d: d}
 	s := d.sessions[len(d.sessions)-1]

@@ -70,7 +70,7 @@ func newRig(t *testing.T) *rig {
 		reviews:      []func(ReviewInput) string{func(in ReviewInput) string { return approval(in.Commit) }},
 		coderResult:  Result{Summary: "done", Billing: llm.BillingPlan},
 		reviewResult: ReviewResult{Billing: llm.BillingPlan},
-		opts: DeliverOptions{Dir: dir, Journal: j, CheckOptions: CheckOptions{Host: true},
+		opts: DeliverOptions{Dir: dir, Journal: j, CheckOptions: CheckOptions{Host: true}, Rounds: testRunner(t),
 			Checks: []Check{check("true")}},
 	}
 }

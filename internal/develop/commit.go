@@ -648,15 +648,11 @@ func (t *tree) prepare(ctx context.Context, prev string, ignored map[string]bool
 	return next, nil
 }
 
-// commitTree commits the tree next on top of prev, the branch's commit. No hook,
-// filter, fsmonitor, signing or editor of the repository runs: the commit is
-// made by plumbing commands. The SHA is empty unless the branch was moved to it.
-func (t *tree) commitTree(ctx context.Context, prev, next, message string) (string, error) {
-	return t.commitMoving(ctx, prev, next, message, nil)
-}
-
-// commitMoving is commitTree. moving, if not nil, is told the commit before the
-// branch is moved to it, and keeps it where it is if it fails.
+// commitMoving commits the tree next on top of prev, the branch's commit. No
+// hook, filter, fsmonitor, signing or editor of the repository runs: the commit
+// is made by plumbing commands. The SHA is empty unless the branch was moved to
+// it. moving, if not nil, is told the commit before the branch is moved to it,
+// and keeps it where it is if it fails.
 func (t *tree) commitMoving(ctx context.Context, prev, next, message string, moving func(string) error) (string, error) {
 	var who [][2]string
 	for _, role := range []string{"user", "author", "committer"} {

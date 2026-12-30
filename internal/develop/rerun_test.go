@@ -152,82 +152,44 @@ func TestNoRerunAfterABlockedReview(t *testing.T) {
 	}
 }
 
-func TestResumeRerun(t *testing.T) {
-	idle := func(context.Context, string, Task) (Result, error) { return Result{Billing: llm.BillingPlan}, nil }
-
-	// A run of an older build, which stopped on a failed check after the coder
-	// changed nothing. Its record is that of a process that died right after the
-	// coder's result, append 8, with the outcome such a build then recorded.
-	f := newFlow(t)
+// idleFixes makes the flow's coder change nothing when it is told what to fix.
+func idleFixes(f *flow) {
 	code := f.coder.Func
 	f.coder.Func = func(c context.Context, dir string, task Task) (Result, error) {
 		if task.Feedback != nil {
-			return idle(c, dir, task)
+			return Result{Billing: llm.BillingPlan}, nil
 		}
 		return code(c, dir, task)
 	}
-	opts := f.options(t, &crash{Journal: f.journal, at: 8, after: true, panics: true})
+}
+
+func TestResumeRerun(t *testing.T) {
+	// Died while the checks ran again: append 12 is the record made before them.
+	f := newFlow(t)
+	idleFixes(f)
+	opts := f.options(t, &crash{Journal: f.journal, at: 12, after: true, panics: true})
 	c, runs := flaky(t, 1)
 	opts.Checks = []Check{c}
 	if _, _, dead := f.deliver(t, context.Background(), opts); !dead {
 		t.Fatal("the process did not die")
 	}
 	id := runID(t, f.journal)
-	s, rec := latest(t, f.journal, id)
-	if len(s.Rounds) != 2 || s.Rounds[0].Stage != stageCheckFailed || s.Rounds[1].Stage != stageOpen || len(s.Calls) != 2 {
-		t.Fatalf("recorded %+v", s)
-	}
-	s.Outcome, s.Reason, s.Step = OutcomeStopped, "commit: the coder made no change", stepNone
-	log := runLog{journal: f.journal, id: id, writer: random(16), created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
-	if err := log.append(s); err != nil {
-		t.Fatal(err)
-	}
-	validRevisions(t, f.journal)
-	report, err := f.resume(t, context.Background(), id, ResumeOptions{})
-	want(t, report, err, OutcomeApproved, "")
-	if len(report.Rounds) != 1 || report.Rounds[0].Rerun == nil || len(report.Calls) != 4 || runs() != 2 {
-		t.Fatalf("%d runs, report = %+v", runs(), report)
-	}
-
-	// Died while the checks ran again: append 9 is the record made before them.
-	f = newFlow(t)
-	code = f.coder.Func
-	f.coder.Func = func(c context.Context, dir string, task Task) (Result, error) {
-		if task.Feedback != nil {
-			return idle(c, dir, task)
-		}
-		return code(c, dir, task)
-	}
-	opts = f.options(t, &crash{Journal: f.journal, at: 9, after: true, panics: true})
-	c, runs = flaky(t, 1)
-	opts.Checks = []Check{c}
-	if _, _, dead := f.deliver(t, context.Background(), opts); !dead {
-		t.Fatal("the process did not die")
-	}
-	id = runID(t, f.journal)
-	s, _ = latest(t, f.journal, id)
+	s, _ := latest(t, f.journal, id)
 	if len(s.Rounds) != 1 || s.Rounds[0].Rerun == nil || s.Step != stepChecks {
 		t.Fatalf("recorded %+v", s)
 	}
-	report, err = f.resume(t, context.Background(), id, ResumeOptions{})
-	want(t, report, err, OutcomeApproved, "")
-	if report.Rounds[0].Rerun == nil || len(report.Calls) != 3 || runs() != 2 {
-		t.Fatalf("%d runs, report = %+v", runs(), report)
+	refused(t, f, id, ResumeOptions{}, "validation of round 1 is uncertain")
+	if runs() != 1 {
+		t.Errorf("%d runs", runs())
 	}
 
 	// Used already: the check failed twice and the coder found nothing twice.
 	f = newFlow(t)
-	code = f.coder.Func
-	f.coder.Func = func(c context.Context, dir string, task Task) (Result, error) {
-		if task.Feedback != nil {
-			return idle(c, dir, task)
-		}
-		return code(c, dir, task)
-	}
+	idleFixes(f)
 	opts = f.options(t, f.journal)
 	c, runs = flaky(t, 1, 2)
 	opts.Checks = []Check{c}
-	report, err, _ = f.deliver(t, context.Background(), opts)
+	report, err, _ := f.deliver(t, context.Background(), opts)
 	want(t, report, err, OutcomeStopped, "no change")
 	report, err = f.resume(t, context.Background(), report.RunID, ResumeOptions{})
 	want(t, report, err, OutcomeStopped, "no change")

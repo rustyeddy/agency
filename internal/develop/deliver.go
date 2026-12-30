@@ -101,9 +101,9 @@ type DeliverOptions struct {
 	// itself. What it returns must be what they recorded. It is not recorded.
 	Validate func(context.Context, Validation) (ValidationState, error)
 
-	// Rounds, if not nil, has the rounds of a new run driven by the durable round
+	// Rounds is required: it has the rounds driven by the durable round
 	// workflow, which the run records before its first effect; see Resume. It is
-	// not recorded itself. Without it Deliver does the rounds itself.
+	// not recorded itself.
 	Rounds RoundRunner
 }
 
@@ -399,10 +399,10 @@ type delivery struct {
 	revision *Revision
 	// validations counts those of this session.
 	validations int
-	// roundWorkflow is the version of the round workflow that drives the run, or
-	// empty for the loop of rounds.
+	// roundWorkflow is the version of the round workflow that drives the run. It
+	// is empty only for a run recorded before there was one, which is not run.
 	roundWorkflow string
-	// moving and checkStarts are recorded for such a run; see runState.
+	// moving and checkStarts are recorded for the round workflow; see runState.
 	moving      string
 	checkStarts int
 }
@@ -415,6 +415,8 @@ func (d *delivery) validate() error {
 		return errors.New("a coder and a reviewer are required")
 	case o.Journal == nil:
 		return errors.New("a journal is required")
+	case o.Rounds == nil:
+		return errors.New("a round runner is required")
 	case len(o.Checks) == 0:
 		return errors.New("checks are required")
 	case !o.CheckOptions.Host && o.CheckOptions.Image == "":
@@ -468,9 +470,7 @@ func (d *delivery) begin(ctx context.Context, checkout string) error {
 	d.sessions = []storedSession{{Path: d.opts.Dir, Branch: branch, Start: d.plan.Base, Token: token}}
 	d.log = runLog{journal: d.opts.Journal, id: id, writer: token, created: d.began.UTC()}
 	d.report.RunID, d.report.PlanDigest = id, digest
-	if d.opts.Rounds != nil {
-		d.roundWorkflow = rounds.Version
-	}
+	d.roundWorkflow = rounds.Version
 	return nil
 }
 
@@ -506,10 +506,7 @@ func (d *delivery) run(ctx context.Context, checkout string) error {
 	if d.tree, err = openTree(ctx, wt, d.plan.Base, d.opts.Author); err != nil {
 		return err
 	}
-	if d.roundWorkflow != "" {
-		return d.durableRounds(ctx)
-	}
-	return d.rounds(ctx)
+	return d.durableRounds(ctx)
 }
 
 // admit has the worktree of session s created by opts.Admit and reads it back.
@@ -532,69 +529,6 @@ func (d *delivery) admit(ctx context.Context, s storedSession) (Worktree, error)
 	return wt, err
 }
 
-// rounds takes up the last round where it stands and goes on until a commit is
-// approved or the run ends.
-func (d *delivery) rounds(ctx context.Context) error {
-	for {
-		n := len(d.report.Rounds)
-		if n == 0 || d.stages[n-1] == stageCheckFailed || d.stages[n-1] == stageBlocked {
-			if n > maxFixRounds {
-				return fmt.Errorf("%w after %d fix rounds: %s", errBlocked, maxFixRounds, d.remains(n-1))
-			}
-			d.report.Rounds, d.stages = append(d.report.Rounds, Round{}), append(d.stages, stageOpen)
-			n++
-		}
-		i := n - 1
-		r := &d.report.Rounds[i]
-		feedback, previous := d.history(i)
-		if d.stages[i] == stageOpen {
-			// The plan's base, except in a revision, which starts at what was
-			// published.
-			head := d.tree.wt.Base
-			if i > 0 {
-				head = d.report.Rounds[i-1].Commit
-			}
-			*r = Round{}
-			if err := d.code(ctx, i, head, feedback, r); err != nil {
-				if !d.mayRerun(ctx, i, head, err) {
-					return err
-				}
-				d.rerun(i)
-				continue
-			}
-			d.stages[i] = stageCommitted
-		}
-		// Results of an earlier session do not count.
-		r.Checks, r.Verdict = nil, nil
-		head := r.Commit
-		state, err := d.validateRound(ctx, i, head, previous, r)
-		if err != nil {
-			return err
-		}
-		if state == ValidationApproved {
-			beforeApproval()
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			d.report.Commit = head
-			return nil
-		}
-	}
-}
-
-// mayRerun reports whether err, of the coder of round i, lets the checks of
-// head, the commit of the round before, run again.
-func (d *delivery) mayRerun(ctx context.Context, i int, head string, err error) bool {
-	if !errors.Is(err, errNoChange) || i == 0 || d.stages[i-1] != stageCheckFailed ||
-		slices.ContainsFunc(d.report.Rounds, func(r Round) bool { return r.Rerun != nil }) {
-		return false
-	}
-	// Format commands run only on what a coder changed, so results of theirs mean
-	// that it did, though they undid it. The index can also hide a change, such
-	// as of line endings.
-	return d.report.Rounds[i].Format == nil && d.tree.intact(ctx, head) == nil
-}
-
 // rerun drops round i, whose coder changed nothing, and makes the round before
 // it committed again, with its failed results kept in its Rerun.
 func (d *delivery) rerun(i int) {
@@ -603,23 +537,6 @@ func (d *delivery) rerun(i int) {
 	last.Checks = nil
 	d.stages[i-1] = stageCommitted
 	d.report.Rounds, d.stages = d.report.Rounds[:i], d.stages[:i]
-}
-
-// history is what the coder of round i is told and what its reviewer is.
-func (d *delivery) history(i int) (feedback *Feedback, previous []Finding) {
-	for j := range i {
-		if d.stages[j] == stageBlocked {
-			previous = d.report.Rounds[j].Verdict.Findings
-		}
-	}
-	if i == 0 {
-		return nil, previous
-	}
-	last := d.report.Rounds[i-1]
-	if d.stages[i-1] == stageCheckFailed {
-		return &Feedback{Checks: []CheckResult{last.Checks[len(last.Checks)-1]}}, previous
-	}
-	return &Feedback{Findings: blocking(last.Verdict.Findings)}, previous
 }
 
 // remains says what was wrong with round i.
@@ -734,23 +651,6 @@ func paidStop(planErr, err error) error {
 	}
 	// Not wrapped: what stopped the paid route is the error, not the quota.
 	return fmt.Errorf("the paid route cannot be used: %w (after %v)", err, planErr)
-}
-
-// code has the coder work on top of head, formats what it did and commits it.
-func (d *delivery) code(ctx context.Context, round int, head string, feedback *Feedback, r *Round) error {
-	tree, message, err := d.implement(ctx, round, head, feedback, r)
-	if err != nil {
-		return err
-	}
-	sha, err := d.tree.commitTree(ctx, head, tree, message)
-	if err == nil {
-		err = d.tree.intact(ctx, sha)
-	}
-	r.Commit = sha
-	if err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	return nil
 }
 
 // implement has the coder work on top of head, formats what it did and stages
@@ -934,9 +834,7 @@ func (d *delivery) inspect(ctx context.Context, who, head string, nested, ignore
 // whether one failed, which the coder can be told about, or an error that ends
 // the run.
 func (d *delivery) check(ctx context.Context, i int, head string, r *Round) (bool, error) {
-	if d.roundWorkflow != "" {
-		d.checkStarts++
-	}
+	d.checkStarts++
 	if err := d.save(stepChecks); err != nil {
 		return false, err
 	}
@@ -1029,9 +927,9 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 	if blocked {
 		d.stages[i] = stageBlocked
 	}
-	// A run of the round workflow takes a recorded verdict as the review's result,
-	// so none is kept of a review that something failed after.
-	if err != nil && d.roundWorkflow != "" && !isFinal(err) {
+	// The round workflow takes a recorded verdict as the review's result, so none
+	// is kept of a review that something failed after.
+	if err != nil && !isFinal(err) {
 		r.Verdict = nil
 	}
 	if err := d.saveResult(err); err != nil {

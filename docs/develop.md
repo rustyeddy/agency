@@ -404,14 +404,15 @@ instance, without calling the coder again for that commit; for a run with the
 round workflow, only where the table below allows it. An unfinished action is
 left as it is and never replayed. The delivery journal remains the only record of calls and cost.
 
-**Rounds.** A new run is driven by the durable round workflow, kept in
-`journal/sdlc-round/`: coding, committing, validating the candidate and the fix
-rounds. Each step is saved before the coder is called or Git is changed. The run
-records that it uses the workflow before its first effect, and `resume` follows
-that record. A run started before the workflow keeps the behavior it had,
-including making a cut-off model call again.
+**Rounds.** Every run and revision is driven by the durable round workflow, kept
+in `journal/sdlc-round/`: coding, committing, validating the candidate and the
+fix rounds. Each step is saved before the coder is called or Git is changed, and
+the workflow is recorded before its first effect. A run recorded before the
+workflow cannot be resumed: `resume` refuses it before it makes a worktree or
+calls a model. `list` and `show` still read it, `abandon` gives it up, and an
+approved one can be published, revised, merged and cleaned up as any other.
 
-For a run with the workflow, a coding step or a validation that ended with an
+A coding step or a validation that ended with an
 error (Ctrl-C, a limit or a quota included) has a saved result, and `resume` does
 it again as described above. A commit that ended with an error before it was made
 stays unfinished, as does any step whose process died or whose result could not
@@ -519,7 +520,10 @@ No new worktree or pull request is made, and nothing is reset. After your yes,
 or with `--approve`, the coder works in that worktree with the run's recorded
 checks, format commands, author and limits (each revision has them anew), with
 the same inspection, commits and at most two fix rounds as a run, and the same
-reviewer. Each commit is reviewed as a [durable review](sdlc.md#embedded-durable-revision)
+reviewer. It goes through the same [durable rounds](#runs) as a run, saved under
+the revision's own ID: the first round is made on the published head and each fix
+round on the candidate before it, while the review is of the whole change from
+the plan's base. Each commit is reviewed as a [durable review](sdlc.md#embedded-durable-revision)
 whose input is saved before the model is called. No paid fallback is used. It
 succeeds only with a new commit that descends from the published head, on which
 every check passed and which the review approved, while the pull request stayed
@@ -541,7 +545,9 @@ A revision is recorded before anything is touched. If the process stops:
 - before the revision was started, approving the same digest again runs it;
 - after it was started, approving the same digest again only reads what was
   recorded. A recorded end is taken. Otherwise what it did is unknown: the
-  command says so and names the retained worktree, and nothing is run again.
+  command says so and names the retained worktree, and nothing is run again. Its
+  saved rounds are not resumed, no commit is adopted and the worktree is not
+  reset.
 
 An unfinished revision is never replaced by a new one. To give it up, run
 `agency develop abandon RUN_ID`; it can then never be published. Nothing is

@@ -13,6 +13,7 @@ import (
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/internal/rounds"
 )
 
 // ResumeOptions configure Resume.
@@ -40,9 +41,20 @@ type ResumeOptions struct {
 	// Validate is as in DeliverOptions.
 	Validate func(context.Context, Validation) (ValidationState, error)
 
-	// Rounds is as in DeliverOptions. It is required for a run that was recorded
-	// as driven by the round workflow, and not used for any other.
+	// Rounds is required, as in DeliverOptions.
 	Rounds RoundRunner
+}
+
+// takesRounds fails if d, a restored run, cannot go on with the rounds of opts.
+func (d *delivery) takesRounds(opts ResumeOptions) error {
+	if d.roundWorkflow == "" {
+		return fmt.Errorf("the run was recorded before the round workflow %s and cannot be resumed: "+
+			"give it up with `agency develop abandon`", rounds.Version)
+	}
+	if opts.Rounds == nil {
+		return fmt.Errorf("the run is driven by the round workflow %s, which was not given", d.roundWorkflow)
+	}
+	return nil
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
@@ -51,39 +63,30 @@ type ResumeOptions struct {
 // commands, author and limits are the recorded ones; the coder and reviewer are not recorded and are
 // given again.
 //
-// No old worktree or branch is used, changed or deleted: a new worktree is made
-// at opts.Dir, on the branch of the run with -r2, -r3 and so on added, at the
-// commit of the last round that was committed, or the plan's base. Files that
-// differ from the plan's base are given their committed bytes there, so that
-// checkout's conversions do not change what is checked. A symlink that differs
-// and that checkout did not make as committed (with core.symlinks=false, say)
-// stops the run. Edits that
-// were not committed stay in the old worktree and are not used. A round with a
-// commit and no result has all its checks run again and is reviewed; a round
-// whose failed check or blocking findings were recorded is followed by the next
-// fix round; any other round is done again, which is not an extra fix round. An
-// approval therefore always comes from checks and a review of this session. A
-// run that has not yet run checks again for a coder that changed nothing (see
-// Deliver) may do so.
+// The new session works in a new worktree at opts.Dir, on the branch of the run
+// with -r2, -r3 and so on added, at the commit of the last round that was
+// committed, or the plan's base. Files that differ from the plan's base are
+// given their committed bytes there, so that checkout's conversions do not
+// change what is checked. A symlink that differs and that checkout did not make
+// as committed (with core.symlinks=false, say) stops the run. Edits that were
+// not committed stay in the old worktree and are not used. A round done again
+// starts with the plan's coder and reviewer, whether or not a paid route had
+// taken over before, and is not an extra fix round. A run that has not yet run
+// checks again for a coder that changed nothing (see Deliver) may do so.
 //
-// A model call that was cut off is made again. The lost one counts toward
-// MaxCalls, and what it cost is unknown: under a dollar cap the run cannot be
-// resumed. A round done again starts with the plan's coder and reviewer, whether
-// or not a paid route had taken over before.
+// Once the run and checkout are verified, the unfinished step of the rounds is
+// reconciled. A commit that is proven to be the intended one is taken up, and
+// one proven never to have been made is made, in the old worktree. No model call
+// or run of the checks that was started and has no recorded result is repeated,
+// and neither is a commit of which nothing proves what became: Resume is then
+// refused and the worktree left. A recorded approval stands. While another
+// process works on the rounds, Resume is refused too.
 //
 // Nothing is written, and the report is empty, if the run is refused: its
-// record is unusable or final, a limit is used up (the time may run out while
-// the run is being checked), or the plan, approval, origin, commits or opts.Dir
-// do not pass. Otherwise it is as Deliver.
-//
-// A run that records the round workflow is different in this: once the run and
-// checkout are verified, its unfinished step is reconciled. A commit that is
-// proven to be the intended one is taken up, and one proven never to have been
-// made is made, in the old worktree. No model call or run of the checks that was
-// started and has no recorded result is repeated, and neither is a commit of
-// which nothing proves what became: Resume is then refused and the worktree
-// left. A recorded approval stands. While another process works on the rounds,
-// Resume is refused too.
+// record is unusable or final, it was recorded before the round workflow, a
+// limit is used up (the time may run out while the run is being checked), or the
+// plan, approval, origin, commits or opts.Dir do not pass. Otherwise it is as
+// Deliver.
 //
 // Resuming a run whose first process is still alive is safe for the result:
 // only one of them can record the next revision, and the other stops without an
@@ -116,6 +119,9 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	}
 	d := s.restore()
 	d.coder, d.reviewer, d.began = coder, reviewer, began
+	if err := d.takesRounds(opts); err != nil {
+		return nil, err
+	}
 	if err := d.raise(opts); err != nil {
 		return nil, err
 	}
@@ -136,9 +142,6 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	d.opts.Rounds = opts.Rounds
 	if err := recordable(d.plan, d.approval, d.opts); err != nil {
 		return nil, err
-	}
-	if d.roundWorkflow != "" && d.opts.Rounds == nil {
-		return nil, fmt.Errorf("the run is driven by the round workflow %s, which was not given", d.roundWorkflow)
 	}
 
 	// First: below it, reading a missing object could fetch it.
@@ -180,15 +183,13 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	d.log = runLog{journal: opts.Journal, id: runID, writer: token, created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
 	// Only now, verified, may recovery change Git. It records a commit that it
 	// makes.
-	if d.roundWorkflow != "" {
-		d.root = root
-		if err := d.recoverRounds(ctx); err != nil {
-			return nil, err
-		}
-		// It may have taken up a commit.
-		if head, _, err = verify(); err != nil {
-			return nil, err
-		}
+	d.root = root
+	if err := d.recoverRounds(ctx); err != nil {
+		return nil, err
+	}
+	// It may have taken up a commit.
+	if head, _, err = verify(); err != nil {
+		return nil, err
 	}
 	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
 	d.report.RunID = runID
@@ -277,6 +278,9 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 	}
 	d := s.restore()
 	d.coder, d.reviewer, d.began = coder, reviewer, began
+	if err := d.takesRounds(opts); err != nil {
+		return nil, err
+	}
 	if err := d.raise(opts); err != nil {
 		return nil, err
 	}
@@ -294,9 +298,6 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Admit = d.sessions[0].Path, opts.Journal, opts.Admit
 	d.opts.Validate, d.opts.Rounds = opts.Validate, opts.Rounds
-	if d.roundWorkflow != "" && d.opts.Rounds == nil {
-		return nil, fmt.Errorf("the run is driven by the round workflow %s, which was not given", d.roundWorkflow)
-	}
 	if err := Verify(d.plan, d.approval); err != nil {
 		return nil, err
 	}
