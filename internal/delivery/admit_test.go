@@ -94,6 +94,7 @@ func (r *admitRig) interrupted(act func(context.Context, develop.Admission) erro
 	coder, reviewer := r.agents()
 	report, err := develop.Deliver(context.Background(), r.checkout, r.plan, r.approval, coder, reviewer, develop.DeliverOptions{
 		Dir: r.path, Journal: r.j, Checks: []develop.Check{{Argv: []string{"true"}}}, CheckOptions: develop.CheckOptions{Host: true},
+		Rounds: roundRunner{r.journalDir},
 		Admit: func(ctx context.Context, a develop.Admission) error {
 			return requestAdmission(ctx, r.journalDir, admissionPins(a),
 				crashHost{func(ctx context.Context) error { return act(ctx, a) }})
@@ -109,6 +110,7 @@ func (r *admitRig) recover(runID string) (develop.Report, error) {
 	coder, reviewer := r.agents()
 	return develop.DeliverAdmitted(context.Background(), r.checkout, runID, coder, reviewer, develop.ResumeOptions{
 		Journal: r.j,
+		Rounds:  roundRunner{r.journalDir},
 		Admit: func(ctx context.Context, a develop.Admission) error {
 			return Admit(ctx, r.journalDir, a)
 		},

@@ -255,8 +255,8 @@ func TestFinalEvidenceIsRecordedAtOnce(t *testing.T) {
 		revision int // The one after the step.
 	}{
 		"coder refused":    {func(r *rig) { r.coder = FakeCoder{Err: claudecode.ErrExtraUsage} }, 4},
-		"check moves HEAD": {func(r *rig) { r.opts.Checks = moves }, 6},
-		"reviewer refused": {func(r *rig) { r.reviewer = FakeReviewer{Err: codex.ErrToolUse} }, 8},
+		"check moves HEAD": {func(r *rig) { r.opts.Checks = moves }, 9},
+		"reviewer refused": {func(r *rig) { r.reviewer = FakeReviewer{Err: codex.ErrToolUse} }, 11},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)

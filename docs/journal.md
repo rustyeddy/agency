@@ -240,10 +240,14 @@ field, or a state this code could not have written is refused.
 | `check_starts` | For such a run, how often the checks were started. Omitted while zero. |
 
 `round_workflow` is in the first record of a run, so it is there before any
-effect and survives the recovery of an admission. `resume` picks its path by it.
-A run without it was recorded before the workflow and is resumed as before, with
-its recorded limits; the payload version is still 1. An unknown value is refused,
-as is a record with the field by a build that lacks it.
+effect and survives the recovery of an admission. A run without it was recorded
+before the workflow: it is read and can be abandoned, and `resume` refuses it;
+the payload version is still 1. An unknown value is refused, as is a record with
+the field by a build that lacks it.
+
+A revision's record, of kind `revision`, has the same payload, and the same field
+before its first effect. Its ID also names its rounds, apart from those of the
+run it revises.
 
 A round's `stage` is empty (not committed), `committed` (no result yet),
 `check_failed` or `blocked`.
@@ -327,7 +331,7 @@ before its checks and review. A resumed round that is validated again runs fresh
 checks and review under a new instance. An unfinished action is left as it is and never replayed. The
 delivery journal remains the only record of calls and cost.
 
-**Rounds.** A run with `round_workflow` also has an instance in the durable store
+**Rounds.** A run or revision with `round_workflow` also has an instance in the durable store
 `<journal>/sdlc-round/`: the current round, candidate, feedback, intended commit
 and state. It includes check output tails and findings, so keep it as private as
 the run's records. The order of writes is the delivery record first, then the

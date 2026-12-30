@@ -5,8 +5,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -20,6 +23,8 @@ import (
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
+	"github.com/rustyeddy/agency/internal/rounds"
+	"github.com/rustyeddy/agency/workflows/sdlc"
 )
 
 // reviseRig is a publishRig whose run is published as pull request 3, with one
@@ -454,6 +459,188 @@ func TestDevelopReviseAndPublish(t *testing.T) {
 	_, digest = r.publishPreview()
 	if out, err := r.publish(digest); err != nil || r.remoteBranch() != second {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// rounds are the instances of saved rounds.
+func (r *reviseRig) rounds() map[string]bool {
+	r.t.Helper()
+	locks, err := filepath.Glob(filepath.Join(r.state, "agency", "journal", "sdlc-round", "locks", "*.lock"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, l := range locks {
+		out[strings.TrimSuffix(filepath.Base(l), ".lock")] = true
+	}
+	return out
+}
+
+// roundsOf is the instance, in the store of rounds, of the run or revision id.
+func roundsOf(repoName, id string) string {
+	h := sha256.New()
+	for _, f := range []string{strings.ToLower(repoName), id} {
+		fmt.Fprintf(h, "%d:%s", len(f), f)
+	}
+	return "rnd-" + hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+// agentsOf replaces the models of the rig; newDevRig restores them.
+func agentsOf(code func(context.Context, string, develop.Task) (develop.Result, error),
+	review func(context.Context, develop.ReviewInput) (develop.ReviewResult, error)) {
+	newAgents = func(string, string) (develop.Coder, develop.Reviewer) {
+		return develop.FakeCoder{Func: code}, develop.FakeReviewer{Func: review}
+	}
+}
+
+func verdictOn(commit string, blocked bool) develop.ReviewResult {
+	answer := `{"verdict":"APPROVE","commit":"` + commit + `","findings":[]}`
+	if blocked {
+		answer = `{"verdict":"BLOCKED","commit":"` + commit + `","findings":[{"blocking":true,"path":"summary.txt","line":1,"problem":"not yet"}]}`
+	}
+	return develop.ReviewResult{Billing: llm.BillingPlan, Answer: answer}
+}
+
+func TestDevelopReviseDurableFixRound(t *testing.T) {
+	r := newReviseRig(t)
+	var tasks []develop.Task
+	var reviews []develop.ReviewInput
+	agentsOf(func(_ context.Context, dir string, task develop.Task) (develop.Result, error) {
+		tasks = append(tasks, task)
+		text := strings.Repeat("two\n", len(tasks))
+		return develop.Result{Billing: llm.BillingPlan}, os.WriteFile(filepath.Join(dir, "summary.txt"), []byte(text), 0o644)
+	}, func(_ context.Context, in develop.ReviewInput) (develop.ReviewResult, error) {
+		reviews = append(reviews, in)
+		return verdictOn(in.Commit, len(reviews) == 1), nil
+	})
+	before, remote := r.rounds(), r.refs()
+	if r.head == r.run.Plan.Base {
+		t.Fatal("the published head is the plan's base")
+	}
+
+	out, err := r.apply("--review-comment", "11", "--pr-comment", "21")
+	if err != nil || !strings.Contains(out, `"state": "ready"`) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if len(tasks) != 2 || len(reviews) != 2 || len(tasks[0].Revision.Comments) != 2 ||
+		tasks[1].Feedback == nil || len(tasks[1].Feedback.Findings) != 1 {
+		t.Fatalf("%+v\n%+v", tasks, reviews)
+	}
+	head := r.local()
+	if r.git("rev-parse", head+"~2") != r.head || r.git("rev-parse", head+"~1") != reviews[0].Commit ||
+		reviews[1].Commit != head || reviews[1].Base != r.run.Plan.Base {
+		t.Errorf("candidate %s on %s: %+v", head, r.head, reviews)
+	}
+	if r.refs() != remote || len(r.posts()) != 1 {
+		t.Error("something was written to the remote")
+	}
+
+	var made []string
+	for name := range r.rounds() {
+		if !before[name] {
+			made = append(made, name)
+		}
+	}
+	j, err := journal.Open(filepath.Join(r.state, "agency", "journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := j.List("revision")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rounds are those of the recorded revision, not of the run.
+	if len(ids) != 1 || ids[0] == r.run.RunID || !slices.Equal(made, []string{roundsOf(r.run.Plan.Repo, ids[0])}) {
+		t.Fatalf("new rounds %q, recorded revisions %q", made, ids)
+	}
+	pos, err := sdlc.PeekRounds(filepath.Join(r.state, "agency", "journal", "sdlc-round"), made[0])
+	if err != nil || pos.State != rounds.Approved || pos.Round != 2 || pos.Commit != head {
+		t.Errorf("%+v: %v", pos, err)
+	}
+}
+
+func TestDevelopReviseExhaustedFixes(t *testing.T) {
+	r := newReviseRig(t)
+	coded := 0
+	agentsOf(func(_ context.Context, dir string, _ develop.Task) (develop.Result, error) {
+		coded++
+		text := strings.Repeat("two\n", coded)
+		return develop.Result{Billing: llm.BillingPlan}, os.WriteFile(filepath.Join(dir, "summary.txt"), []byte(text), 0o644)
+	}, func(_ context.Context, in develop.ReviewInput) (develop.ReviewResult, error) {
+		return verdictOn(in.Commit, true), nil
+	})
+	out, err := r.apply("--pr-comment", "21")
+	if err == nil || !strings.Contains(err.Error(), "cannot be published") || !strings.Contains(out, `"state": "rejected"`) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if coded != 3 || r.git("rev-parse", r.local()+"~3") != r.head || r.remoteBranch() != r.head {
+		t.Errorf("%d coder calls", coded)
+	}
+}
+
+func TestDevelopReviseRemoteMovesDuringReview(t *testing.T) {
+	r := newReviseRig(t)
+	reviews := 0
+	agentsOf(func(ctx context.Context, dir string, _ develop.Task) (develop.Result, error) {
+		return develop.Result{Billing: llm.BillingPlan}, r.coder(ctx, dir)
+	}, func(_ context.Context, in develop.ReviewInput) (develop.ReviewResult, error) {
+		reviews++
+		r.git("--git-dir="+r.bare, "update-ref", "refs/heads/"+r.branch, r.run.Plan.Base)
+		return verdictOn(in.Commit, false), nil
+	})
+	out, err := r.apply("--pr-comment", "21")
+	if err == nil || !strings.Contains(err.Error(), "cannot be published") || !strings.Contains(out, `"state": "rejected"`) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if reviews != 1 || r.remoteBranch() != r.run.Plan.Base {
+		t.Errorf("%d reviews, remote at %s", reviews, r.remoteBranch())
+	}
+}
+
+// killedRevision is what a model panics with, as if the process died there.
+type killedRevision struct{}
+
+// A revision whose process died in a call is not run again by its approval.
+func TestDevelopReviseStartedAndUnproven(t *testing.T) {
+	for _, during := range []string{"coder", "reviewer"} {
+		t.Run(during, func(t *testing.T) {
+			r := newReviseRig(t)
+			coded, reviewed := 0, 0
+			agentsOf(func(ctx context.Context, dir string, _ develop.Task) (develop.Result, error) {
+				coded++
+				if err := r.coder(ctx, dir); err != nil || during != "coder" {
+					return develop.Result{Billing: llm.BillingPlan}, err
+				}
+				panic(killedRevision{})
+			}, func(context.Context, develop.ReviewInput) (develop.ReviewResult, error) {
+				reviewed++
+				panic(killedRevision{})
+			})
+			digest := r.approval("--pr-comment", "21")
+			func() {
+				defer func() {
+					if p := recover(); p != (killedRevision{}) {
+						t.Fatalf("not killed: %v", p)
+					}
+				}()
+				out, err := r.revise("--pr-comment", "21", "--approve", digest)
+				t.Fatalf("ended: %v\n%s", err, out)
+			}()
+			head, tree, calls := r.local(), fileBytes(t, r.run.Worktree.Path), coded+reviewed
+			if (head == r.head) != (during == "coder") {
+				t.Fatalf("branch at %s, published %s", head, r.head)
+			}
+			for range 2 {
+				out, err := r.revise("--pr-comment", "21", "--approve", digest)
+				if err == nil || !strings.Contains(err.Error(), "what it did is unknown") {
+					t.Fatalf("%v\n%s", err, out)
+				}
+			}
+			if coded+reviewed != calls || r.local() != head || !maps.Equal(tree, fileBytes(t, r.run.Worktree.Path)) ||
+				r.remoteBranch() != r.head {
+				t.Errorf("%d calls, then %d; branch at %s", calls, coded+reviewed, r.local())
+			}
+		})
 	}
 }
 

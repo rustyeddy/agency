@@ -64,12 +64,12 @@ type runState struct {
 	Reason       string             `json:"reason"`
 
 	// RoundWorkflow is the version of the round workflow that drives the run.
-	// Runs recorded before it have none, and are resumed by the loop of rounds.
+	// Runs recorded before it have none; they are read, and are not resumed.
 	RoundWorkflow string `json:"round_workflow,omitempty"`
-	// Moving is, for such a run, the commit that the branch was about to be moved
-	// to, until the round records it.
+	// Moving is, for a run with it, the commit that the branch was about to be
+	// moved to, until the round records it.
 	Moving string `json:"moving,omitempty"`
-	// CheckStarts counts, for such a run, how often the checks were started.
+	// CheckStarts counts, for a run with it, how often the checks were started.
 	CheckStarts int `json:"check_starts,omitempty"`
 }
 

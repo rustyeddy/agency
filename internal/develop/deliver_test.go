@@ -70,7 +70,7 @@ func newRig(t *testing.T) *rig {
 		reviews:      []func(ReviewInput) string{func(in ReviewInput) string { return approval(in.Commit) }},
 		coderResult:  Result{Summary: "done", Billing: llm.BillingPlan},
 		reviewResult: ReviewResult{Billing: llm.BillingPlan},
-		opts: DeliverOptions{Dir: dir, Journal: j, CheckOptions: CheckOptions{Host: true},
+		opts: DeliverOptions{Dir: dir, Journal: j, CheckOptions: CheckOptions{Host: true}, Rounds: testRunner(t),
 			Checks: []Check{check("true")}},
 	}
 }
@@ -149,6 +149,28 @@ func TestDeliverApprovedAndCheckoutUnchanged(t *testing.T) {
 	branch := report.Worktree.Branch
 	if got, want := branches(t, r.checkout), "refs/heads/"+branch+" "+head+"\n"+refs; got != want {
 		t.Errorf("branches:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A revision's rounds are saved under its ID, so that of the run is refused.
+func TestReviseRefusesTheRunsID(t *testing.T) {
+	r := newRig(t)
+	run, err := r.deliver(t, context.Background())
+	want(t, run, err, OutcomeApproved, "")
+	head, calls := gitT(t, r.dir, "rev-parse", "HEAD"), len(r.tasks)+len(r.inputs)
+	report, err := Revise(context.Background(), r.checkout, ReviseRequest{ID: run.RunID, RunID: run.RunID, Parent: head},
+		FakeCoder{Func: func(context.Context, string, Task) (Result, error) {
+			t.Error("the coder was called")
+			return Result{}, nil
+		}}, FakeReviewer{}, r.opts.Journal, r.opts.Rounds)
+	if err == nil || !strings.Contains(err.Error(), "it is that of a run") || report.RunID != "" {
+		t.Fatalf("%+v: %v", report, err)
+	}
+	if _, found, err := LoadRevision(r.opts.Journal, run.RunID); err != nil || found {
+		t.Errorf("a revision was recorded: %v", err)
+	}
+	if gitT(t, r.dir, "rev-parse", "HEAD") != head || len(r.tasks)+len(r.inputs) != calls {
+		t.Error("something was done")
 	}
 }
 

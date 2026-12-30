@@ -302,13 +302,12 @@ func countedPaid(t *testing.T, calls *int) PaidCoder {
 	}}
 }
 
-// A process that died between the plan's call and the paid one leaves nothing
-// that turns paid use on again.
-func TestResumeWithoutTheFallbackMakesNoPaidCall(t *testing.T) {
-	for _, after := range []bool{false, true} {
+// A process that died between the plan's call and the paid one leaves a step
+// that is not done again, on either route.
+func TestResumeAfterDyingBeforeThePaidCall(t *testing.T) {
+	for after, reason := range map[bool]string{false: "is uncertain", true: "unknown cost"} {
 		t.Run(fmt.Sprint(after), func(t *testing.T) {
 			f := newFlow(t)
-			code := f.coder.Func
 			outOfPlan(f)
 			paid := 0
 			// The fifth append is the one that starts the paid call.
@@ -317,21 +316,32 @@ func TestResumeWithoutTheFallbackMakesNoPaidCall(t *testing.T) {
 			if _, _, dead := f.deliver(t, context.Background(), opts); !dead || paid != 0 {
 				t.Fatalf("dead %t, %d paid", dead, paid)
 			}
-			id := runID(t, f.journal)
-			if after { // The paid call is recorded, of unknown cost.
-				refused(t, f, id, ResumeOptions{}, "unknown cost")
-				return
+			refused(t, f, runID(t, f.journal), ResumeOptions{PaidCoder: countedPaid(t, &paid)}, reason)
+			if paid != 0 {
+				t.Errorf("%d paid calls", paid)
 			}
-			report, err := f.resume(t, context.Background(), id, ResumeOptions{})
-			want(t, report, err, OutcomeLimit, "usage limit")
-			if paid != 0 || report.MaxUSD != 5 {
-				t.Errorf("%d paid calls, %+v", paid, report)
-			}
-			f.coder.Func = code
-			report, err = f.resume(t, context.Background(), id, ResumeOptions{MaxCalls: 12})
-			want(t, report, err, OutcomeApproved, "")
 		})
 	}
+}
+
+// That the fallback was asked for is not recorded.
+func TestResumeWithoutTheFallbackMakesNoPaidCall(t *testing.T) {
+	f := newFlow(t)
+	code := f.coder.Func
+	outOfPlan(f)
+	opts := f.options(t, f.journal)
+	opts.MaxUSD, opts.PaidCoder = 5, FakePaidCoder{Price: cheap, QuoteErr: errors.New("no price")}
+	report, err, _ := f.deliver(t, context.Background(), opts)
+	want(t, report, err, OutcomeStopped, "paid route cannot be used")
+	id := report.RunID
+	report, err = f.resume(t, context.Background(), id, ResumeOptions{})
+	want(t, report, err, OutcomeLimit, "usage limit")
+	if report.MaxUSD != 5 || slices.Contains(billings(report), "coder:metered") {
+		t.Errorf("%+v", report)
+	}
+	f.coder.Func = code
+	report, err = f.resume(t, context.Background(), id, ResumeOptions{MaxCalls: 12})
+	want(t, report, err, OutcomeApproved, "")
 }
 
 func TestResumeAddsAndRaisesTheCap(t *testing.T) {

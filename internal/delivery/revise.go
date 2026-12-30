@@ -484,7 +484,7 @@ func (s Service) ApplyRevise(ctx context.Context, req ReviseRequest, digest stri
 	if l, err = s.loadRevised(req.RunID); err != nil {
 		return none, err
 	}
-	host := &revisionHost{service: s, run: l.run, dir: filepath.Join(l.dir, revisionStore)}
+	host := &revisionHost{service: s, run: l.run, dir: filepath.Join(l.dir, revisionStore), rounds: roundRunner{l.dir}}
 	var request sdlc.RevisionRequest
 	if recorded {
 		if len(l.attempts) != n || !unfinished(l.attempts[n-1]) {
@@ -554,6 +554,7 @@ type revisionHost struct {
 	name     string           // The repository as the map has it.
 	coder    develop.Coder    // Nil unless the revision may be run.
 	reviewer develop.Reviewer // As coder.
+	rounds   roundRunner      // Of the revision's rounds, saved under its ID.
 	report   *develop.Report
 }
 
@@ -575,7 +576,7 @@ func (h *revisionHost) Revise(ctx context.Context, r sdlc.RevisionRequest) (sdlc
 	name := revisionName(h.run, r.Number)
 	reviewer := &durableReviewer{host: h, request: r, name: name, inner: h.reviewer}
 	report, err := develop.Revise(ctx, h.local.Root, develop.ReviseRequest{ID: name, RunID: r.RunID,
-		Parent: r.Parent, Revision: develop.Revision{Amendments: r.Amendments, Comments: comments}}, h.coder, reviewer, h.journal)
+		Parent: r.Parent, Revision: develop.Revision{Amendments: r.Amendments, Comments: comments}}, h.coder, reviewer, h.journal, h.rounds)
 	if cerr := ctx.Err(); cerr != nil {
 		return none, cerr
 	}

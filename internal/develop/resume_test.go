@@ -12,10 +12,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 )
@@ -55,6 +55,7 @@ func (c *crash) Append(rec journal.Record) error {
 type flow struct {
 	checkout, base string
 	journal        journal.Journal
+	rounds         RoundRunner
 	coded          []Task
 	reviewed       []ReviewInput
 	coder          FakeCoder
@@ -73,7 +74,7 @@ func flowOf(t *testing.T, checkout, base string) *flow {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &flow{checkout: checkout, base: base, journal: j}
+	f := &flow{checkout: checkout, base: base, journal: j, rounds: testRunner(t)}
 	f.coder.Func = func(_ context.Context, dir string, task Task) (Result, error) {
 		f.coded = append(f.coded, task)
 		switch {
@@ -99,7 +100,7 @@ func flowOf(t *testing.T, checkout, base string) *flow {
 
 func (f *flow) options(t *testing.T, j journal.Journal) DeliverOptions {
 	t.Helper()
-	return DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, CheckOptions: CheckOptions{Host: true},
+	return DeliverOptions{Dir: filepath.Join(t.TempDir(), "wt"), Journal: j, CheckOptions: CheckOptions{Host: true}, Rounds: f.rounds,
 		Checks: []Check{check("sh", "-c", "grep -q -e two -e three summary.txt")}}
 }
 
@@ -127,6 +128,9 @@ func (f *flow) resume(t *testing.T, ctx context.Context, id string, opts ResumeO
 	}
 	if opts.Journal == nil {
 		opts.Journal = f.journal
+	}
+	if opts.Rounds == nil {
+		opts.Rounds = f.rounds
 	}
 	report, err := Resume(ctx, f.checkout, id, f.coder, f.reviewer, opts)
 	validRevisions(t, f.journal)
@@ -218,17 +222,6 @@ func snapshot(t *testing.T, dir string) string {
 	return out.String()
 }
 
-// keeps fails unless every line of before is still in after.
-func keeps(t *testing.T, before, after string) {
-	t.Helper()
-	lines := strings.Split(after, "\n")
-	for _, line := range strings.Split(before, "\n") {
-		if !slices.Contains(lines, line) {
-			t.Errorf("branch changed or gone: %s\nnow:\n%s", line, after)
-		}
-	}
-}
-
 // appends counts the records of an undisturbed run.
 func appends(t *testing.T) int {
 	t.Helper()
@@ -243,11 +236,12 @@ func appends(t *testing.T) int {
 }
 
 // The run dies at every append, before and after the record is stored, by a
-// panic or by an append error, and is resumed.
+// panic or by an append error, and is resumed. It is approved without a call
+// having been made twice, or it is refused as uncertain and nothing is done.
 func TestResumeAfterCrashAtEveryAppend(t *testing.T) {
 	total := appends(t)
-	if total != 19 {
-		t.Fatalf("%d appends, but the expectations below are for 19", total)
+	if total != 28 {
+		t.Fatalf("%d appends, but the other tests of this file are for 28", total)
 	}
 	for at := 1; at <= total; at++ {
 		for _, after := range []bool{false, true} {
@@ -298,34 +292,20 @@ func crashAndResume(t *testing.T, total, at int, after, panics bool) {
 		}
 		return
 	}
-	old, oldBranches := snapshot(t, opts.Dir), branches(t, f.checkout)
-	coded, reviewed := len(f.coded), len(f.reviewed)
+	old, other := snapshot(t, opts.Dir), gitT(t, f.checkout, "rev-parse", "other")
+	calls := len(f.coded) + len(f.reviewed)
 
 	report, err = f.resume(t, context.Background(), id, ResumeOptions{})
+	if errors.Is(err, durable.ErrAmbiguousOutcome) {
+		if report.RunID != "" || len(f.coded)+len(f.reviewed) != calls || snapshot(t, opts.Dir) != old {
+			t.Errorf("a refused resume did something: %+v", report)
+		}
+		return
+	}
 	want(t, report, err, OutcomeApproved, "")
 
-	// What the resumed session had left to do.
-	coders, reviewers, lost := 0, 1, 0
-	switch {
-	case stored <= 4:
-		coders = 3
-	case stored <= 8:
-		coders = 2
-	case stored <= 14:
-		coders = 1
-	}
-	if stored <= 11 {
-		reviewers = 2
-	}
-	// The calls that were recorded as started and are made again.
-	if slices.Contains([]int{3, 4, 7, 8, 11, 13, 14, 17, 18}, stored) {
-		lost = 1
-	}
-	if len(f.coded)-coded != coders || len(f.reviewed)-reviewed != reviewers {
-		t.Errorf("resumed with %d coder and %d reviewer calls, want %d and %d", len(f.coded)-coded, len(f.reviewed)-reviewed, coders, reviewers)
-	}
-	if len(report.Calls) != 5+lost || len(report.Rounds) != 3 || report.RunID != id {
-		t.Errorf("%d calls, want %d; %d rounds", len(report.Calls), 5+lost, len(report.Rounds))
+	if len(f.coded) != 3 || len(f.reviewed) != 2 || len(report.Calls) != 5 || len(report.Rounds) != 3 || report.RunID != id {
+		t.Errorf("%d coder and %d reviewer calls, %d recorded; %d rounds", len(f.coded), len(f.reviewed), len(report.Calls), len(report.Rounds))
 	}
 	last := f.reviewed[len(f.reviewed)-1]
 	if last.Base != f.base || !strings.Contains(last.Diff, "kept.txt") || len(last.Previous) != 1 || last.Commit != report.Commit {
@@ -346,7 +326,10 @@ func crashAndResume(t *testing.T, total, at int, after, panics bool) {
 	if got := snapshot(t, opts.Dir); got != old {
 		t.Errorf("the old worktree changed:\n%s\nwas:\n%s", got, old)
 	}
-	keeps(t, oldBranches, branches(t, f.checkout))
+	// The first branch may have been given a commit that was staged there.
+	if got := gitT(t, f.checkout, "rev-parse", "other"); got != other {
+		t.Errorf("another branch moved to %s", got)
+	}
 	if got := state(t, f.checkout); got != checkout {
 		t.Errorf("checkout changed:\n%s\nwas:\n%s", got, checkout)
 	}
@@ -439,14 +422,13 @@ func TestResumeLeavesUncommittedEdits(t *testing.T) {
 	code := f.coder.Func
 	f.coder.Func = func(_ context.Context, dir string, _ Task) (Result, error) {
 		writes("stray.txt", "half done\n")(t, dir)
-		panic(died{})
+		return Result{Billing: llm.BillingPlan}, os.ErrInvalid
 	}
 	opts := f.options(t, f.journal)
-	if _, _, dead := f.deliver(t, context.Background(), opts); !dead {
-		t.Fatal("the process did not die")
-	}
+	report, err, _ := f.deliver(t, context.Background(), opts)
+	want(t, report, err, OutcomeStopped, "")
 	f.coder.Func = code
-	report, err := f.resume(t, context.Background(), runID(t, f.journal), ResumeOptions{})
+	report, err = f.resume(t, context.Background(), report.RunID, ResumeOptions{})
 	want(t, report, err, OutcomeApproved, "")
 	if got := gitT(t, f.checkout, "ls-tree", "--name-only", report.Commit); strings.Contains(got, "stray") {
 		t.Errorf("committed %q", got)
@@ -635,20 +617,25 @@ func lost(t *testing.T, report Report, err error, w *writeLog) {
 	}
 }
 
-// A second process takes over a run whose first one is still alive.
-func TestResumeFencesTheOlderSession(t *testing.T) {
+// A second process cannot take over a run whose first one is at work.
+func TestResumeWhileTheRunIsAlive(t *testing.T) {
 	for _, during := range []string{"coder", "review"} {
 		t.Run(during, func(t *testing.T) {
 			f := newFlow(t)
 			other := flowOf(t, f.checkout, f.base)
-			other.journal = f.journal
-			var second Report
+			other.journal, other.rounds = f.journal, f.rounds
+			tried := false
 			takeOver := func() {
-				var err error
-				second, err = other.resume(t, context.Background(), runID(t, f.journal), ResumeOptions{})
-				want(t, second, err, OutcomeApproved, "")
+				if tried {
+					return
+				}
+				tried = true
+				got, err := other.resume(t, context.Background(), runID(t, f.journal), ResumeOptions{})
+				if !errors.Is(err, durable.ErrLocked) || got.RunID != "" {
+					t.Errorf("%+v: %v", got, err)
+				}
 			}
-			code := f.coder.Func
+			code, review := f.coder.Func, f.reviewer.Func
 			if during == "coder" {
 				f.coder.Func = func(c context.Context, dir string, task Task) (Result, error) {
 					takeOver()
@@ -657,14 +644,12 @@ func TestResumeFencesTheOlderSession(t *testing.T) {
 			} else {
 				f.reviewer.Func = func(c context.Context, in ReviewInput) (ReviewResult, error) {
 					takeOver()
-					return ReviewResult{Answer: approval(in.Commit), Billing: llm.BillingPlan}, nil
+					return review(c, in)
 				}
 			}
-			w := &writeLog{Journal: f.journal}
-			report, err, _ := f.deliver(t, context.Background(), f.options(t, w))
-			lost(t, report, err, w)
-			if s, _ := latest(t, f.journal, report.RunID); s.Outcome != OutcomeApproved || len(s.Sessions) != 2 ||
-				s.Rounds[len(s.Rounds)-1].Commit != second.Commit {
+			report, err, _ := f.deliver(t, context.Background(), f.options(t, f.journal))
+			want(t, report, err, OutcomeApproved, "")
+			if s, _ := latest(t, f.journal, report.RunID); !tried || len(s.Sessions) != 1 || len(other.coded)+len(other.reviewed) != 0 {
 				t.Errorf("recorded %+v", s)
 			}
 		})
@@ -689,50 +674,23 @@ func TestSessionsNeverShareARevision(t *testing.T) {
 	}
 }
 
-// meet holds the first two readers until both have read.
-type meet struct {
-	journal.Journal
-	both *sync.WaitGroup
-}
-
-func (m meet) Latest(kind, id string) (journal.Record, error) {
-	rec, err := m.Journal.Latest(kind, id)
-	m.both.Done()
-	m.both.Wait()
-	return rec, err
-}
-
-func TestResumeTwiceAtOnce(t *testing.T) {
+// A run recorded before the round workflow is read and can be abandoned, and is
+// refused by Resume before anything is done.
+func TestResumeRefusesARunWithoutTheWorkflow(t *testing.T) {
 	f := newFlow(t)
-	first, _ := interrupted(t, f)
-	both := &sync.WaitGroup{}
-	both.Add(2)
-	var reports [2]Report
-	var errs [2]error
-	var logs [2]*writeLog
-	var dirs [2]string
-	var done sync.WaitGroup
-	for i := range 2 {
-		other := flowOf(t, f.checkout, f.base)
-		logs[i] = &writeLog{Journal: f.journal}
-		dirs[i] = filepath.Join(t.TempDir(), "resumed")
-		done.Add(1)
-		go func() {
-			defer done.Done()
-			reports[i], errs[i] = Resume(context.Background(), f.checkout, first.RunID, other.coder, other.reviewer,
-				ResumeOptions{Dir: dirs[i], Journal: meet{logs[i], both}})
-		}()
+	report, _ := interrupted(t, f)
+	id := report.RunID
+	old := tamper{f.journal, edit(t, func(m map[string]any) {
+		delete(m, "round_workflow")
+		delete(m, "check_starts")
+	})}
+	refused(t, f, id, ResumeOptions{Journal: old}, "recorded before the round workflow")
+	got, err := Load(old, id)
+	if err != nil || got.RunID != id || got.Outcome != OutcomeInterrupted {
+		t.Errorf("%+v: %v", got, err)
 	}
-	done.Wait()
-	winner := 0
-	if errs[0] != nil {
-		winner = 1
-	}
-	want(t, reports[winner], errs[winner], OutcomeApproved, "")
-	loser := 1 - winner
-	lost(t, reports[loser], errs[loser], logs[loser])
-	if _, err := os.Lstat(dirs[loser]); !errors.Is(err, fs.ErrNotExist) || len(logs[loser].errs) != 1 {
-		t.Errorf("the loser went on: %d appends, %v", len(logs[loser].errs), err)
+	if got, err = Abandon(old, id); err != nil || got.Outcome != OutcomeAbandoned {
+		t.Errorf("%+v: %v", got, err)
 	}
 }
 
@@ -789,7 +747,7 @@ func element(m map[string]any, key string, i int) map[string]any {
 func TestResumeRefusesTamperedRecords(t *testing.T) {
 	// Dies when round 2 is committed.
 	f := newFlow(t)
-	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 9, after: true}))
+	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 14, after: true}))
 	id := report.RunID
 	s, _ := latest(t, f.journal, id)
 	// A real commit that is not in the run's chain.
@@ -854,7 +812,7 @@ func TestResumeRefusesTamperedRecords(t *testing.T) {
 
 func TestDeliverFinalRecordFails(t *testing.T) {
 	f := newFlow(t)
-	report, err, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 19}))
+	report, err, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 28}))
 	want(t, report, err, OutcomeStopped, "the disk is gone")
 	if report.Commit != "" || !errors.Is(err, errDisk) {
 		t.Errorf("report = %+v", report)
@@ -909,7 +867,7 @@ func TestJournalHoldsNoEnvironment(t *testing.T) {
 // rounds changed, as the session that committed them did, and what checkout
 // made of the others.
 func TestResumeWithCheckoutConversion(t *testing.T) {
-	for name, at := range map[string]int{"after round 1": 6, "round 2 committed": 9} {
+	for name, at := range map[string]int{"after round 1": 9, "round 2 committed": 14} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
 			commitBase(t, r, func(t *testing.T, dir string) {
@@ -985,7 +943,7 @@ func TestResumeSymlinks(t *testing.T) {
 				return code(c, dir, task)
 			}
 			checked := filepath.Join(t.TempDir(), "checked")
-			opts := f.options(t, &crash{Journal: f.journal, at: 5, after: true}) // Round 1 is committed, not checked.
+			opts := f.options(t, &crash{Journal: f.journal, at: 7, after: true}) // Round 1 is committed, not checked.
 			opts.Checks = []Check{check("sh", "-c", "touch '"+checked+"'; grep -q -e two -e three summary.txt")}
 			report, _, _ := f.deliver(t, context.Background(), opts)
 			if _, err := os.Stat(checked); !errors.Is(err, fs.ErrNotExist) || len(f.reviewed) != 0 {
@@ -1026,7 +984,7 @@ func TestResumeRestoreTooLarge(t *testing.T) {
 	r := newRig(t)
 	commitBase(t, r, writes(".gitattributes", "*.txt eol=crlf\n"))
 	f := flowOf(t, r.checkout, r.base)
-	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 6, after: true}))
+	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 9, after: true}))
 	defer func(n int) { maxRestore = n }(maxRestore)
 	maxRestore = 4
 	report, err := f.resume(t, context.Background(), report.RunID, ResumeOptions{})
@@ -1095,7 +1053,7 @@ func TestCheckOnAnotherCommitIsNotRecorded(t *testing.T) {
 func TestRefusesImpossibleRecords(t *testing.T) {
 	// Dies when round 3 is approved and that is not yet the outcome.
 	f := newFlow(t)
-	opts := f.options(t, &crash{Journal: f.journal, at: 18, after: true})
+	opts := f.options(t, &crash{Journal: f.journal, at: 27, after: true})
 	opts.Checks = append([]Check{check("true")}, opts.Checks...)
 	report, _, _ := f.deliver(t, context.Background(), opts)
 	id := report.RunID
@@ -1211,11 +1169,12 @@ func TestResumeAfterLeftoverRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.journal = j
-	if _, _, dead := f.deliver(t, context.Background(), f.options(t, &cutAppend{Journal: j, t: t, dir: dir, at: 9})); !dead {
+	// The append that starts the coder of round 2.
+	if _, _, dead := f.deliver(t, context.Background(), f.options(t, &cutAppend{Journal: j, t: t, dir: dir, at: 10})); !dead {
 		t.Fatal("the process did not die")
 	}
 	id := runID(t, j)
-	if rev := revision(t, j, id); rev != 8 {
+	if rev := revision(t, j, id); rev != 9 {
 		t.Fatalf("latest revision %d", rev)
 	}
 	report, err := f.resume(t, context.Background(), id, ResumeOptions{})
@@ -1226,7 +1185,7 @@ func TestResumeAfterLeftoverRevision(t *testing.T) {
 // resumed session started from.
 func TestResumeComparesWithThePlanBase(t *testing.T) {
 	f := newFlow(t)
-	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 6, after: true}))
+	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 9, after: true}))
 	f.coder.Func = func(_ context.Context, dir string, _ Task) (Result, error) {
 		for _, name := range []string{"kept.txt", "summary.txt"} {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
@@ -1241,10 +1200,11 @@ func TestResumeComparesWithThePlanBase(t *testing.T) {
 
 func TestResumeCrashesAgain(t *testing.T) {
 	f := newFlow(t)
-	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 9, after: true}))
+	report, _, _ := f.deliver(t, context.Background(), f.options(t, &crash{Journal: f.journal, at: 14, after: true}))
 	id := report.RunID
 	dir := filepath.Join(t.TempDir(), "second")
-	second, err := f.resume(t, context.Background(), id, ResumeOptions{Dir: dir, Journal: &crash{Journal: f.journal, at: 5, after: true}})
+	// Dies once the second worktree is made.
+	second, err := f.resume(t, context.Background(), id, ResumeOptions{Dir: dir, Journal: &crash{Journal: f.journal, at: 2, after: true}})
 	if !errors.Is(err, errDisk) || second.Worktree.Path != dir {
 		t.Fatalf("report = %+v, err = %v", second, err)
 	}
@@ -1262,7 +1222,7 @@ func TestAbandonAndLoad(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 	// A run whose process died.
-	c := &crash{Journal: f.journal, at: 9, after: true, panics: true}
+	c := &crash{Journal: f.journal, at: 14, after: true, panics: true}
 	opts := f.options(t, c)
 	f.deliver(t, context.Background(), opts)
 	id := runID(t, f.journal)

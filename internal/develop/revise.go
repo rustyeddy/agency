@@ -14,6 +14,7 @@ import (
 
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/internal/rounds"
 )
 
 // revisionKind is the journal kind of a revision. It is not that of a run, so
@@ -35,14 +36,16 @@ type ReviseRequest struct {
 // Revise has coder address the feedback of req in the worktree of the run's last
 // session, which must be clean and at req.Parent. It is as Deliver from there
 // on: the same checks, format commands, author and limits, all recorded by the
-// run, the same inspection of what the coder leaves, and at most two fix rounds.
-// Each revision has the run's limits anew. No paid call is made. Nothing is
-// pushed, and nothing is reset or deleted.
+// run, the same inspection of what the coder leaves, and at most two fix rounds,
+// driven by runner under req.ID. The first round is made on req.Parent; the
+// review is of the whole change from the plan's base. Each revision has the
+// run's limits anew. No paid call is made. Nothing is pushed, and nothing is
+// reset or deleted. A revision is not resumed.
 //
 // The run's record is not changed. The revision is recorded under req.ID, before
 // anything is touched; an ID that is recorded already is refused. A report with
 // no RunID means that nothing was touched.
-func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder, reviewer Reviewer, j journal.Journal) (Report, error) {
+func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder, reviewer Reviewer, j journal.Journal, runner RoundRunner) (Report, error) {
 	began := time.Now()
 	s, _, err := loadState(j, req.RunID)
 	if err == nil && s.Outcome != OutcomeApproved {
@@ -51,12 +54,20 @@ func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder
 	if err != nil {
 		return Report{}, fmt.Errorf("revise run %s: %w", req.RunID, err)
 	}
+	// The rounds are saved under req.ID, so it must not be that of a run, whose
+	// instance would be opened or whose ID would be taken.
+	if _, err := j.Latest(recordKind, req.ID); !errors.Is(err, journal.ErrNotFound) {
+		if err == nil {
+			err = errors.New("it is that of a run")
+		}
+		return Report{}, fmt.Errorf("revise run %s: revision ID %q cannot be used: %w", req.RunID, req.ID, err)
+	}
 	recorded := s.restore()
 	path, branch := s.Sessions[len(s.Sessions)-1].Path, s.Sessions[len(s.Sessions)-1].Branch
 	revision := req.Revision
 	d := &delivery{plan: recorded.plan, approval: recorded.approval, opts: recorded.opts, coder: coder, reviewer: reviewer,
 		began: began, revision: &revision}
-	d.opts.Journal = j
+	d.opts.Journal, d.opts.Rounds = j, runner
 	return d.drive(ctx, "revise", checkout, func(ctx context.Context) error {
 		if err := Verify(d.plan, d.approval); err != nil {
 			return err
@@ -71,6 +82,7 @@ func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder
 		d.sessions = []storedSession{{Path: path, Branch: branch, Start: req.Parent, Token: token}}
 		d.log = runLog{journal: j, kind: revisionKind, id: req.ID, writer: token, created: began.UTC()}
 		d.report.RunID, d.report.PlanDigest = req.ID, d.plan.Digest()
+		d.roundWorkflow = rounds.Version
 		return nil
 	})
 }
@@ -91,7 +103,7 @@ func (d *delivery) runExisting(ctx context.Context) error {
 	if err := d.save(stepNone); err != nil {
 		return err
 	}
-	return d.rounds(ctx)
+	return d.durableRounds(ctx)
 }
 
 // LoadRevision is the report of the revision recorded under id, and whether

@@ -5,7 +5,6 @@ package delivery
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,12 +48,6 @@ type roundRig struct{ *validateRig }
 
 func newRoundRig(t *testing.T) roundRig { return roundRig{newValidateRig(t)} }
 
-func (r roundRig) options() develop.DeliverOptions {
-	o := r.validateRig.options()
-	o.Rounds = roundRunner{r.journalDir}
-	return o
-}
-
 // dies runs Deliver and fails unless the process was "killed". It returns the
 // run's ID.
 func (r roundRig) dies(opts develop.DeliverOptions) string {
@@ -77,10 +70,7 @@ func (r roundRig) dies(opts develop.DeliverOptions) string {
 }
 
 func (r roundRig) resumeRun(runID string, maxCalls int) (develop.Report, error) {
-	return develop.Resume(context.Background(), r.checkout, runID, r.coder, r.reviewer, develop.ResumeOptions{
-		Dir: filepath.Join(filepath.Dir(r.path), "resumed"), Journal: r.j, Validate: r.validate, MaxCalls: maxCalls,
-		Rounds: roundRunner{r.journalDir},
-	})
+	return r.resume(runID, maxCalls)
 }
 
 func (r roundRig) approves(runID string) develop.Report {
@@ -545,26 +535,10 @@ func TestRoundsNeedTheWorkflow(t *testing.T) {
 	opts := r.options()
 	opts.Journal = &dying{Journal: r.j, mark: `"step":"coder"`}
 	id := r.dies(opts)
-	if _, err := r.resume(id, 0); err == nil || !strings.Contains(err.Error(), rounds.Version) {
+	_, err := develop.Resume(context.Background(), r.checkout, id, r.coder, r.reviewer, develop.ResumeOptions{
+		Dir: filepath.Join(filepath.Dir(r.path), "resumed"), Journal: r.j, Validate: r.validate,
+	})
+	if err == nil || !strings.Contains(err.Error(), rounds.Version) {
 		t.Fatal(err)
-	}
-}
-
-// A run recorded without the workflow is resumed by the loop of rounds.
-func TestRoundsLegacyRunKeepsItsPath(t *testing.T) {
-	r := newRoundRig(t)
-	work := r.coder
-	r.coder = develop.FakeCoder{Func: func(context.Context, string, develop.Task) (develop.Result, error) {
-		panic(killed{})
-	}}
-	id := r.dies(r.validateRig.options())
-	r.coder = work
-	// The cut off call is made again, as before.
-	got := r.approves(id)
-	if r.calls != 1 || len(got.Calls) != 3 {
-		t.Errorf("%d coder calls, %d calls", r.calls, len(got.Calls))
-	}
-	if _, err := os.Stat(filepath.Join(r.journalDir, roundStore)); !errors.Is(err, fs.ErrNotExist) {
-		t.Error("the run was given rounds:", err)
 	}
 }
