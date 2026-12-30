@@ -225,7 +225,7 @@ func TestDevelopNameARun(t *testing.T) {
 	show := func(args ...string) (string, string, error) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
-		err := execute(context.Background(), append([]string{"develop", "show"}, args...), &stdout, &stderr)
+		err := execute(context.Background(), append([]string{"develop", "show", "--json"}, args...), &stdout, &stderr)
 		return stdout.String(), stderr.String(), err
 	}
 	first := approvedRun(r)

@@ -40,7 +40,7 @@ func twoSessions(t *testing.T) *publishRig {
 		t.Fatalf("approved: %s", out)
 	}
 	r.coder = work
-	out, err = runCLI(t, "develop", "resume", decodeReport(t, out).RunID)
+	out, err = runCLI(t, "develop", "resume", decodeReport(t, out).RunID, "--json")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -344,7 +344,7 @@ func TestDevelopCleanupRunningRun(t *testing.T) {
 	work := r.coder
 	var got error
 	r.coder = func(ctx context.Context, dir string) error {
-		out, err := runCLI(t, "develop", "list")
+		out, err := runCLI(t, "develop", "list", "--json")
 		var runs []listed
 		if err != nil || json.Unmarshal([]byte(out), &runs) != nil || len(runs) != 1 {
 			return fmt.Errorf("list: %v %s", err, out)

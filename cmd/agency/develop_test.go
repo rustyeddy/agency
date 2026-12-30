@@ -203,7 +203,7 @@ func (r *devRig) repoMap(extra string) {
 
 func (r *devRig) start(args ...string) (string, error) {
 	r.t.Helper()
-	return runCLI(r.t, append([]string{"develop", "start", "tiny", "7", "--plan", r.plan}, args...)...)
+	return runCLI(r.t, append(append([]string{"develop", "start", "tiny", "7", "--plan", r.plan}, args...), "--json")...)
 }
 
 // digest previews the plan with host checks and returns what to approve.
@@ -267,7 +267,7 @@ func TestDevelopPreviewAndStart(t *testing.T) {
 
 	digest := r.digest()
 	var stdout, stderr bytes.Buffer
-	err = execute(context.Background(), []string{"develop", "start", "tiny 7", "--plan", r.plan, "--host-checks", "--approve", digest}, &stdout, &stderr)
+	err = execute(context.Background(), []string{"develop", "start", "tiny 7", "--plan", r.plan, "--host-checks", "--approve", digest, "--json"}, &stdout, &stderr)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, stdout.String())
 	}
@@ -293,7 +293,7 @@ func TestDevelopPreviewAndStart(t *testing.T) {
 		}
 	}
 
-	out, err = runCLI(t, "develop", "show", got.RunID)
+	out, err = runCLI(t, "develop", "show", got.RunID, "--json")
 	if err != nil || decodeReport(t, out).Outcome != "approved" {
 		t.Fatalf("show: %v\n%s", err, out)
 	}
@@ -306,7 +306,7 @@ func TestDevelopPreviewAndStart(t *testing.T) {
 		SchemaVersion: journal.SchemaVersion, CreatedAt: time.Now(), Payload: json.RawMessage(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	out, err = runCLI(t, "develop", "list")
+	out, err = runCLI(t, "develop", "list", "--json")
 	var runs []map[string]any
 	if err != nil || json.Unmarshal([]byte(out), &runs) != nil || len(runs) != 2 {
 		t.Fatalf("list: %v\n%s", err, out)
@@ -442,7 +442,7 @@ func TestDevelopResumeAndAbandon(t *testing.T) {
 		defer func() { r.coder = work }()
 		r.coder = func(context.Context, string) error { cancel(); return context.Canceled }
 		var stdout, stderr bytes.Buffer
-		err := execute(ctx, []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest}, &stdout, &stderr)
+		err := execute(ctx, []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest, "--json"}, &stdout, &stderr)
 		got := decodeReport(t, stdout.String())
 		if !errors.Is(err, context.Canceled) || got.Outcome != "interrupted" {
 			t.Fatalf("%v\n%s", err, stdout.String())
@@ -459,7 +459,7 @@ func TestDevelopResumeAndAbandon(t *testing.T) {
 		t.Fatalf("resume without trust: %v", err)
 	}
 	r.repoMap(`,"trust_host_checks":true`)
-	out, err := runCLI(t, "develop", "resume", first.RunID)
+	out, err := runCLI(t, "develop", "resume", first.RunID, "--json")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -471,7 +471,7 @@ func TestDevelopResumeAndAbandon(t *testing.T) {
 	r.write(r.plan, "Add another summary.\n")
 	digest = r.digest()
 	second := interrupted()
-	out, err = runCLI(t, "develop", "abandon", second.RunID)
+	out, err = runCLI(t, "develop", "abandon", second.RunID, "--json")
 	if err != nil || decodeReport(t, out).Outcome != "abandoned" {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -488,7 +488,7 @@ func TestDevelopResumeHint(t *testing.T) {
 		r.write(r.plan, plan)
 		var stdout, stderr bytes.Buffer
 		err := execute(context.Background(), []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks",
-			"--journal", journalDir, "--approve", r.digest()}, &stdout, &stderr)
+			"--journal", journalDir, "--approve", r.digest(), "--json"}, &stdout, &stderr)
 		if err == nil {
 			t.Fatalf("approved: %s", stdout.String())
 		}
@@ -510,7 +510,7 @@ func TestDevelopResumeHint(t *testing.T) {
 
 func TestDevelopWithoutAJournal(t *testing.T) {
 	r := newDevRig(t)
-	if out, err := runCLI(t, "develop", "list"); err != nil || out != "[]\n" {
+	if out, err := runCLI(t, "develop", "list", "--json"); err != nil || out != "[]\n" {
 		t.Fatalf("%q %v", out, err)
 	}
 	missing := filepath.Join(t.TempDir(), "none")
@@ -601,7 +601,7 @@ func TestDevelopQuotaHintThenPaidResume(t *testing.T) {
 	r.coder = func(context.Context, string) error { return llm.ErrQuota }
 	digest := r.digest()
 	var stdout, stderr bytes.Buffer
-	err := execute(context.Background(), []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest}, &stdout, &stderr)
+	err := execute(context.Background(), []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest, "--json"}, &stdout, &stderr)
 	got := decodeReport(t, stdout.String())
 	if err == nil || got.Outcome != "limit" || made != 0 || !strings.Contains(stderr.String(), "--paid-fallback --max-usd N") {
 		t.Fatalf("%v, %d made\n%s\n%s", err, made, stdout.String(), stderr.String())
@@ -615,7 +615,7 @@ func TestDevelopQuotaHintThenPaidResume(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	err = execute(context.Background(), []string{"develop", "resume", got.RunID, "--paid-fallback", "--max-usd", "3"}, &stdout, &stderr)
+	err = execute(context.Background(), []string{"develop", "resume", got.RunID, "--paid-fallback", "--max-usd", "3", "--json"}, &stdout, &stderr)
 	if err != nil || made != 1 || calls != 1 || key != "or-secret-value" {
 		t.Fatalf("%v, %d made, %d calls\n%s\n%s", err, made, calls, stdout.String(), stderr.String())
 	}
@@ -687,7 +687,7 @@ func TestDevelopStartAgain(t *testing.T) {
 	first := approvedRun(r)
 	r.refused(approvedText(first.RunID), "--approve", digest)
 	r.refused(approvedText(first.RunID))
-	out, err := runCLI(t, "develop", "list")
+	out, err := runCLI(t, "develop", "list", "--json")
 	var runs []map[string]any
 	if err != nil || json.Unmarshal([]byte(out), &runs) != nil || len(runs) != 1 {
 		t.Errorf("list: %v\n%s", err, out)
@@ -954,7 +954,7 @@ func TestDevelopRunOptions(t *testing.T) {
 			}
 			return work(ctx, wt)
 		}
-		err := execute(context.Background(), append(args, "--worktree", dir, "--coder-image", "an-image", "--claude-token-env", "A_TOKEN"), &stdout, &stderr)
+		err := execute(context.Background(), append(args, "--worktree", dir, "--coder-image", "an-image", "--claude-token-env", "A_TOKEN", "--json"), &stdout, &stderr)
 		if !announced {
 			t.Errorf("%s was not announced before the coder ran: %s", dir, stderr.String())
 		}

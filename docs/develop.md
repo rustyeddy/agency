@@ -323,12 +323,26 @@ agency develop resume example 72 [--max-calls N] [--timeout D] [--paid-fallback 
 agency develop abandon example 72
 ```
 
-`start` and `resume` print the run's report as JSON once the run has a name,
-whether or not it succeeded, and exit with an error unless it was approved. A
-`cost_usd` or `metered_usd` of `null` means unknown, not zero. For a call with
-`"billing": "plan"`, `cost_usd` is only the CLI's estimate; nothing was charged.
-`"billing": "metered"` is a finished paid call. `max_usd` is the run's cap, 0 for
-none.
+These commands, and `start`, print short readable text:
+
+- `start` and `resume`, once the run has a name and whether or not it succeeded:
+  the outcome, issue and commit, the run ID, the checks and review of the last
+  round that has a commit, and why the run was not approved.
+- `show`: the same head, the worktree, the reason, and the checks and review of
+  every round. Only blocking findings are listed.
+- `list`: one line per run, with its ID, outcome and issue, or why its record
+  cannot be read.
+- `abandon`: a confirmation.
+
+Scripts should add `--json`, which gives the JSON these commands printed before.
+Previews and prompts stay text even with it, so a script should pass
+`--approve DIGEST` to `start` to get only JSON on stdout. `start` and `resume`
+exit with an error unless the run was approved.
+
+In the `--json` report, a `cost_usd` or `metered_usd` of `null` means unknown,
+not zero. For a call with `"billing": "plan"`, `cost_usd` is only the CLI's
+estimate; nothing was charged. `"billing": "metered"` is a finished paid call.
+`max_usd` is the run's cap, 0 for none.
 
 | Outcome | Meaning | Can be resumed or abandoned |
 | --- | --- | --- |
