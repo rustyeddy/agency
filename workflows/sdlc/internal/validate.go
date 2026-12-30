@@ -391,29 +391,9 @@ func (w *Validation) Request(ctx context.Context, p ValidationPins) (ValidationS
 			return s, err
 		}
 	}
-	err = w.drain(ctx)
+	err = drainWithCancellation(ctx, w.runner)
 	s, serr := w.status()
 	return s, errors.Join(err, serr)
-}
-
-func (w *Validation) drain(ctx context.Context) error {
-	for {
-		progressed, err := w.runner.Step(ctx)
-		if err == nil && progressed {
-			continue
-		}
-		if err == nil || ctx.Err() == nil {
-			return err
-		}
-		// The result of an action that finished is handled all the same, which
-		// calls no host.
-		for s := w.runner.Status(); len(s.Actions) == 0 && len(s.Events) > 0; s = w.runner.Status() {
-			if _, serr := w.runner.Step(context.WithoutCancel(ctx)); serr != nil {
-				return serr
-			}
-		}
-		return err
-	}
 }
 
 func (w *Validation) status() (ValidationStatus, error) {

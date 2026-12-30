@@ -427,7 +427,7 @@ func (w *Local) Request(ctx context.Context, p LocalPins) (LocalStatus, error) {
 	if err := w.submit(ctx, localEventRequested, encoded); err != nil {
 		return w.status(), err
 	}
-	err = w.drain(ctx)
+	err = drainWithCancellation(ctx, w.runner)
 	return w.status(), err
 }
 
@@ -446,7 +446,7 @@ func (w *Local) run(ctx context.Context, digest string) (LocalStatus, error) {
 		return s, errors.New("sdlc: the saved local work is not the approved one, so it is not taken up")
 	}
 	if s.Active {
-		if err := w.drain(ctx); err != nil {
+		if err := drainWithCancellation(ctx, w.runner); err != nil {
 			return w.status(), err
 		}
 		now := w.status()
@@ -474,33 +474,13 @@ func (w *Local) run(ctx context.Context, digest string) (LocalStatus, error) {
 	if err := w.submit(ctx, eventRetry, encoded); err != nil {
 		return w.status(), err
 	}
-	err = w.drain(ctx)
+	err = drainWithCancellation(ctx, w.runner)
 	return w.status(), err
 }
 
 func (w *Local) submit(ctx context.Context, typ engine.EventType, encoded []byte) error {
 	return w.runner.Submit(ctx, engine.Event{ID: "local:" + rand.Text(), Type: typ, Source: "host",
 		Target: w.instance, Timestamp: w.clock.Now(), Data: encoded})
-}
-
-func (w *Local) drain(ctx context.Context) error {
-	for {
-		progressed, err := w.runner.Step(ctx)
-		if err == nil && progressed {
-			continue
-		}
-		if err == nil || ctx.Err() == nil {
-			return err
-		}
-		// The result of an action that finished is handled all the same, which
-		// calls no host.
-		for s := w.runner.Status(); len(s.Actions) == 0 && len(s.Events) > 0; s = w.runner.Status() {
-			if _, serr := w.runner.Step(context.WithoutCancel(ctx)); serr != nil {
-				return serr
-			}
-		}
-		return err
-	}
 }
 
 func (w *Local) status() LocalStatus {

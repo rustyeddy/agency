@@ -407,7 +407,7 @@ func (w *Rounds) Settle(ctx context.Context, p rounds.Pins) (rounds.Position, er
 	if err := w.pinned(p); err != nil {
 		return w.position(), err
 	}
-	err := w.drain(ctx)
+	err := drainWithCancellation(ctx, w.runner)
 	return w.position(), err
 }
 
@@ -446,7 +446,7 @@ func (w *Rounds) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls
 	if err := w.pinned(p); err != nil {
 		return w.position(), err
 	}
-	if err := w.drain(ctx); err != nil {
+	if err := drainWithCancellation(ctx, w.runner); err != nil {
 		return w.position(), err
 	}
 	if state := w.runner.Status().State; state == rounds.Approved || state == rounds.Blocked {
@@ -460,28 +460,8 @@ func (w *Rounds) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls
 		Target: w.instance, Timestamp: w.clock.Now(), Data: encoded}); err != nil {
 		return w.position(), err
 	}
-	err = w.drain(ctx)
+	err = drainWithCancellation(ctx, w.runner)
 	return w.position(), err
-}
-
-func (w *Rounds) drain(ctx context.Context) error {
-	for {
-		progressed, err := w.runner.Step(ctx)
-		if err == nil && progressed {
-			continue
-		}
-		if err == nil || ctx.Err() == nil {
-			return err
-		}
-		// The result of an action that finished is handled all the same, which
-		// calls no host.
-		for s := w.runner.Status(); len(s.Actions) == 0 && len(s.Events) > 0; s = w.runner.Status() {
-			if _, serr := w.runner.Step(context.WithoutCancel(ctx)); serr != nil {
-				return serr
-			}
-		}
-		return err
-	}
 }
 
 func (w *Rounds) position() rounds.Position {
