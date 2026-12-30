@@ -18,6 +18,7 @@ import (
 
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
+	"github.com/rustyeddy/agency/internal/rounds"
 	"github.com/rustyeddy/agency/internal/strictjson"
 )
 
@@ -61,6 +62,10 @@ type runState struct {
 	ActiveNS     time.Duration      `json:"active_ns"`
 	Outcome      Outcome            `json:"outcome"`
 	Reason       string             `json:"reason"`
+
+	// RoundWorkflow is the version of the round workflow that drives the run.
+	// Runs recorded before it have none, and are resumed by the loop of rounds.
+	RoundWorkflow string `json:"round_workflow,omitempty"`
 }
 
 // The stored types below have the fields of the types they are named for, so
@@ -265,6 +270,9 @@ func (s *runState) validate() error {
 	default:
 		return fmt.Errorf("unknown step %q", s.Step)
 	}
+	if s.RoundWorkflow != "" && s.RoundWorkflow != rounds.Version {
+		return fmt.Errorf("round workflow %q is not supported (this build supports %s)", s.RoundWorkflow, rounds.Version)
+	}
 	switch s.Outcome {
 	case "", OutcomeApproved, OutcomeBlocked, OutcomeLimit, OutcomeInterrupted, OutcomeStopped, OutcomeFailed, OutcomeAbandoned:
 	default:
@@ -450,6 +458,8 @@ func (d *delivery) state(step string) runState {
 		Step:     step,
 		ActiveNS: d.prior + time.Since(d.began),
 		Outcome:  d.report.Outcome, Reason: d.report.Reason,
+
+		RoundWorkflow: d.roundWorkflow,
 	}
 	for _, c := range o.Checks {
 		s.Checks = append(s.Checks, storedCheck(c))
@@ -494,6 +504,7 @@ func (s runState) restore() *delivery {
 		},
 	}
 	d.report.PlanDigest = d.plan.Digest()
+	d.roundWorkflow = s.RoundWorkflow
 	for _, c := range s.Checks {
 		d.opts.Checks = append(d.opts.Checks, Check(c))
 	}

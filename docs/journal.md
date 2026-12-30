@@ -235,6 +235,13 @@ field, or a state this code could not have written is refused.
 | `step` | What was about to start: `worktree`, `coder`, `checks`, `review` or empty. |
 | `active_ns` | Running time of all sessions up to this record. |
 | `outcome`, `reason` | Empty until the run ends. |
+| `round_workflow` | `sdlc-round/1` for a run driven by the [round workflow](sdlc.md#embedded-durable-rounds). Omitted otherwise. |
+
+`round_workflow` is in the first record of a run, so it is there before any
+effect and survives the recovery of an admission. `resume` picks its path by it.
+A run without it was recorded before the workflow and is resumed as before, with
+its recorded limits; the payload version is still 1. An unknown value is refused,
+as is a record with the field by a build that lacks it.
 
 A round's `stage` is empty (not committed), `committed` (no result yet),
 `check_failed` or `blocked`.
@@ -316,7 +323,15 @@ before; runs without one are never recovered that way.
 `<journal>/sdlc-validate/`, each committed candidate's SHA and check commands
 before its checks and review. A resumed round runs fresh checks and review under
 a new instance. An unfinished action is left as it is and never replayed. The
-delivery journal remains the only record of calls, cost and resume state.
+delivery journal remains the only record of calls and cost.
+
+**Rounds.** A run with `round_workflow` also has an instance in the durable store
+`<journal>/sdlc-round/`: the current round, candidate, feedback, intended commit
+and state. It includes check output tails and findings, so keep it as private as
+the run's records. The order of writes is the delivery record first, then the
+workflow's result, so an unfinished step is [reconciled](develop.md#runs) from
+the record and Git. A record with `call`s but no saved rounds is refused by
+`resume`.
 
 **Abandon** appends the outcome `abandoned` and deletes nothing. Its report, and
 `Load`'s, list each session's worktree and branch and whether the path still

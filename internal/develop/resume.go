@@ -39,6 +39,10 @@ type ResumeOptions struct {
 
 	// Validate is as in DeliverOptions.
 	Validate func(context.Context, Validation) (ValidationState, error)
+
+	// Rounds is as in DeliverOptions. It is required for a run that was recorded
+	// as driven by the round workflow, and not used for any other.
+	Rounds RoundRunner
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
@@ -71,6 +75,13 @@ type ResumeOptions struct {
 // record is unusable or final, a limit is used up (the time may run out while
 // the run is being checked), or the plan, approval, origin, commits or opts.Dir
 // do not pass. Otherwise it is as Deliver.
+//
+// A run that records the round workflow is different in this: its unfinished
+// step is reconciled first. A commit that is proven to be the intended one is
+// taken up. A model call of the coder that has no saved result is not made again,
+// and neither is a commit of which nothing proves what became: Resume is then
+// refused and the worktree left. While another process works on the rounds,
+// Resume is refused too.
 //
 // Resuming a run whose first process is still alive is safe for the result:
 // only one of them can record the next revision, and the other stops without an
@@ -120,21 +131,30 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Validate = opts.Dir, opts.Journal, opts.Validate
+	d.opts.Rounds = opts.Rounds
 	if err := recordable(d.plan, d.approval, d.opts); err != nil {
 		return nil, err
 	}
+	if d.roundWorkflow != "" && d.opts.Rounds == nil {
+		return nil, fmt.Errorf("the run is driven by the round workflow %s, which was not given", d.roundWorkflow)
+	}
 
+	// First: below it, reading a missing object could fetch it.
+	if checkout != "" {
+		if err := repo.RefusePartialClone(ctx, checkout); err != nil {
+			return nil, err
+		}
+	}
+	if d.roundWorkflow != "" {
+		if err := d.recoverRounds(ctx, runID); err != nil {
+			return nil, err
+		}
+	}
 	head, commits := d.plan.Base, []string{}
 	for i, r := range d.report.Rounds {
 		if d.stages[i] != stageOpen {
 			head = r.Commit
 			commits = append(commits, r.Commit)
-		}
-	}
-	// First: below it, reading a missing object could fetch it.
-	if checkout != "" {
-		if err := repo.RefusePartialClone(ctx, checkout); err != nil {
-			return nil, err
 		}
 	}
 	branch := sessionBranch(d.plan, len(d.sessions)+1)
@@ -258,7 +278,10 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Admit = d.sessions[0].Path, opts.Journal, opts.Admit
-	d.opts.Validate = opts.Validate
+	d.opts.Validate, d.opts.Rounds = opts.Validate, opts.Rounds
+	if d.roundWorkflow != "" && d.opts.Rounds == nil {
+		return nil, fmt.Errorf("the run is driven by the round workflow %s, which was not given", d.roundWorkflow)
+	}
 	if err := Verify(d.plan, d.approval); err != nil {
 		return nil, err
 	}

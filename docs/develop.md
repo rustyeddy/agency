@@ -401,8 +401,34 @@ that was created and later removed is not made again.
 and `resume` save its SHA and the check commands in `journal/sdlc-validate/`. A
 resumed round runs fresh checks and review under a new instance, without calling
 the coder again for that commit. An unfinished action is left as it is and never
-replayed. The delivery journal remains the only record of calls, cost and resume
-state.
+replayed. The delivery journal remains the only record of calls and cost.
+
+**Rounds.** A new run is driven by the durable round workflow, kept in
+`journal/sdlc-round/`: coding, committing, validating the candidate and the fix
+rounds. Each step is saved before the coder is called or Git is changed. The run
+records that it uses the workflow before its first effect, and `resume` follows
+that record. A run started before the workflow keeps the behavior it had,
+including making a cut-off model call again.
+
+For a run with the workflow, a step that ended with an error (Ctrl-C, a limit or
+a quota included) has a saved result, and `resume` does it again as described
+above. If the process died, or the result could not be saved, `resume` first
+looks at what became of the step:
+
+| Unfinished step | What `resume` does |
+| --- | --- |
+| Coding, no model call recorded | Does it, in the new worktree. |
+| Coding, a model call recorded | Refuses: the call is not made again. |
+| Commit, and it is the intended one | Takes it up, without coding or committing again. |
+| Commit not made, the old worktree holds exactly what was staged | Makes it, in the old worktree, then goes on. |
+| Commit, anything else (the branch moved, the files changed) | Refuses. |
+| Checks or review | Keeps a recorded failure; else validates the commit again. Calls already made stay counted. |
+
+The intended commit is known by its only parent, tree, message and author, saved
+before it was made. A branch that merely advanced is not enough. A refused
+`resume` names the step, the worktree and the branch, and changes nothing: look
+at them, and `abandon` the run to give it up. `resume` is also refused while
+another process is working on the run's rounds.
 
 ## Revise a published run
 

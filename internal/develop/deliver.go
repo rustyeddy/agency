@@ -14,6 +14,7 @@ import (
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/internal/rounds"
 )
 
 const (
@@ -99,6 +100,11 @@ type DeliverOptions struct {
 	// through the callbacks of the Validation, in place of Deliver calling them
 	// itself. What it returns must be what they recorded. It is not recorded.
 	Validate func(context.Context, Validation) (ValidationState, error)
+
+	// Rounds, if not nil, has the rounds of a new run driven by the durable round
+	// workflow, which the run records before its first effect; see Resume. It is
+	// not recorded itself. Without it Deliver does the rounds itself.
+	Rounds RoundRunner
 }
 
 // Call is one model call that was made.
@@ -393,6 +399,9 @@ type delivery struct {
 	revision *Revision
 	// validations counts those of this session.
 	validations int
+	// roundWorkflow is the version of the round workflow that drives the run, or
+	// empty for the loop of rounds.
+	roundWorkflow string
 }
 
 // validate checks what can be checked before anything is written.
@@ -456,6 +465,9 @@ func (d *delivery) begin(ctx context.Context, checkout string) error {
 	d.sessions = []storedSession{{Path: d.opts.Dir, Branch: branch, Start: d.plan.Base, Token: token}}
 	d.log = runLog{journal: d.opts.Journal, id: id, writer: token, created: d.began.UTC()}
 	d.report.RunID, d.report.PlanDigest = id, digest
+	if d.opts.Rounds != nil {
+		d.roundWorkflow = rounds.Version
+	}
 	return nil
 }
 
@@ -490,6 +502,9 @@ func (d *delivery) run(ctx context.Context, checkout string) error {
 	}
 	if d.tree, err = openTree(ctx, wt, d.plan.Base, d.opts.Author); err != nil {
 		return err
+	}
+	if d.roundWorkflow != "" {
+		return d.durableRounds(ctx)
 	}
 	return d.rounds(ctx)
 }
@@ -720,65 +735,82 @@ func paidStop(planErr, err error) error {
 
 // code has the coder work on top of head, formats what it did and commits it.
 func (d *delivery) code(ctx context.Context, round int, head string, feedback *Feedback, r *Round) error {
+	tree, message, err := d.implement(ctx, round, head, feedback, r)
+	if err != nil {
+		return err
+	}
+	sha, err := d.tree.commitTree(ctx, head, tree, message)
+	if err == nil {
+		err = d.tree.intact(ctx, sha)
+	}
+	r.Commit = sha
+	if err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// implement has the coder work on top of head, formats what it did and stages
+// it. It returns the staged tree and the message to commit it with.
+func (d *delivery) implement(ctx context.Context, round int, head string, feedback *Feedback, r *Round) (string, string, error) {
 	planErr := d.planOut["coder"]
 	if planErr == nil {
 		if err := d.allow(ctx); err != nil {
-			return err
+			return "", "", err
 		}
 	}
 	t := d.tree
 	ignored, err := t.ignored(ctx)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	nested, err := t.nested(ctx)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	task := Task{Plan: d.plan, Feedback: feedback, Revision: d.revision}
 	if planErr == nil {
 		if err := d.startCall(stepCoder, "coder"); err != nil {
-			return err
+			return "", "", err
 		}
 		res, cerr := d.coder.Code(ctx, t.wt.Path, task)
 		r.Summary = res.Summary
 		if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, res.Model, res.Served, cerr)); err != nil {
 			if !d.fallsBack("coder", err) {
-				return err
+				return "", "", err
 			}
 			planErr, task.Partial = err, true
 			// Before another coder goes on with what this one left.
 			if err := d.inspect(ctx, "the coder", head, nested, ignored); err != nil {
-				return err
+				return "", "", err
 			}
 		}
 	}
 	if planErr != nil {
 		if err := d.paidCode(ctx, task, planErr, r); err != nil {
-			return err
+			return "", "", err
 		}
 	}
 	// Before anything of it is committed. The worktree is left as it is.
 	if d.revision != nil && strings.HasPrefix(strings.TrimSpace(r.Summary), PlanChangeMarker) {
-		return fmt.Errorf("%w: the coder says the feedback needs a change of the plan, which is for the operator: %.2000q", errBlocked, r.Summary)
+		return "", "", fmt.Errorf("%w: the coder says the feedback needs a change of the plan, which is for the operator: %.2000q", errBlocked, r.Summary)
 	}
 	if err := d.inspect(ctx, "the coder", head, nested, ignored); err != nil {
-		return err
+		return "", "", err
 	}
 	if err := d.format(ctx, head, nested, ignored, r); err != nil {
-		return err
+		return "", "", err
 	}
 	what := "round"
 	if d.revision != nil {
 		what = "revision round"
 	}
 	message := fmt.Sprintf("agency: issue #%d, %s %d\n\nPlan digest: %s", d.plan.Issue, what, round+1, d.report.PlanDigest)
-	sha, err := t.commit(ctx, head, message, ignored)
-	r.Commit = sha
+	tree, err := t.prepare(ctx, head, ignored)
 	if err != nil {
-		return fmt.Errorf("commit: %w", err)
+		return "", "", fmt.Errorf("commit: %w", err)
 	}
-	return nil
+	return tree, message, nil
 }
 
 // paidCode is the paid route's call of the coder.

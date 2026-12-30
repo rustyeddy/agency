@@ -604,12 +604,11 @@ func (t *tree) writeTree(ctx context.Context) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// commit commits every change in the worktree on top of prev, which HEAD must
-// still be and the index must have been reset to. No hook, filter, fsmonitor,
-// signing or editor of the repository runs: the commit is made by plumbing
-// commands. ignored is the list of ignored files before the coder ran; none of
+// prepare stages every change in the worktree, to be committed on top of prev,
+// which HEAD must still be and the index must have been reset to, and returns
+// the tree. ignored is the list of ignored files before the coder ran; none of
 // them may enter the commit.
-func (t *tree) commit(ctx context.Context, prev, message string, ignored map[string]bool) (string, error) {
+func (t *tree) prepare(ctx context.Context, prev string, ignored map[string]bool) (string, error) {
 	next, err := t.writeTree(ctx)
 	if err != nil {
 		return "", err
@@ -646,6 +645,13 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 			return "", final(fmt.Errorf("refusing to commit a nested repository (gitlink) the base did not have: %q", c.path))
 		}
 	}
+	return next, nil
+}
+
+// commitTree commits the tree next on top of prev, the branch's commit. No hook,
+// filter, fsmonitor, signing or editor of the repository runs: the commit is
+// made by plumbing commands. The SHA is empty unless the branch was moved to it.
+func (t *tree) commitTree(ctx context.Context, prev, next, message string) (string, error) {
 	var who [][2]string
 	for _, role := range []string{"user", "author", "committer"} {
 		who = append(who, [2]string{role + ".name", t.author.Name}, [2]string{role + ".email", t.author.Email})
@@ -660,10 +666,7 @@ func (t *tree) commit(ctx context.Context, prev, message string, ignored map[str
 	if _, err := t.git(ctx, who, listLimit, "update-ref", "refs/heads/"+t.wt.Branch, sha, prev); err != nil {
 		return "", errors.Join(err, t.onBranch(ctx, prev)) // Say so if it moved.
 	}
-	if err := t.verifyParent(ctx, sha, prev); err != nil {
-		return sha, err
-	}
-	return sha, t.intact(ctx, sha)
+	return sha, t.verifyParent(ctx, sha, prev)
 }
 
 // verifyParent fails unless prev is the only parent of commit sha.

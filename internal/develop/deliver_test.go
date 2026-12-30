@@ -616,7 +616,7 @@ func TestCommitRefusesNewGitlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	nestedRepo(t, wt.Path, "sub", filepath.Join(t.TempDir(), "ran"))
-	if _, err := tr.commit(context.Background(), r.base, "m", nil); err == nil || !strings.Contains(err.Error(), "gitlink") {
+	if _, err := tr.prepare(context.Background(), r.base, nil); err == nil || !strings.Contains(err.Error(), "gitlink") {
 		t.Fatalf("err = %v", err)
 	}
 	if got := gitT(t, wt.Path, "rev-parse", "HEAD"); got != r.base {

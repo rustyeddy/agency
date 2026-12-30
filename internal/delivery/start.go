@@ -365,7 +365,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	}
 	if start.Recover != nil {
 		opts := develop.ResumeOptions{Journal: j, MaxCalls: req.MaxCalls, Timeout: req.Timeout,
-			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate}
+			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate, Rounds: roundRunner{dir}}
 		if req.Paid != nil {
 			opts.MaxUSD = req.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
 		}
@@ -374,7 +374,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	return develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, develop.DeliverOptions{
 		Dir: worktree, Checks: asChecks(start.Checks), Format: asChecks(start.Format), CheckOptions: start.CheckOptions, Journal: j,
 		MaxCalls: req.MaxCalls, Timeout: req.Timeout, MaxUSD: start.MaxUSD,
-		PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate,
+		PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate, Rounds: roundRunner{dir},
 	})
 }
 
@@ -435,7 +435,7 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 	resume := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: opts.MaxCalls, Timeout: opts.Timeout,
 		Validate: func(ctx context.Context, v develop.Validation) (develop.ValidationState, error) {
 			return Validate(ctx, dir, v)
-		}}
+		}, Rounds: roundRunner{dir}}
 	if opts.Paid != nil {
 		resume.MaxUSD = opts.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
 		resume.PaidCoder, resume.PaidReviewer = s.paidAgents(opts.CoderImage, opts.Paid.KeyEnv)
