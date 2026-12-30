@@ -1,4 +1,4 @@
-package review
+package internal
 
 import (
 	"context"
@@ -58,21 +58,21 @@ func approve(in Input) (Verdict, error) {
 	return Verdict{Verdict: VerdictApprove, Commit: in.Evidence.Head.SHA}, nil
 }
 
-type host struct {
+type reviewTestHost struct {
 	*testing.T
 	world *world
-	cfg   Config
-	w     *Workflow
+	cfg   ReviewConfig
+	w     *ReviewWorkflow
 }
 
-func newHost(t *testing.T) *host {
+func reviewTestNewHost(t *testing.T) *reviewTestHost {
 	t.Helper()
 	store, err := durable.OpenStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	world := newWorld()
-	h := &host{T: t, world: world, cfg: Config{
+	h := &reviewTestHost{T: t, world: world, cfg: ReviewConfig{
 		Store: store, Instance: "review-7", PR: pr, Reader: world, Reviewer: world,
 		Clock: enginetest.NewClock(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)),
 	}}
@@ -80,9 +80,9 @@ func newHost(t *testing.T) *host {
 	return h
 }
 
-func (h *host) open() {
+func (h *reviewTestHost) open() {
 	h.Helper()
-	w, err := Open(h.cfg)
+	w, err := OpenReview(h.cfg)
 	if err != nil {
 		h.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func (h *host) open() {
 	h.Cleanup(func() { _ = w.Close() })
 }
 
-func (h *host) reopen() {
+func (h *reviewTestHost) reopen() {
 	h.Helper()
 	if err := h.w.Close(); err != nil {
 		h.Fatal(err)
@@ -98,21 +98,21 @@ func (h *host) reopen() {
 	h.open()
 }
 
-func (h *host) request(id string) {
+func (h *reviewTestHost) request(id string) {
 	h.Helper()
 	if err := h.w.RequestReview(h.Context(), id); err != nil {
 		h.Fatal(err)
 	}
 }
 
-func (h *host) refresh() {
+func (h *reviewTestHost) refresh() {
 	h.Helper()
 	if err := h.w.Refresh(h.Context()); err != nil {
 		h.Fatal(err)
 	}
 }
 
-func (h *host) step() {
+func (h *reviewTestHost) step() {
 	h.Helper()
 	if progressed, err := h.w.Step(h.Context()); err != nil || !progressed {
 		h.Fatalf("step: progressed %v, %v", progressed, err)
@@ -120,7 +120,7 @@ func (h *host) step() {
 }
 
 // drain steps until there is no more work.
-func (h *host) drain() {
+func (h *reviewTestHost) drain() {
 	h.Helper()
 	for range 100 {
 		progressed, err := h.w.Step(h.Context())
@@ -134,7 +134,7 @@ func (h *host) drain() {
 	h.Fatal("the work does not end")
 }
 
-func (h *host) want(state engine.State, verdict string) Status {
+func (h *reviewTestHost) want(state engine.State, verdict string) ReviewStatus {
 	h.Helper()
 	s := h.w.Status()
 	got := ""
@@ -147,7 +147,7 @@ func (h *host) want(state engine.State, verdict string) Status {
 	return s
 }
 
-func (h *host) wantReviews(n int) {
+func (h *reviewTestHost) wantReviews(n int) {
 	h.Helper()
 	if len(h.world.inputs) != n {
 		h.Fatalf("%d reviews, want %d", len(h.world.inputs), n)
@@ -155,7 +155,7 @@ func (h *host) wantReviews(n int) {
 }
 
 func TestOpenReadsNothingAndKeepsItsPullRequest(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.reopen()
 	if h.world.reads != 0 || len(h.world.inputs) != 0 {
 		t.Fatalf("opening made %d reads and %d reviews", h.world.reads, len(h.world.inputs))
@@ -166,7 +166,7 @@ func TestOpenReadsNothingAndKeepsItsPullRequest(t *testing.T) {
 	}
 	other := h.cfg
 	other.PR.Number = 8
-	if w, err := Open(other); err == nil {
+	if w, err := OpenReview(other); err == nil {
 		_ = w.Close()
 		t.Fatal("the instance was opened for another pull request")
 	}
@@ -174,7 +174,7 @@ func TestOpenReadsNothingAndKeepsItsPullRequest(t *testing.T) {
 }
 
 func TestRefreshSchedulesNoReview(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.refresh()
 	h.drain()
 	s := h.want(AwaitingReview, "")
@@ -185,7 +185,7 @@ func TestRefreshSchedulesNoReview(t *testing.T) {
 }
 
 func TestPendingReviewSurvivesReopening(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.request("a")
 	h.step() // The request commits the action.
 	h.reopen()
@@ -205,7 +205,7 @@ func TestPendingReviewSurvivesReopening(t *testing.T) {
 }
 
 func TestSameRequestAndSameHeadAgain(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.request("a")
 	h.request("a")
 	h.drain()
@@ -231,7 +231,7 @@ func TestChangedOrClosedHeadClearsTheVerdict(t *testing.T) {
 		"closed": func(h *github.Head) { h.State = github.StateClosed },
 	} {
 		t.Run(name, func(t *testing.T) {
-			h := newHost(t)
+			h := reviewTestNewHost(t)
 			h.request("a")
 			h.drain()
 			h.refresh()
@@ -249,7 +249,7 @@ func TestChangedOrClosedHeadClearsTheVerdict(t *testing.T) {
 }
 
 func TestRequestOnClosedPullRequest(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.world.head.State = github.StateClosed
 	h.request("a")
 	h.drain()
@@ -258,7 +258,7 @@ func TestRequestOnClosedPullRequest(t *testing.T) {
 }
 
 func TestStaleBeforeReview(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.request("a")
 	h.step()
 	h.world.head.SHA = secondSHA
@@ -276,7 +276,7 @@ func TestStaleDuringReview(t *testing.T) {
 		"closed": func(h *github.Head) { h.State = github.StateClosed },
 	} {
 		t.Run(name, func(t *testing.T) {
-			h := newHost(t)
+			h := reviewTestNewHost(t)
 			h.world.review = func(in Input) (Verdict, error) {
 				change(&h.world.head)
 				return approve(in)
@@ -291,26 +291,26 @@ func TestStaleDuringReview(t *testing.T) {
 
 func TestUnusableReviewGivesNoVerdict(t *testing.T) {
 	blocking := []Finding{{Blocking: true, Problem: "wrong"}}
-	for name, review := range map[string]func(*host, Input) (Verdict, error){
-		"other commit": func(*host, Input) (Verdict, error) {
+	for name, review := range map[string]func(*reviewTestHost, Input) (Verdict, error){
+		"other commit": func(*reviewTestHost, Input) (Verdict, error) {
 			return Verdict{Verdict: VerdictApprove, Commit: secondSHA}, nil
 		},
-		"approve with blocker": func(_ *host, in Input) (Verdict, error) {
+		"approve with blocker": func(_ *reviewTestHost, in Input) (Verdict, error) {
 			return Verdict{Verdict: VerdictApprove, Commit: in.Evidence.Head.SHA, Findings: blocking}, nil
 		},
-		"blocked without blocker": func(_ *host, in Input) (Verdict, error) {
+		"blocked without blocker": func(_ *reviewTestHost, in Input) (Verdict, error) {
 			return Verdict{Verdict: VerdictBlocked, Commit: in.Evidence.Head.SHA}, nil
 		},
-		"reviewer error": func(*host, Input) (Verdict, error) {
+		"reviewer error": func(*reviewTestHost, Input) (Verdict, error) {
 			return Verdict{}, errors.New("no model")
 		},
-		"failed read": func(h *host, in Input) (Verdict, error) {
+		"failed read": func(h *reviewTestHost, in Input) (Verdict, error) {
 			h.world.headErr = errors.New("no network")
 			return approve(in)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h := newHost(t)
+			h := reviewTestNewHost(t)
 			h.world.review = func(in Input) (Verdict, error) { return review(h, in) }
 			h.request("a")
 			h.drain()
@@ -322,7 +322,7 @@ func TestUnusableReviewGivesNoVerdict(t *testing.T) {
 }
 
 func TestBlockedVerdict(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.world.review = func(in Input) (Verdict, error) {
 		return Verdict{Verdict: VerdictBlocked, Commit: in.Evidence.Head.SHA, Findings: []Finding{{Blocking: true, Problem: "wrong"}}}, nil
 	}
@@ -345,7 +345,7 @@ func (p probe) Now() time.Time {
 // The adapter's read and the acceptance of its result are one step for other
 // observations, so an older one cannot be accepted after it.
 func TestResultIsOrderedWithObservations(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	held := func() bool {
 		if h.w.observing.TryLock() {
 			h.w.observing.Unlock()
@@ -377,7 +377,7 @@ func TestResultIsOrderedWithObservations(t *testing.T) {
 }
 
 func TestAbbreviatedHeadIsRefused(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.world.head.SHA = "1111111"
 	if err := h.w.RequestReview(t.Context(), "a"); err == nil {
 		t.Fatal("a short SHA was accepted")
@@ -388,7 +388,7 @@ func TestAbbreviatedHeadIsRefused(t *testing.T) {
 }
 
 func TestLateVerdictIsIgnored(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	h.world.review = func(in Input) (Verdict, error) {
 		if in.RequestID == "b" {
 			return Verdict{Verdict: VerdictBlocked, Commit: in.Evidence.Head.SHA, Findings: []Finding{{Blocking: true, Problem: "wrong"}}}, nil
@@ -408,7 +408,7 @@ func TestLateVerdictIsIgnored(t *testing.T) {
 }
 
 func TestUncertainReviewPauses(t *testing.T) {
-	h := newHost(t)
+	h := reviewTestNewHost(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	h.world.review = func(in Input) (Verdict, error) {

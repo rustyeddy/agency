@@ -2,31 +2,31 @@ package sdlc
 
 // The admission of an approved plan. The host creates the worktree.
 
-import "github.com/rustyeddy/agency/workflows/sdlc/internal/admission"
+import "github.com/rustyeddy/agency/workflows/sdlc/internal"
 
 type (
 	// AdmissionConfig describes the admission of one run.
-	AdmissionConfig = admission.Config
+	AdmissionConfig = internal.AdmissionConfig
 	// Admission is the open admission of a run.
-	Admission = admission.Workflow
+	Admission = internal.Admission
 	// AdmissionPins is what an admitted run is bound to.
-	AdmissionPins = admission.Pins
+	AdmissionPins = internal.AdmissionPins
 	// AdmissionHost creates the worktree.
-	AdmissionHost = admission.Host
+	AdmissionHost = internal.AdmissionHost
 	// AdmissionResult is what creating came to.
-	AdmissionResult = admission.Result
+	AdmissionResult = internal.AdmissionResult
 	// AdmissionStatus is a saved admission.
-	AdmissionStatus = admission.Status
+	AdmissionStatus = internal.AdmissionStatus
 )
 
 // AdmissionFailed is the state of an admission whose creation was refused.
-const AdmissionFailed = admission.Failed
+const AdmissionFailed = internal.AdmissionFailed
 
 // OpenAdmission opens the admission of a run. It calls no host.
-func OpenAdmission(cfg AdmissionConfig) (*Admission, error) { return admission.Open(cfg) }
+func OpenAdmission(cfg AdmissionConfig) (*Admission, error) { return internal.OpenAdmission(cfg) }
 
 // PeekAdmission reads a saved admission without opening it, and whether there is
 // one. It writes nothing.
 func PeekAdmission(dir, instance string) (AdmissionStatus, bool, error) {
-	return admission.Peek(dir, instance)
+	return internal.PeekAdmission(dir, instance)
 }

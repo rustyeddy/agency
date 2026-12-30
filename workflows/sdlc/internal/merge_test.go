@@ -1,6 +1,6 @@
 //go:build unix
 
-package merge
+package internal
 
 import (
 	"context"
@@ -13,39 +13,39 @@ import (
 	"github.com/rustyeddy/agency/engine/durable"
 )
 
-var pins = Pins{Digest: "d", RunID: "run", Repo: "acme/tiny", Pull: 3, URL: "https://github.com/acme/tiny/pull/3",
+var mergeTestPins = MergePins{Digest: "d", RunID: "run", Repo: "acme/tiny", Pull: 3, URL: "https://github.com/acme/tiny/pull/3",
 	Commit: "candidate", BaseBranch: "main", Base: "base", Method: "merge", Cleanup: "c"}
 
 // fake is GitHub with one pull request.
 type fake struct {
-	pull          Pull
+	pull          MergePull
 	check, read   error
 	ready, merge  func(*fake) error
 	readies, puts int
 }
 
 func newFake(draft bool) *fake {
-	return &fake{pull: Pull{Number: 3, Draft: draft, Head: "candidate", Base: "main"},
+	return &fake{pull: MergePull{Number: 3, Draft: draft, Head: "candidate", Base: "main"},
 		ready: func(f *fake) error { f.pull.Draft = false; return nil },
 		merge: func(f *fake) error { f.pull.Merged = true; return nil }}
 }
 
 // exact fails unless p is the approved tuple, whole.
-func exact(p Pins) error {
-	if p != pins {
+func exact(p MergePins) error {
+	if p != mergeTestPins {
 		return errors.New("not the approved pins")
 	}
 	return nil
 }
 
-func (f *fake) Check(_ context.Context, p Pins) (Pull, error) {
+func (f *fake) Check(_ context.Context, p MergePins) (MergePull, error) {
 	return f.pull, errors.Join(exact(p), f.check)
 }
-func (f *fake) Read(context.Context, Pins) (Pull, error) {
+func (f *fake) Read(context.Context, MergePins) (MergePull, error) {
 	return f.pull, f.read
 }
-func (f *fake) MarkReady(context.Context, Pins) error { f.readies++; return f.ready(f) }
-func (f *fake) Merge(_ context.Context, p Pins) error {
+func (f *fake) MarkReady(context.Context, MergePins) error { f.readies++; return f.ready(f) }
+func (f *fake) Merge(_ context.Context, p MergePins) error {
 	f.puts++
 	if err := exact(p); err != nil {
 		return err
@@ -68,9 +68,9 @@ func newRig(t *testing.T, draft bool) rig {
 	return rig{t: t, store: store, host: newFake(draft)}
 }
 
-func (r rig) open() *Workflow {
+func (r rig) open() *Merge {
 	r.t.Helper()
-	w, err := Open(Config{Store: r.store, Instance: "merge-1", Host: r.host})
+	w, err := OpenMerge(MergeConfig{Store: r.store, Instance: "merge-1", Host: r.host})
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -78,25 +78,25 @@ func (r rig) open() *Workflow {
 	return w
 }
 
-func (r rig) request() (Status, error) {
+func (r rig) request() (MergeStatus, error) {
 	r.t.Helper()
 	w := r.open()
 	defer w.Close()
-	return w.Request(context.Background(), pins, r.host.pull.Draft)
+	return w.Request(context.Background(), mergeTestPins, r.host.pull.Draft)
 }
 
 // again takes up what is saved, as after a restart.
-func (r rig) again() (Status, error) {
+func (r rig) again() (MergeStatus, error) {
 	r.t.Helper()
 	w := r.open()
 	defer w.Close()
-	return w.Run(context.Background(), pins.Digest)
+	return w.Run(context.Background(), mergeTestPins.Digest)
 }
 
 // queue saves the request as Request does, and stops before it is taken up.
-func (r rig) queue(w *Workflow, event engine.EventType) {
+func (r rig) queue(w *Merge, event engine.EventType) {
 	r.t.Helper()
-	encoded, err := json.Marshal(request{Pins: pins})
+	encoded, err := json.Marshal(mergeRequest{Pins: mergeTestPins})
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestMerge(t *testing.T) {
 	for _, draft := range []bool{false, true} {
 		r := newRig(t, draft)
 		s, err := r.request()
-		if err != nil || s.State != Merged || s.Evidence == nil || s.Evidence.Head != "candidate" || s.Evidence.Pull != 3 {
+		if err != nil || s.State != MergeMerged || s.Evidence == nil || s.Evidence.Head != "candidate" || s.Evidence.Pull != 3 {
 			t.Fatalf("draft %t: %+v, %v", draft, s, err)
 		}
 		readies := 0
@@ -124,13 +124,13 @@ func TestMerge(t *testing.T) {
 			readies = 1
 		}
 		r.writes(readies, 1)
-		if s, err := r.again(); err != nil || s.State != Merged {
+		if s, err := r.again(); err != nil || s.State != MergeMerged {
 			t.Errorf("again: %+v, %v", s, err)
 		}
-		if s, err := r.request(); err != nil || s.State != Merged {
+		if s, err := r.request(); err != nil || s.State != MergeMerged {
 			t.Errorf("the same request: %+v, %v", s, err)
 		}
-		other := pins
+		other := mergeTestPins
 		other.Digest = "other"
 		w := r.open()
 		if _, err := w.Request(t.Context(), other, false); err == nil {
@@ -151,7 +151,7 @@ func TestReopenBeforeDispatch(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, false)
 			w := r.open()
-			r.queue(w, eventRequested)
+			r.queue(w, mergeEventRequested)
 			if _, err := w.runner.Step(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -163,13 +163,13 @@ func TestReopenBeforeDispatch(t *testing.T) {
 			r.host.check = check
 			s, err := r.again()
 			if check == nil {
-				if err != nil || s.State != Merged {
+				if err != nil || s.State != MergeMerged {
 					t.Fatalf("%+v, %v", s, err)
 				}
 				r.writes(0, 1)
 				return
 			}
-			if err != nil || s.State != Approved || s.Refused != check.Error() {
+			if err != nil || s.State != MergeApproved || s.Refused != check.Error() {
 				t.Fatalf("%+v, %v", s, err)
 			}
 			r.writes(0, 0)
@@ -180,7 +180,7 @@ func TestReopenBeforeDispatch(t *testing.T) {
 // A request that was saved and not yet taken up is seen as active, and only its
 // own approval takes it up.
 func TestReopenQueued(t *testing.T) {
-	for name, takeUp := range map[string]func(rig) (Status, error){"run": rig.again, "request": rig.request} {
+	for name, takeUp := range map[string]func(rig) (MergeStatus, error){"run": rig.again, "request": rig.request} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, true)
 			dir := t.TempDir()
@@ -192,10 +192,10 @@ func TestReopenQueued(t *testing.T) {
 			w := r.open()
 			r.queue(w, eventRequestedDraft)
 			w.Close()
-			if s, found, err := Peek(dir, "merge-1"); err != nil || !found || !s.Active || s.State != Approved || s.Pins != pins {
+			if s, found, err := PeekMerge(dir, "merge-1"); err != nil || !found || !s.Active || s.State != MergeApproved || s.Pins != mergeTestPins {
 				t.Fatalf("%+v, %t, %v", s, found, err)
 			}
-			other := pins
+			other := mergeTestPins
 			other.Digest = "other"
 			w = r.open()
 			if _, err := w.Request(t.Context(), other, true); err == nil {
@@ -206,7 +206,7 @@ func TestReopenQueued(t *testing.T) {
 			}
 			w.Close()
 			r.writes(0, 0)
-			if s, err := takeUp(r); err != nil || s.State != Merged || s.Active {
+			if s, err := takeUp(r); err != nil || s.State != MergeMerged || s.Active {
 				t.Fatalf("%+v, %v", s, err)
 			}
 			r.writes(1, 1)
@@ -222,10 +222,10 @@ func TestAnotherRequestWhileActive(t *testing.T) {
 		t.Fatal("no error")
 	}
 	r.host.read = nil
-	other := pins
+	other := mergeTestPins
 	other.Digest = "other"
 	w := r.open()
-	if s, err := w.Request(t.Context(), other, false); err == nil || s.State != Readying {
+	if s, err := w.Request(t.Context(), other, false); err == nil || s.State != MergeReadying {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(1, 0)
@@ -233,7 +233,7 @@ func TestAnotherRequestWhileActive(t *testing.T) {
 
 // A pull request seen as merged while it is made ready is judged at once.
 func TestMergedWhileReadying(t *testing.T) {
-	for head, want := range map[string]engine.State{"candidate": Merged, "other": Diverged} {
+	for head, want := range map[string]engine.State{"candidate": MergeMerged, "other": MergeDiverged} {
 		t.Run(head, func(t *testing.T) {
 			r := newRig(t, true)
 			r.host.ready = func(f *fake) error { f.pull.Draft, f.pull.Merged, f.pull.Head = false, true, head; return nil }
@@ -248,7 +248,7 @@ func TestMergedWhileReadying(t *testing.T) {
 // draftHost reads the pull request as ready, but the check finds a draft.
 type draftHost struct{ *fake }
 
-func (h draftHost) Check(ctx context.Context, p Pins) (Pull, error) {
+func (h draftHost) Check(ctx context.Context, p MergePins) (MergePull, error) {
 	seen, err := h.fake.Check(ctx, p)
 	seen.Draft = true
 	return seen, err
@@ -256,12 +256,12 @@ func (h draftHost) Check(ctx context.Context, p Pins) (Pull, error) {
 
 func TestDraftAtTheLastCheck(t *testing.T) {
 	r := newRig(t, false)
-	w, err := Open(Config{Store: r.store, Instance: "merge-1", Host: draftHost{r.host}})
+	w, err := OpenMerge(MergeConfig{Store: r.store, Instance: "merge-1", Host: draftHost{r.host}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if s, err := w.Request(t.Context(), pins, false); err != nil || s.State != Approved || s.Refused == "" {
+	if s, err := w.Request(t.Context(), mergeTestPins, false); err != nil || s.State != MergeApproved || s.Refused == "" {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(0, 0)
@@ -274,7 +274,7 @@ func TestAdviceForAnotherHead(t *testing.T) {
 		r := newRig(t, draft)
 		r.host.ready = func(f *fake) error { f.pull.Head = "other"; return nil }
 		r.host.merge = func(f *fake) error { f.pull.Head = "other"; return nil }
-		for _, try := range []func() (Status, error){r.request, r.again} {
+		for _, try := range []func() (MergeStatus, error){r.request, r.again} {
 			if _, err := try(); err == nil || !strings.Contains(err.Error(), "do not") {
 				t.Errorf("draft %t: %v", draft, err)
 			}
@@ -292,7 +292,7 @@ func TestLostReadiness(t *testing.T) {
 		}
 		r.writes(1, 0)
 		r.host.read = nil
-		if s, err := r.again(); err != nil || s.State != Merged {
+		if s, err := r.again(); err != nil || s.State != MergeMerged {
 			t.Fatalf("%+v, %v", s, err)
 		}
 		r.writes(1, 1)
@@ -316,12 +316,12 @@ func TestChecksAfterReadiness(t *testing.T) {
 	r := newRig(t, true)
 	r.host.ready = func(f *fake) error { f.pull.Draft, f.check = false, errors.New("a check is pending"); return nil }
 	s, err := r.request()
-	if err != nil || s.State != Approved || s.Refused != "a check is pending" {
+	if err != nil || s.State != MergeApproved || s.Refused != "a check is pending" {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(1, 0)
 	r.host.check = nil
-	if s, err := r.request(); err != nil || s.State != Merged {
+	if s, err := r.request(); err != nil || s.State != MergeMerged {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(1, 1)
@@ -333,12 +333,12 @@ func TestNoMergeScheduledAfterFailedCheck(t *testing.T) {
 	r := newRig(t, true)
 	host := &onceHost{fake: r.host}
 	r.host.ready = func(f *fake) error { f.pull.Draft, host.fail = false, true; return nil }
-	w, err := Open(Config{Store: r.store, Instance: "merge-1", Host: host})
+	w, err := OpenMerge(MergeConfig{Store: r.store, Instance: "merge-1", Host: host})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if s, err := w.Request(t.Context(), pins, true); err != nil || s.State != Approved || s.Refused != "once" {
+	if s, err := w.Request(t.Context(), mergeTestPins, true); err != nil || s.State != MergeApproved || s.Refused != "once" {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(1, 0)
@@ -350,10 +350,10 @@ type onceHost struct {
 	fail bool
 }
 
-func (h *onceHost) Check(ctx context.Context, p Pins) (Pull, error) {
+func (h *onceHost) Check(ctx context.Context, p MergePins) (MergePull, error) {
 	if h.fail {
 		h.fail = false
-		return Pull{}, errors.New("once")
+		return MergePull{}, errors.New("once")
 	}
 	return h.fake.Check(ctx, p)
 }
@@ -361,7 +361,7 @@ func (h *onceHost) Check(ctx context.Context, p Pins) (Pull, error) {
 func TestMergeThatReturnedAnError(t *testing.T) {
 	r := newRig(t, false)
 	r.host.merge = func(f *fake) error { f.pull.Merged = true; return errors.New("boom") }
-	if s, err := r.request(); err != nil || s.State != Merged {
+	if s, err := r.request(); err != nil || s.State != MergeMerged {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(0, 1)
@@ -387,22 +387,22 @@ func TestAmbiguousMerge(t *testing.T) {
 	}
 	r.writes(0, 1)
 	r.host.read, r.host.pull.Merged = nil, true
-	if s, err := r.again(); err != nil || s.State != Merged {
+	if s, err := r.again(); err != nil || s.State != MergeMerged {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(0, 1)
 }
 
 func TestMergedOtherwise(t *testing.T) {
-	for name, change := range map[string]func(*Pull){
-		"another head": func(p *Pull) { p.Head = "other" },
-		"another base": func(p *Pull) { p.Base = "trunk" },
+	for name, change := range map[string]func(*MergePull){
+		"another head": func(p *MergePull) { p.Head = "other" },
+		"another base": func(p *MergePull) { p.Base = "trunk" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, false)
 			r.host.merge = func(f *fake) error { f.pull.Merged = true; change(&f.pull); return nil }
 			s, err := r.request()
-			if err != nil || s.State != Diverged || s.Evidence != nil || s.Divergence == nil {
+			if err != nil || s.State != MergeDiverged || s.Evidence != nil || s.Divergence == nil {
 				t.Fatalf("%+v, %v", s, err)
 			}
 			r.writes(0, 1)
@@ -413,7 +413,7 @@ func TestMergedOtherwise(t *testing.T) {
 func TestAnotherPullRequest(t *testing.T) {
 	r := newRig(t, false)
 	r.host.pull.Number = 4
-	if s, err := r.request(); err != nil || s.State != Approved || !strings.Contains(s.Refused, "#4") {
+	if s, err := r.request(); err != nil || s.State != MergeApproved || !strings.Contains(s.Refused, "#4") {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(0, 0)
@@ -425,7 +425,7 @@ func TestMergeVerifiedAfterCancel(t *testing.T) {
 	defer cancel()
 	r.host.merge = func(f *fake) error { f.pull.Merged = true; cancel(); return ctx.Err() }
 	w := r.open()
-	if s, err := w.Request(ctx, pins, false); err != nil || s.State != Merged {
+	if s, err := w.Request(ctx, mergeTestPins, false); err != nil || s.State != MergeMerged {
 		t.Fatalf("%+v, %v", s, err)
 	}
 }

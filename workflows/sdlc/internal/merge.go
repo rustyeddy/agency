@@ -1,9 +1,10 @@
-// Package merge is the durable merge of an approved pull request. The request is
+package internal
+
+// Merge is the durable merge of an approved pull request. The request is
 // saved before anything is written; a draft is marked ready in an action of its
 // own; and the merge is asked for at most once. Only the pull request read back
 // as merged, into the approved branch and with the approved head, completes it.
 // The host does the GitHub work.
-package merge
 
 import (
 	"context"
@@ -16,12 +17,11 @@ import (
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
-	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
-// version names the definition. Change it if the states, the saved data or the
+// mergeVersion names the definition. Change it if the states, the saved data or the
 // meaning of the events change.
-const version = "sdlc-merge/1"
+const mergeVersion = "sdlc-merge/1"
 
 // readTimeout bounds the reading back after a write, which the end of the
 // write's context does not cut short.
@@ -29,27 +29,27 @@ const readTimeout = 30 * time.Second
 
 // The states of a merge.
 const (
-	Approved engine.State = "approved" // Nothing is under way, and nothing was sent.
-	Readying engine.State = "readying" // The pull request may be being marked ready.
-	Merging  engine.State = "merging"  // The merge may be being asked for.
-	Merged   engine.State = "merged"   // Read back as merged, as approved.
-	Diverged engine.State = "diverged" // Merged, but not as approved.
+	MergeApproved engine.State = "approved" // Nothing is under way, and nothing was sent.
+	MergeReadying engine.State = "readying" // The pull request may be being marked ready.
+	MergeMerging  engine.State = "merging"  // The merge may be being asked for.
+	MergeMerged   engine.State = "merged"   // Read back as merged, as approved.
+	MergeDiverged engine.State = "diverged" // Merged, but not as approved.
 )
 
 const (
-	eventRequested      engine.EventType = "merge.requested"
+	mergeEventRequested engine.EventType = "merge.requested"
 	eventRequestedDraft engine.EventType = "merge.requested-draft"
 	eventReady          engine.EventType = "merge.ready"
 	eventMerged         engine.EventType = "merge.merged"
 	eventDiverged       engine.EventType = "merge.diverged"
-	eventRefused        engine.EventType = "merge.refused"
+	mergeEventRefused   engine.EventType = "merge.refused"
 
 	actionReady = "sdlc.ready-pull"
 	actionMerge = "sdlc.merge-pull"
 )
 
-// Pins is the merge as it was approved.
-type Pins struct {
+// MergePins is the merge as it was approved.
+type MergePins struct {
 	Digest     string `json:"digest"` // Of the approved preview.
 	RunID      string `json:"run_id"`
 	Repo       string `json:"repo"`
@@ -62,7 +62,7 @@ type Pins struct {
 	Cleanup    string `json:"cleanup"` // The digest of the approved cleanup.
 }
 
-func (p Pins) validate() error {
+func (p MergePins) validate() error {
 	for _, v := range []string{p.Digest, p.RunID, p.Repo, p.URL, p.Commit, p.BaseBranch, p.Base, p.Method, p.Cleanup} {
 		if v == "" {
 			return errors.New("sdlc: the merge is not pinned: a field is empty")
@@ -74,8 +74,8 @@ func (p Pins) validate() error {
 	return nil
 }
 
-// Pull is a pull request as the host read it.
-type Pull struct {
+// MergePull is a pull request as the host read it.
+type MergePull struct {
 	Number int
 	Merged bool
 	Draft  bool
@@ -83,22 +83,22 @@ type Pull struct {
 	Base   string // The base branch.
 }
 
-// Host does the work of a merge.
-type Host interface {
+// MergeHost does the work of a merge.
+type MergeHost interface {
 	// Check fails unless the pull request, its head, the base and the checks are
 	// still such that the pinned merge may be asked for. It returns the pull
 	// request as it judged it, which may still be a draft. It only reads.
-	Check(context.Context, Pins) (Pull, error)
+	Check(context.Context, MergePins) (MergePull, error)
 	// Read reads the pinned pull request by its number.
-	Read(context.Context, Pins) (Pull, error)
+	Read(context.Context, MergePins) (MergePull, error)
 	// MarkReady sends one request to mark the pull request ready.
-	MarkReady(context.Context, Pins) error
+	MarkReady(context.Context, MergePins) error
 	// Merge sends one request to merge it, only if its head is the pinned one.
-	Merge(context.Context, Pins) error
+	Merge(context.Context, MergePins) error
 }
 
-// Evidence is what a verified merge was seen to be.
-type Evidence struct {
+// MergeEvidence is what a verified merge was seen to be.
+type MergeEvidence struct {
 	Repo       string `json:"repo"`
 	Pull       int    `json:"pull"`
 	URL        string `json:"url"`
@@ -106,40 +106,40 @@ type Evidence struct {
 	BaseBranch string `json:"base_branch"`
 }
 
-// Divergence is a merge that is not the approved one.
-type Divergence struct {
+// MergeDivergence is a merge that is not the approved one.
+type MergeDivergence struct {
 	Head string `json:"head"`
 	Base string `json:"base"`
 	// RequestError is that of the merge request, if it failed.
 	RequestError string `json:"request_error,omitempty"`
 }
 
-// refused is the data of eventRefused: why the merge was not asked for.
-type refused struct {
+// mergeRefused is the data of mergeEventRefused: why the merge was not asked for.
+type mergeRefused struct {
 	Reason string `json:"reason"`
 }
 
-// ready is the data of eventReady.
-type ready struct{}
+// mergeReady is the data of eventReady.
+type mergeReady struct{}
 
-// request is the data of the events that ask for a merge.
-type request struct {
-	Pins Pins `json:"pins"`
+// mergeRequest is the data of the events that ask for a merge.
+type mergeRequest struct {
+	Pins MergePins `json:"pins"`
 }
 
-type data struct {
-	Pins       Pins        `json:"pins"`
-	Failure    string      `json:"failure,omitempty"`
-	Evidence   *Evidence   `json:"evidence,omitempty"`
-	Divergence *Divergence `json:"divergence,omitempty"`
+type mergeData struct {
+	Pins       MergePins        `json:"pins"`
+	Failure    string           `json:"failure,omitempty"`
+	Evidence   *MergeEvidence   `json:"evidence,omitempty"`
+	Divergence *MergeDivergence `json:"divergence,omitempty"`
 }
 
-func completion(event engine.EventType, payload any) (durable.Completion, error) {
-	return result.Completion(event, string(event), payload)
+func mergeCompletion(event engine.EventType, payload any) (durable.Completion, error) {
+	return newCompletion(event, string(event), payload)
 }
 
-func decodePins(scheduled engine.ScheduledAction) (Pins, error) {
-	var p Pins
+func decodePins(scheduled engine.ScheduledAction) (MergePins, error) {
+	var p MergePins
 	if err := json.Unmarshal(scheduled.Action.Data, &p); err != nil {
 		return p, fmt.Errorf("decode %s action: %w", scheduled.Action.Type, err)
 	}
@@ -147,7 +147,7 @@ func decodePins(scheduled engine.ScheduledAction) (Pins, error) {
 }
 
 // read reads the pinned pull request, and no other.
-func read(ctx context.Context, host Host, p Pins) (Pull, error) {
+func read(ctx context.Context, host MergeHost, p MergePins) (MergePull, error) {
 	seen, err := host.Read(ctx, p)
 	if err == nil && seen.Number != p.Pull {
 		err = fmt.Errorf("sdlc: pull request #%d was read for #%d", seen.Number, p.Pull)
@@ -156,30 +156,32 @@ func read(ctx context.Context, host Host, p Pins) (Pull, error) {
 }
 
 // readBack is read after a write, in a time of its own.
-func readBack(ctx context.Context, host Host, p Pins) (Pull, error) {
+func readBack(ctx context.Context, host MergeHost, p MergePins) (MergePull, error) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
 	defer cancel()
 	return read(rctx, host, p)
 }
 
 // judge is the completion for a pull request that is merged.
-func judge(p Pins, seen Pull, requestErr error) (durable.Completion, error) {
+func judge(p MergePins, seen MergePull, requestErr error) (durable.Completion, error) {
 	if seen.Head == p.Commit && seen.Base == p.BaseBranch {
-		return completion(eventMerged, Evidence{Repo: p.Repo, Pull: p.Pull, URL: p.URL, Head: seen.Head, BaseBranch: seen.Base})
+		return mergeCompletion(eventMerged, MergeEvidence{Repo: p.Repo, Pull: p.Pull, URL: p.URL, Head: seen.Head, BaseBranch: seen.Base})
 	}
-	d := Divergence{Head: seen.Head, Base: seen.Base}
+	d := MergeDivergence{Head: seen.Head, Base: seen.Base}
 	if requestErr != nil {
 		d.RequestError = requestErr.Error()
 	}
-	return completion(eventDiverged, d)
+	return mergeCompletion(eventDiverged, d)
 }
 
 // isReady reports whether the pull request is open, no draft and at the approved
 // head.
-func isReady(p Pins, seen Pull) bool { return !seen.Merged && !seen.Draft && seen.Head == p.Commit }
+func isReady(p MergePins, seen MergePull) bool {
+	return !seen.Merged && !seen.Draft && seen.Head == p.Commit
+}
 
-// check is Host.Check, which must also find the pull request ready.
-func check(ctx context.Context, host Host, p Pins) error {
+// mergeCheck is MergeHost.Check, which must also find the pull request ready.
+func mergeCheck(ctx context.Context, host MergeHost, p MergePins) error {
 	seen, err := host.Check(ctx, p)
 	if err == nil && !isReady(p, seen) {
 		err = fmt.Errorf("pull request %s is not ready at the approved commit: look at the preview again", p.URL)
@@ -189,16 +191,16 @@ func check(ctx context.Context, host Host, p Pins) error {
 
 // unsent is the completion of an action that asks for no merge, for cause. One
 // that is seen to be merged all the same is judged as such.
-func unsent(ctx context.Context, host Host, p Pins, cause error) (durable.Completion, error) {
+func unsent(ctx context.Context, host MergeHost, p MergePins, cause error) (durable.Completion, error) {
 	if seen, err := readBack(ctx, host, p); err == nil && seen.Merged {
 		return judge(p, seen, nil)
 	}
-	return completion(eventRefused, refused{Reason: cause.Error()})
+	return mergeCompletion(mergeEventRefused, mergeRefused{Reason: cause.Error()})
 }
 
 // byHand says what to look at before anything is done by hand with a pull request
 // that was read as seen and is not merged.
-func byHand(p Pins, seen Pull, what string) string {
+func byHand(p MergePins, seen MergePull, what string) string {
 	if seen.Head != p.Commit || seen.Base != p.BaseBranch {
 		return fmt.Sprintf("it now has head %q into %q, not the approved %s into %q: do not %s by hand",
 			seen.Head, seen.Base, p.Commit, p.BaseBranch, what)
@@ -208,18 +210,18 @@ func byHand(p Pins, seen Pull, what string) string {
 }
 
 // unknownReady is the error of a readiness that could not be read back.
-func unknownReady(p Pins, err error) error {
+func unknownReady(p MergePins, err error) error {
 	return fmt.Errorf("it is not known whether pull request %s was marked ready, or what became of it: %w; "+
 		"look at it on GitHub before anything else. The request is not sent again: approve the same digest again to look again", p.URL, err)
 }
 
 // notReady is the error of a pull request read back as not ready as approved.
-func notReady(p Pins, seen Pull) error {
+func notReady(p MergePins, seen MergePull) error {
 	return fmt.Errorf("pull request %s is not read back as ready at the approved commit. The request to mark it ready is not sent again: "+
 		"%s; then approve the same digest again", p.URL, byHand(p, seen, "mark it ready"))
 }
 
-type readier struct{ host Host }
+type readier struct{ host MergeHost }
 
 var _ durable.Adapter = readier{}
 
@@ -234,7 +236,7 @@ func (a readier) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 	if err == nil && seen.Merged {
 		return judge(p, seen, nil)
 	}
-	var checked Pull
+	var checked MergePull
 	if err == nil {
 		checked, err = a.host.Check(ctx, p)
 	}
@@ -242,7 +244,7 @@ func (a readier) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 		return unsent(ctx, a.host, p, err)
 	}
 	if isReady(p, checked) {
-		return completion(eventReady, ready{})
+		return mergeCompletion(eventReady, mergeReady{})
 	}
 	markErr := a.host.MarkReady(ctx, p)
 	seen, err = readBack(ctx, a.host, p)
@@ -258,11 +260,11 @@ func (a readier) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 }
 
 // verified is the completion for a pull request read as ready.
-func (a readier) verified(ctx context.Context, p Pins) (durable.Completion, error) {
-	if err := check(ctx, a.host, p); err != nil {
+func (a readier) verified(ctx context.Context, p MergePins) (durable.Completion, error) {
+	if err := mergeCheck(ctx, a.host, p); err != nil {
 		return unsent(ctx, a.host, p, err)
 	}
-	return completion(eventReady, ready{})
+	return mergeCompletion(eventReady, mergeReady{})
 }
 
 // Reconcile reads the pull request. It never marks it ready.
@@ -290,7 +292,7 @@ func (a readier) Reconcile(ctx context.Context, scheduled engine.ScheduledAction
 	return durable.Reconciliation{Outcome: durable.Done, Completion: c}, nil
 }
 
-type merger struct{ host Host }
+type merger struct{ host MergeHost }
 
 var _ durable.Adapter = merger{}
 
@@ -310,7 +312,7 @@ func (a merger) Execute(ctx context.Context, scheduled engine.ScheduledAction) (
 		err = fmt.Errorf("pull request %s is a draft again: look at the preview again", p.URL)
 	}
 	if err == nil {
-		err = check(ctx, a.host, p)
+		err = mergeCheck(ctx, a.host, p)
 	}
 	if err != nil {
 		return unsent(ctx, a.host, p, err)
@@ -360,89 +362,89 @@ func (a merger) Reconcile(ctx context.Context, scheduled engine.ScheduledAction)
 	return durable.Reconciliation{Outcome: durable.Done, Completion: c}, nil
 }
 
-func definition() (*engine.Definition[data], error) {
-	schedule := func(d *data, action string) ([]engine.Action, error) {
+func mergeDefinition() (*engine.Definition[mergeData], error) {
+	schedule := func(d *mergeData, action string) ([]engine.Action, error) {
 		encoded, err := json.Marshal(d.Pins)
 		if err != nil {
 			return nil, err
 		}
 		return []engine.Action{{Type: action, Data: encoded}}, nil
 	}
-	requested := func(action string) func(*data, engine.Event) ([]engine.Action, error) {
-		return func(d *data, e engine.Event) ([]engine.Action, error) {
-			v, err := result.Decode[request](e)
+	requested := func(action string) func(*mergeData, engine.Event) ([]engine.Action, error) {
+		return func(d *mergeData, e engine.Event) ([]engine.Action, error) {
+			v, err := decodeEvent[mergeRequest](e)
 			if err != nil {
 				return nil, err
 			}
-			*d = data{Pins: v.Pins}
+			*d = mergeData{Pins: v.Pins}
 			return schedule(d, action)
 		}
 	}
-	refuse := func(d *data, e engine.Event) ([]engine.Action, error) {
-		f, err := result.Decode[refused](e)
+	refuse := func(d *mergeData, e engine.Event) ([]engine.Action, error) {
+		f, err := decodeEvent[mergeRefused](e)
 		d.Failure = f.Reason
 		return nil, err
 	}
-	merged := func(d *data, e engine.Event) ([]engine.Action, error) {
-		v, err := result.Decode[Evidence](e)
+	merged := func(d *mergeData, e engine.Event) ([]engine.Action, error) {
+		v, err := decodeEvent[MergeEvidence](e)
 		d.Evidence = &v
 		return nil, err
 	}
-	diverged := func(d *data, e engine.Event) ([]engine.Action, error) {
-		v, err := result.Decode[Divergence](e)
+	diverged := func(d *mergeData, e engine.Event) ([]engine.Action, error) {
+		v, err := decodeEvent[MergeDivergence](e)
 		d.Divergence = &v
 		return nil, err
 	}
-	return engine.NewDefinition(func(d data) data { return d }, []engine.Transition[data]{
-		{From: Approved, Event: eventRequestedDraft, To: Readying, Callback: requested(actionReady)},
-		{From: Approved, Event: eventRequested, To: Merging, Callback: requested(actionMerge)},
-		{From: Readying, Event: eventReady, To: Merging, Callback: func(d *data, _ engine.Event) ([]engine.Action, error) {
+	return engine.NewDefinition(func(d mergeData) mergeData { return d }, []engine.Transition[mergeData]{
+		{From: MergeApproved, Event: eventRequestedDraft, To: MergeReadying, Callback: requested(actionReady)},
+		{From: MergeApproved, Event: mergeEventRequested, To: MergeMerging, Callback: requested(actionMerge)},
+		{From: MergeReadying, Event: eventReady, To: MergeMerging, Callback: func(d *mergeData, _ engine.Event) ([]engine.Action, error) {
 			return schedule(d, actionMerge)
 		}},
-		{From: Readying, Event: eventRefused, To: Approved, Callback: refuse},
-		{From: Readying, Event: eventMerged, To: Merged, Callback: merged},
-		{From: Readying, Event: eventDiverged, To: Diverged, Callback: diverged},
-		{From: Merging, Event: eventRefused, To: Approved, Callback: refuse},
-		{From: Merging, Event: eventMerged, To: Merged, Callback: merged},
-		{From: Merging, Event: eventDiverged, To: Diverged, Callback: diverged},
+		{From: MergeReadying, Event: mergeEventRefused, To: MergeApproved, Callback: refuse},
+		{From: MergeReadying, Event: eventMerged, To: MergeMerged, Callback: merged},
+		{From: MergeReadying, Event: eventDiverged, To: MergeDiverged, Callback: diverged},
+		{From: MergeMerging, Event: mergeEventRefused, To: MergeApproved, Callback: refuse},
+		{From: MergeMerging, Event: eventMerged, To: MergeMerged, Callback: merged},
+		{From: MergeMerging, Event: eventDiverged, To: MergeDiverged, Callback: diverged},
 	})
 }
 
-// Config describes the merge of one run.
-type Config struct {
+// MergeConfig describes the merge of one run.
+type MergeConfig struct {
 	Store *durable.Store
 
 	// Instance identifies the merge of the run in the store.
 	Instance string
 
-	Host Host
+	Host MergeHost
 
 	// Clock stamps events. Nil means [engine.SystemClock].
 	Clock engine.Clock
 }
 
-// Status is the saved merge of a run.
-type Status struct {
+// MergeStatus is the saved merge of a run.
+type MergeStatus struct {
 	State engine.State
 	// Pins is that of the last request; zero if there was none.
-	Pins Pins
+	Pins MergePins
 	// Active reports that the last request is saved and has not come to an end:
 	// it may still be waiting to be taken up, with State still Approved.
 	Active  bool
 	Refused string // Why the last request was not sent; only if Approved.
 	// Evidence is set if Merged, and Divergence if Diverged.
-	Evidence   *Evidence
-	Divergence *Divergence
+	Evidence   *MergeEvidence
+	Divergence *MergeDivergence
 }
 
-func statusOf(state engine.State, d data, events []engine.Event) (Status, error) {
-	s := Status{State: state, Pins: d.Pins, Active: state == Readying || state == Merging,
+func mergeStatusOf(state engine.State, d mergeData, events []engine.Event) (MergeStatus, error) {
+	s := MergeStatus{State: state, Pins: d.Pins, Active: state == MergeReadying || state == MergeMerging,
 		Refused: d.Failure, Evidence: d.Evidence, Divergence: d.Divergence}
 	for _, e := range events {
-		if state != Approved || e.Type != eventRequested && e.Type != eventRequestedDraft {
+		if state != MergeApproved || e.Type != mergeEventRequested && e.Type != eventRequestedDraft {
 			continue
 		}
-		v, err := result.Decode[request](e)
+		v, err := decodeEvent[mergeRequest](e)
 		if err != nil {
 			return s, err
 		}
@@ -452,9 +454,9 @@ func statusOf(state engine.State, d data, events []engine.Event) (Status, error)
 	return s, nil
 }
 
-// Workflow is the open merge of a run. While it is open, no other can open it.
-type Workflow struct {
-	runner   *durable.Runner[data]
+// Merge is the open merge of a run. While it is open, no other can open it.
+type Merge struct {
+	runner   *durable.Runner[mergeData]
 	instance string
 	clock    engine.Clock
 
@@ -462,24 +464,24 @@ type Workflow struct {
 	mu sync.Mutex
 }
 
-// Open opens the merge. It calls no host.
-func Open(cfg Config) (*Workflow, error) {
+// OpenMerge opens the merge. It calls no host.
+func OpenMerge(cfg MergeConfig) (*Merge, error) {
 	if cfg.Host == nil {
 		return nil, errors.New("sdlc: nil host")
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = engine.SystemClock{}
 	}
-	def, err := definition()
+	def, err := mergeDefinition()
 	if err != nil {
 		return nil, err
 	}
-	runner, err := durable.Open(durable.Config[data]{
+	runner, err := durable.Open(durable.Config[mergeData]{
 		Store:      cfg.Store,
 		Instance:   cfg.Instance,
-		Version:    version,
+		Version:    mergeVersion,
 		Definition: def,
-		Initial:    Approved,
+		Initial:    MergeApproved,
 		Adapters: map[string]durable.Adapter{
 			actionReady: readier{host: cfg.Host},
 			actionMerge: merger{host: cfg.Host},
@@ -492,13 +494,13 @@ func Open(cfg Config) (*Workflow, error) {
 	if err := runner.Status().Err; err != nil {
 		return nil, errors.Join(err, runner.Close())
 	}
-	return &Workflow{runner: runner, instance: cfg.Instance, clock: cfg.Clock}, nil
+	return &Merge{runner: runner, instance: cfg.Instance, clock: cfg.Clock}, nil
 }
 
 // Run takes up the saved request, if it is the one of digest: an action that did
 // not begin is carried out, and one that did is only reconciled. An error means
 // that the outcome is not verified.
-func (w *Workflow) Run(ctx context.Context, digest string) (Status, error) {
+func (w *Merge) Run(ctx context.Context, digest string) (MergeStatus, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if s := w.status(); s.Pins.Digest != digest {
@@ -513,9 +515,9 @@ func (w *Workflow) Run(ctx context.Context, digest string) (Status, error) {
 // up, as by Run, only if it is p, and else nothing is done. p is saved only if
 // nothing of an earlier one was, or can still be, sent. An error means that the
 // outcome is not verified.
-func (w *Workflow) Request(ctx context.Context, p Pins, draft bool) (Status, error) {
+func (w *Merge) Request(ctx context.Context, p MergePins, draft bool) (MergeStatus, error) {
 	if err := p.validate(); err != nil {
-		return Status{}, err
+		return MergeStatus{}, err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -525,16 +527,16 @@ func (w *Workflow) Request(ctx context.Context, p Pins, draft bool) (Status, err
 		return w.status(), err
 	case s.Active:
 		return s, fmt.Errorf("sdlc: an earlier merge of pull request %s is not finished, so no other is asked for", s.Pins.URL)
-	case s.State != Approved && s.Pins == p:
+	case s.State != MergeApproved && s.Pins == p:
 		return s, nil
-	case s.State != Approved:
+	case s.State != MergeApproved:
 		return s, fmt.Errorf("sdlc: an earlier merge of pull request %s is %s, so no other is asked for", s.Pins.URL, s.State)
 	}
-	encoded, err := json.Marshal(request{Pins: p})
+	encoded, err := json.Marshal(mergeRequest{Pins: p})
 	if err != nil {
 		return w.status(), err
 	}
-	event := eventRequested
+	event := mergeEventRequested
 	if draft {
 		event = eventRequestedDraft
 	}
@@ -546,7 +548,7 @@ func (w *Workflow) Request(ctx context.Context, p Pins, draft bool) (Status, err
 	return w.status(), err
 }
 
-func (w *Workflow) drain(ctx context.Context) error {
+func (w *Merge) drain(ctx context.Context) error {
 	for {
 		progressed, err := w.runner.Step(ctx)
 		if err == nil && progressed {
@@ -563,7 +565,7 @@ func (w *Workflow) drain(ctx context.Context) error {
 			}
 		}
 		actions := w.runner.Status().Actions
-		if state := w.runner.Status().State; len(actions) == 0 && (state == Merged || state == Diverged) {
+		if state := w.runner.Status().State; len(actions) == 0 && (state == MergeMerged || state == MergeDiverged) {
 			return nil
 		}
 		if len(actions) > 0 && actions[0].Started {
@@ -573,28 +575,28 @@ func (w *Workflow) drain(ctx context.Context) error {
 	}
 }
 
-func (w *Workflow) status() Status {
+func (w *Merge) status() MergeStatus {
 	s := w.runner.Status()
 	// A request event that cannot be read is not Active; taking it up pauses.
-	status, _ := statusOf(s.State, s.Data, s.Events)
+	status, _ := mergeStatusOf(s.State, s.Data, s.Events)
 	return status
 }
 
 // Close waits for a step in progress and releases the instance.
-func (w *Workflow) Close() error { return w.runner.Close() }
+func (w *Merge) Close() error { return w.runner.Close() }
 
-// Peek reads a saved merge without opening it, and whether there is one.
-func Peek(dir, instance string) (Status, bool, error) {
-	saved, found, err := durable.Peek[data](dir, instance)
+// PeekMerge reads a saved merge without opening it, and whether there is one.
+func PeekMerge(dir, instance string) (MergeStatus, bool, error) {
+	saved, found, err := durable.Peek[mergeData](dir, instance)
 	if err != nil || !found {
-		return Status{}, false, err
+		return MergeStatus{}, false, err
 	}
-	if saved.Version != version {
-		return Status{}, false, fmt.Errorf("sdlc: instance %q was saved as %q, and this build reads %q", instance, saved.Version, version)
+	if saved.Version != mergeVersion {
+		return MergeStatus{}, false, fmt.Errorf("sdlc: instance %q was saved as %q, and this build reads %q", instance, saved.Version, mergeVersion)
 	}
-	status, err := statusOf(saved.State, saved.Data, saved.Events)
+	status, err := mergeStatusOf(saved.State, saved.Data, saved.Events)
 	if err != nil {
-		return Status{}, false, err
+		return MergeStatus{}, false, err
 	}
 	return status, true, nil
 }

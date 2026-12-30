@@ -3,41 +3,41 @@ package sdlc
 // The validation of a committed candidate. The host runs the checks and the
 // review.
 
-import "github.com/rustyeddy/agency/workflows/sdlc/internal/validate"
+import "github.com/rustyeddy/agency/workflows/sdlc/internal"
 
 type (
 	// ValidationConfig describes one validation.
-	ValidationConfig = validate.Config
+	ValidationConfig = internal.ValidationConfig
 	// Validation is an open validation.
-	Validation = validate.Workflow
+	Validation = internal.Validation
 	// ValidationPins is what a validation is bound to.
-	ValidationPins = validate.Pins
+	ValidationPins = internal.ValidationPins
 	// ValidationCheck is one pinned command.
-	ValidationCheck = validate.Check
+	ValidationCheck = internal.ValidationCheck
 	// ValidationHost runs the checks and the review.
-	ValidationHost = validate.Host
+	ValidationHost = internal.ValidationHost
 	// ValidationCheckRun is what one check did.
-	ValidationCheckRun = validate.CheckRun
+	ValidationCheckRun = internal.ValidationCheckRun
 	// ValidationCheckResult is what the checks did.
-	ValidationCheckResult = validate.CheckResult
+	ValidationCheckResult = internal.ValidationCheckResult
 	// ValidationReviewResult is what the review came to.
-	ValidationReviewResult = validate.ReviewResult
+	ValidationReviewResult = internal.ValidationReviewResult
 	// ValidationStatus is a saved validation.
-	ValidationStatus = validate.Status
+	ValidationStatus = internal.ValidationStatus
 )
 
 // The final states of a validation.
 const (
-	ValidationChecksFailed = validate.ChecksFailed
-	ValidationBlocked      = validate.Blocked
-	ValidationApproved     = validate.Approved
+	ValidationChecksFailed = internal.ValidationChecksFailed
+	ValidationBlocked      = internal.ValidationBlocked
+	ValidationApproved     = internal.ValidationApproved
 )
 
 // OpenValidation opens a validation. It calls no host.
-func OpenValidation(cfg ValidationConfig) (*Validation, error) { return validate.Open(cfg) }
+func OpenValidation(cfg ValidationConfig) (*Validation, error) { return internal.OpenValidation(cfg) }
 
 // PeekValidation reads a saved validation without opening it, and whether there
 // is one. It writes nothing.
 func PeekValidation(dir, instance string) (ValidationStatus, bool, error) {
-	return validate.Peek(dir, instance)
+	return internal.PeekValidation(dir, instance)
 }

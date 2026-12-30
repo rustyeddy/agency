@@ -1,4 +1,4 @@
-package revise
+package internal
 
 import (
 	"context"
@@ -19,16 +19,16 @@ var (
 	other     = strings.Repeat("3", 40)
 )
 
-func request() Request {
-	return Request{Number: 1, RunID: "run", PR: github.PullRequestID{Repo: "owner/docs", Number: 7}, Digest: "d",
+func revisionTestRequest() RevisionRequest {
+	return RevisionRequest{Number: 1, RunID: "run", PR: github.PullRequestID{Repo: "owner/docs", Number: 7}, Digest: "d",
 		PlanDigest: "p", Approver: "someone", ApprovedAt: time.Unix(1, 0).UTC(),
 		Parent: parent, Branch: "agency/x", Worktree: "/w",
 		Comments: []github.Comment{{Kind: github.PRComment, ID: 1, Body: "b"}}, Required: [][]string{{"true"}}}
 }
 
-func approved() Result {
-	return Result{Outcome: OutcomeApproved, Candidate: candidate, Line: []Link{{SHA: candidate, Parent: parent}},
-		Checks:  []Check{{Argv: []string{"true"}, Commit: candidate, Passed: true}},
+func approved() RevisionResult {
+	return RevisionResult{Outcome: RevisionOutcomeApproved, Candidate: candidate, Line: []RevisionLink{{SHA: candidate, Parent: parent}},
+		Checks:  []RevisionCheck{{Argv: []string{"true"}, Commit: candidate, Passed: true}},
 		Verdict: &reviewverdict.Verdict{Verdict: reviewverdict.Approve, Commit: candidate}}
 }
 
@@ -42,29 +42,33 @@ func publication(change func(u *publish.Update)) Publication {
 	return Publication{Digest: u.Digest(), Update: u}
 }
 
-// host is a fake. head is where the remote is.
-type host struct {
-	result          Result
+// revisionTestHost is a fake. head is where the remote is.
+type revisionTestHost struct {
+	result          RevisionResult
 	err             error
 	head            RemoteHead
 	after           *RemoteHead // If set, where a push that fails leaves the remote.
 	revises, pushes int
 }
 
-func newHost() *host {
-	return &host{result: approved(), head: RemoteHead{Branch: parent, PullRequest: parent}}
+func revisionTestNewHost() *revisionTestHost {
+	return &revisionTestHost{result: approved(), head: RemoteHead{Branch: parent, PullRequest: parent}}
 }
 
-func (h *host) Revise(context.Context, Request) (Result, error) {
+func (h *revisionTestHost) Revise(context.Context, RevisionRequest) (RevisionResult, error) {
 	h.revises++
 	return h.result, h.err
 }
 
-func (h *host) Recorded(context.Context, Request) (Result, bool, error) { return Result{}, false, nil }
+func (h *revisionTestHost) Recorded(context.Context, RevisionRequest) (RevisionResult, bool, error) {
+	return RevisionResult{}, false, nil
+}
 
-func (h *host) Head(context.Context, Request) (RemoteHead, error) { return h.head, nil }
+func (h *revisionTestHost) Head(context.Context, RevisionRequest) (RemoteHead, error) {
+	return h.head, nil
+}
 
-func (h *host) Push(_ context.Context, _ Request, p Publication) error {
+func (h *revisionTestHost) Push(_ context.Context, _ RevisionRequest, p Publication) error {
 	h.pushes++
 	if h.after != nil {
 		h.head = *h.after
@@ -74,9 +78,9 @@ func (h *host) Push(_ context.Context, _ Request, p Publication) error {
 	return nil
 }
 
-func open(t *testing.T, store *durable.Store, h Host) *Workflow {
+func revisionTestOpen(t *testing.T, store *durable.Store, h RevisionHost) *Revision {
 	t.Helper()
-	w, err := Open(Config{Store: store, Instance: "r-1", Request: request(), Host: h})
+	w, err := OpenRevision(RevisionConfig{Store: store, Instance: "r-1", Request: revisionTestRequest(), Host: h})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +88,7 @@ func open(t *testing.T, store *durable.Store, h Host) *Workflow {
 	return w
 }
 
-func newStore(t *testing.T) (*durable.Store, string) {
+func revisionTestNewStore(t *testing.T) (*durable.Store, string) {
 	t.Helper()
 	dir := t.TempDir()
 	store, err := durable.OpenStore(dir)
@@ -94,42 +98,42 @@ func newStore(t *testing.T) (*durable.Store, string) {
 	return store, dir
 }
 
-// ready is a revision that was run and may be published.
-func ready(t *testing.T, store *durable.Store, h Host) *Workflow {
+// revisionTestReady is a revision that was run and may be published.
+func revisionTestReady(t *testing.T, store *durable.Store, h RevisionHost) *Revision {
 	t.Helper()
-	w := open(t, store, h)
+	w := revisionTestOpen(t, store, h)
 	if err := w.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if s := w.Status(); s.State != Ready {
+	if s := w.Status(); s.State != RevisionReady {
 		t.Fatalf("%+v", s)
 	}
 	return w
 }
 
 func TestOnlyTheExactCandidateIsReady(t *testing.T) {
-	for name, change := range map[string]func(h *host){
-		"verdict of another commit": func(h *host) { h.result.Verdict.Commit = other },
-		"verdict of the parent":     func(h *host) { h.result.Verdict.Commit = parent },
-		"check of another commit":   func(h *host) { h.result.Checks[0].Commit = parent },
-		"failed check":              func(h *host) { h.result.Checks[0].Passed = false },
-		"no checks":                 func(h *host) { h.result.Checks = nil },
-		"no verdict":                func(h *host) { h.result.Verdict = nil },
-		"no new commit":             func(h *host) { h.result.Candidate = parent },
-		"not approved":              func(h *host) { h.result.Outcome = "blocked" },
-		"no descent":                func(h *host) { h.result.Line = nil },
-		"unrelated commit":          func(h *host) { h.result.Line[0].Parent = other },
-		"the pull request moved":    func(h *host) { h.head = RemoteHead{Branch: other, PullRequest: parent} },
+	for name, change := range map[string]func(h *revisionTestHost){
+		"verdict of another commit": func(h *revisionTestHost) { h.result.Verdict.Commit = other },
+		"verdict of the parent":     func(h *revisionTestHost) { h.result.Verdict.Commit = parent },
+		"check of another commit":   func(h *revisionTestHost) { h.result.Checks[0].Commit = parent },
+		"failed check":              func(h *revisionTestHost) { h.result.Checks[0].Passed = false },
+		"no checks":                 func(h *revisionTestHost) { h.result.Checks = nil },
+		"no verdict":                func(h *revisionTestHost) { h.result.Verdict = nil },
+		"no new commit":             func(h *revisionTestHost) { h.result.Candidate = parent },
+		"not approved":              func(h *revisionTestHost) { h.result.Outcome = "blocked" },
+		"no descent":                func(h *revisionTestHost) { h.result.Line = nil },
+		"unrelated commit":          func(h *revisionTestHost) { h.result.Line[0].Parent = other },
+		"the pull request moved":    func(h *revisionTestHost) { h.head = RemoteHead{Branch: other, PullRequest: parent} },
 	} {
 		t.Run(name, func(t *testing.T) {
-			store, _ := newStore(t)
-			h := newHost()
+			store, _ := revisionTestNewStore(t)
+			h := revisionTestNewHost()
 			change(h)
-			w := open(t, store, h)
+			w := revisionTestOpen(t, store, h)
 			if err := w.Run(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if s := w.Status(); s.State != Rejected || s.Failure == "" {
+			if s := w.Status(); s.State != RevisionRejected || s.Failure == "" {
 				t.Fatalf("%+v", s)
 			}
 			err := w.Publish(t.Context(), publication(nil))
@@ -141,41 +145,41 @@ func TestOnlyTheExactCandidateIsReady(t *testing.T) {
 }
 
 func TestPublishNeedsItsOwnApproval(t *testing.T) {
-	store, dir := newStore(t)
-	h := newHost()
-	w := ready(t, store, h)
+	store, dir := revisionTestNewStore(t)
+	h := revisionTestNewHost()
+	w := revisionTestReady(t, store, h)
 	if h.pushes != 0 {
 		t.Fatalf("%d pushes", h.pushes)
 	}
 	for name, p := range map[string]Publication{
 		"no digest":                  {Update: publication(nil).Update},
-		"the revision's approval":    {Digest: request().Digest, Update: publication(nil).Update},
+		"the revision's approval":    {Digest: revisionTestRequest().Digest, Update: publication(nil).Update},
 		"another commit":             publication(func(u *publish.Update) { u.New = other }),
 		"an earlier publication":     publication(func(u *publish.Update) { u.Revision, u.Request = 0, "earlier" }),
 		"another pull request":       publication(func(u *publish.Update) { u.Pull = 8 }),
 		"a digest of something else": {Digest: publication(func(u *publish.Update) { u.URL = "x" }).Digest, Update: publication(nil).Update},
 	} {
-		if err := w.Publish(t.Context(), p); err == nil || h.pushes != 0 || w.Status().State != Ready {
+		if err := w.Publish(t.Context(), p); err == nil || h.pushes != 0 || w.Status().State != RevisionReady {
 			t.Fatalf("%s: %v, %d pushes", name, err, h.pushes)
 		}
 	}
 	if err := w.Publish(t.Context(), publication(nil)); err != nil {
 		t.Fatal(err)
 	}
-	if s := w.Status(); s.State != Published || !s.Pushed || h.pushes != 1 {
+	if s := w.Status(); s.State != RevisionPublished || !s.Pushed || h.pushes != 1 {
 		t.Fatalf("%+v, %d pushes", s, h.pushes)
 	}
-	saved, found, err := Peek(dir, "r-1")
-	if err != nil || !found || saved.State != Published || saved.Request.Parent != parent || saved.Result.Candidate != candidate {
+	saved, found, err := PeekRevision(dir, "r-1")
+	if err != nil || !found || saved.State != RevisionPublished || saved.Request.Parent != parent || saved.Result.Candidate != candidate {
 		t.Errorf("%v %v %+v", err, found, saved)
 	}
 }
 
 // pendingPublish leaves a publish saved and not started.
-func pendingPublish(t *testing.T, store *durable.Store, h *host) *Workflow {
+func pendingPublish(t *testing.T, store *durable.Store, h *revisionTestHost) *Revision {
 	t.Helper()
-	w := ready(t, store, h)
-	if err := w.submit(t.Context(), "publish:1", eventPublish, publication(nil)); err != nil {
+	w := revisionTestReady(t, store, h)
+	if err := w.submit(t.Context(), "publish:1", revisionEventPublish, publication(nil)); err != nil {
 		t.Fatal(err)
 	}
 	// Only the event is handled: the action is scheduled and not started.
@@ -185,12 +189,12 @@ func pendingPublish(t *testing.T, store *durable.Store, h *host) *Workflow {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return open(t, store, h)
+	return revisionTestOpen(t, store, h)
 }
 
 func TestAPendingPublishNeedsItsApproval(t *testing.T) {
-	store, _ := newStore(t)
-	h := newHost()
+	store, _ := revisionTestNewStore(t)
+	h := revisionTestNewHost()
 	w := pendingPublish(t, store, h)
 	for name, p := range map[string]Publication{
 		"no digest":      {Update: publication(nil).Update},
@@ -207,15 +211,15 @@ func TestAPendingPublishNeedsItsApproval(t *testing.T) {
 	if err := w.Publish(t.Context(), publication(nil)); err != nil {
 		t.Fatal(err)
 	}
-	if s := w.Status(); s.State != Published || h.pushes != 1 {
+	if s := w.Status(); s.State != RevisionPublished || h.pushes != 1 {
 		t.Errorf("%+v, %d pushes", s, h.pushes)
 	}
 }
 
 func TestPublishDoesNotRunAPendingRevision(t *testing.T) {
-	store, _ := newStore(t)
-	h := newHost()
-	w := open(t, store, h)
+	store, _ := revisionTestNewStore(t)
+	h := revisionTestNewHost()
+	w := revisionTestOpen(t, store, h)
 	if err := w.submit(t.Context(), "begin", eventBegin, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
@@ -232,14 +236,14 @@ func TestUncertainReadbackPauses(t *testing.T) {
 		"only the pull one": {Branch: parent, PullRequest: candidate},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store, _ := newStore(t)
-			h := newHost()
+			store, _ := revisionTestNewStore(t)
+			h := revisionTestNewHost()
 			h.after = &after
-			w := ready(t, store, h)
+			w := revisionTestReady(t, store, h)
 			if err := w.Publish(t.Context(), publication(nil)); err == nil {
 				t.Fatal("no error")
 			}
-			if s := w.Status(); s.State != Publishing || !s.Started || h.pushes != 1 {
+			if s := w.Status(); s.State != RevisionPublishing || !s.Started || h.pushes != 1 {
 				t.Errorf("%+v, %d pushes", s, h.pushes)
 			}
 		})
@@ -247,22 +251,22 @@ func TestUncertainReadbackPauses(t *testing.T) {
 }
 
 func TestARefusedPushNeedsApprovalAgain(t *testing.T) {
-	store, _ := newStore(t)
-	h := newHost()
+	store, _ := revisionTestNewStore(t)
+	h := revisionTestNewHost()
 	h.after = &RemoteHead{Branch: parent, PullRequest: parent}
-	w := ready(t, store, h)
+	w := revisionTestReady(t, store, h)
 	if err := w.Publish(t.Context(), publication(nil)); err != nil {
 		t.Fatal(err)
 	}
-	if s := w.Status(); s.State != Ready || s.Failure == "" || h.pushes != 1 {
+	if s := w.Status(); s.State != RevisionReady || s.Failure == "" || h.pushes != 1 {
 		t.Errorf("%+v, %d pushes", s, h.pushes)
 	}
 }
 
 func TestReopenBeforeAPendingStepRunsIt(t *testing.T) {
-	store, dir := newStore(t)
-	h := newHost()
-	w := open(t, store, h)
+	store, dir := revisionTestNewStore(t)
+	h := revisionTestNewHost()
+	w := revisionTestOpen(t, store, h)
 	if err := w.submit(t.Context(), "begin", eventBegin, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
@@ -273,35 +277,35 @@ func TestReopenBeforeAPendingStepRunsIt(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	saved, found, err := Peek(dir, "r-1")
+	saved, found, err := PeekRevision(dir, "r-1")
 	if err != nil || !found || !saved.Unfinished || saved.Started || h.revises != 0 {
 		t.Fatalf("%v %v %+v", err, found, saved)
 	}
-	w = open(t, store, h)
+	w = revisionTestOpen(t, store, h)
 	if err := w.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if s := w.Status(); s.State != Ready || h.revises != 1 {
+	if s := w.Status(); s.State != RevisionReady || h.revises != 1 {
 		t.Errorf("%+v, %d revisions", s, h.revises)
 	}
 }
 
 func TestAnAmbiguousStartedActionPauses(t *testing.T) {
-	store, _ := newStore(t)
-	h := newHost()
+	store, _ := revisionTestNewStore(t)
+	h := revisionTestNewHost()
 	h.err = errors.New("lost")
-	w := open(t, store, h)
+	w := revisionTestOpen(t, store, h)
 	if err := w.Run(t.Context()); err == nil {
 		t.Fatal("no error")
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	w = open(t, store, h)
+	w = revisionTestOpen(t, store, h)
 	if err := w.Run(t.Context()); !errors.Is(err, durable.ErrAmbiguousOutcome) {
 		t.Fatalf("%v", err)
 	}
-	if s := w.Status(); s.State != Revising || !s.Started || h.revises != 1 {
+	if s := w.Status(); s.State != RevisionRevising || !s.Started || h.revises != 1 {
 		t.Errorf("%+v, %d revisions", s, h.revises)
 	}
 }

@@ -1,7 +1,8 @@
-// Package revise is the durable revision of a pull request and the publishing of
+package internal
+
+// Revision is the durable revision of a pull request and the publishing of
 // it: its state machine, the adapters that act through the host, and the rules
 // for what may be published. It holds no git or GitHub code.
-package revise
 
 import (
 	"context"
@@ -17,16 +18,16 @@ import (
 	"github.com/rustyeddy/agency/internal/reviewverdict"
 )
 
-// OutcomeApproved is the Outcome of a Result that may be published, if it also
+// RevisionOutcomeApproved is the Outcome of a Result that may be published, if it also
 // holds the evidence for that.
-const OutcomeApproved = "approved"
+const RevisionOutcomeApproved = "approved"
 
 // outcomeStale is that of a revision whose pull request did not stay at its
 // parent.
 const outcomeStale = "stale"
 
-// Request is one revision as the operator approved it.
-type Request struct {
+// RevisionRequest is one revision as the operator approved it.
+type RevisionRequest struct {
 	Number int                  `json:"number"` // Of the revisions of the run, from 1.
 	RunID  string               `json:"run_id"`
 	PR     github.PullRequestID `json:"pr"`
@@ -47,21 +48,21 @@ type Request struct {
 	Required   [][]string       `json:"required"`   // The checks, each as its arguments.
 }
 
-// Check is what one check did.
-type Check struct {
+// RevisionCheck is what one check did.
+type RevisionCheck struct {
 	Argv   []string `json:"argv"`
 	Commit string   `json:"commit"`
 	Passed bool     `json:"passed"`
 }
 
-// Link is one commit and its only parent.
-type Link struct {
+// RevisionLink is one commit and its only parent.
+type RevisionLink struct {
 	SHA    string `json:"sha"`
 	Parent string `json:"parent"`
 }
 
-// Result is what the host's revision came to.
-type Result struct {
+// RevisionResult is what the host's revision came to.
+type RevisionResult struct {
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason"`
 	// Candidate is the local commit, which is not the head of the pull request.
@@ -69,8 +70,8 @@ type Result struct {
 	Candidate string `json:"candidate"`
 	// Line is the commits from the parent to the candidate, oldest first: the
 	// evidence that the candidate descends from the parent.
-	Line    []Link                 `json:"line"`
-	Checks  []Check                `json:"checks"`
+	Line    []RevisionLink         `json:"line"`
+	Checks  []RevisionCheck        `json:"checks"`
 	Verdict *reviewverdict.Verdict `json:"verdict"`
 }
 
@@ -84,31 +85,31 @@ type Publication struct {
 // RemoteHead is where the remote has the pull request.
 type RemoteHead = github.RemoteHead
 
-// Host does what the workflow cannot: it has no code for models, git or GitHub.
-type Host interface {
+// RevisionHost does what the workflow cannot: it has no code for models, git or GitHub.
+type RevisionHost interface {
 	// Revise runs the coder, the checks and the review. An error means that what
 	// it did is unknown; a failure that is known is a Result.
-	Revise(context.Context, Request) (Result, error)
+	Revise(context.Context, RevisionRequest) (RevisionResult, error)
 	// Recorded returns the result of a revision that was started, if the host
 	// recorded one.
-	Recorded(context.Context, Request) (Result, bool, error)
+	Recorded(context.Context, RevisionRequest) (RevisionResult, bool, error)
 	// Head reads where the pull request is. It fails unless it is still the same
 	// open pull request of the request's branch.
-	Head(context.Context, Request) (RemoteHead, error)
+	Head(context.Context, RevisionRequest) (RemoteHead, error)
 	// Push moves the branch from the update's Old to its New, only if it is at
 	// Old. It returns nil only if this call moved it.
-	Push(context.Context, Request, Publication) error
+	Push(context.Context, RevisionRequest, Publication) error
 }
 
-var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var revisionFullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-func (r Request) validate() error {
+func (r RevisionRequest) validate() error {
 	switch {
 	case r.Number <= 0 || r.RunID == "" || r.Digest == "" || r.Branch == "" || r.Worktree == "":
 		return errors.New("sdlc: an incomplete revision request")
 	case r.PlanDigest == "" || r.Approver == "":
 		return errors.New("sdlc: a revision needs the approval of its plan")
-	case !fullSHA.MatchString(r.Parent):
+	case !revisionFullSHA.MatchString(r.Parent):
 		return errors.New("sdlc: the parent is not a full commit SHA")
 	case len(r.Comments) == 0:
 		return errors.New("sdlc: a revision needs a comment")
@@ -122,18 +123,18 @@ func (r Request) validate() error {
 // outcome, a new commit that descends from the parent, every required check
 // passed on exactly that commit and an approving verdict about exactly that
 // commit.
-func accept(r Request, res Result) error {
+func accept(r RevisionRequest, res RevisionResult) error {
 	switch {
-	case res.Outcome != OutcomeApproved:
+	case res.Outcome != RevisionOutcomeApproved:
 		return fmt.Errorf("the revision ended as %q: %s", res.Outcome, res.Reason)
-	case !fullSHA.MatchString(res.Candidate) || res.Candidate == r.Parent:
+	case !revisionFullSHA.MatchString(res.Candidate) || res.Candidate == r.Parent:
 		return fmt.Errorf("the candidate %q is not a new commit", res.Candidate)
 	case len(res.Checks) != len(r.Required):
 		return fmt.Errorf("%d check(s) ran, but %d are required", len(res.Checks), len(r.Required))
 	}
 	prev := r.Parent
 	for _, c := range res.Line {
-		if c.Parent != prev || !fullSHA.MatchString(c.SHA) || c.SHA == r.Parent {
+		if c.Parent != prev || !revisionFullSHA.MatchString(c.SHA) || c.SHA == r.Parent {
 			return fmt.Errorf("the candidate %s is not shown to descend from the parent %s", res.Candidate, r.Parent)
 		}
 		prev = c.SHA
@@ -166,7 +167,7 @@ func accept(r Request, res Result) error {
 // approves fails unless p is an approval of publishing exactly the accepted
 // candidate of r. The digest is computed here, from what is published, so that
 // the approval of the revision, or of another publication, is none of it.
-func approves(r Request, res *Result, p Publication) error {
+func approves(r RevisionRequest, res *RevisionResult, p Publication) error {
 	u := p.Update
 	switch {
 	case res == nil:

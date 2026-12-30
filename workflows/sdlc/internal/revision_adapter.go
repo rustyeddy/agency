@@ -1,4 +1,4 @@
-package revise
+package internal
 
 import (
 	"context"
@@ -8,11 +8,10 @@ import (
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/github"
-	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
-func completion(event engine.EventType, payload any) (durable.Completion, error) {
-	return result.Completion(event, string(event), payload)
+func revisionCompletion(event engine.EventType, payload any) (durable.Completion, error) {
+	return newCompletion(event, string(event), payload)
 }
 
 var ambiguous = durable.Reconciliation{Outcome: durable.Ambiguous}
@@ -25,13 +24,13 @@ func done(c durable.Completion, err error) (durable.Reconciliation, error) {
 }
 
 // reviser runs the revision.
-type reviser struct{ host Host }
+type reviser struct{ host RevisionHost }
 
 var _ durable.Adapter = reviser{}
 
 // Execute has the host revise.
 func (a reviser) Execute(ctx context.Context, scheduled engine.ScheduledAction) (durable.Completion, error) {
-	var r Request
+	var r RevisionRequest
 	if err := json.Unmarshal(scheduled.Action.Data, &r); err != nil {
 		return durable.Completion{}, fmt.Errorf("decode revision action: %w", err)
 	}
@@ -49,13 +48,13 @@ func (a reviser) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 	if err != nil {
 		res.Outcome, res.Reason = outcomeStale, fmt.Sprintf("the pull request could not be read again after the revision: %v", err)
 	}
-	return completion(eventFinished, res)
+	return revisionCompletion(revisionEventFinished, res)
 }
 
 // revalidate reads the pull request again after a successful revision, which is
 // none if it is no longer at the parent.
-func (a reviser) revalidate(ctx context.Context, r Request, res Result) (Result, error) {
-	if res.Outcome != OutcomeApproved {
+func (a reviser) revalidate(ctx context.Context, r RevisionRequest, res RevisionResult) (RevisionResult, error) {
+	if res.Outcome != RevisionOutcomeApproved {
 		return res, nil
 	}
 	head, err := a.host.Head(ctx, r)
@@ -73,7 +72,7 @@ func (a reviser) revalidate(ctx context.Context, r Request, res Result) (Result,
 // Reconcile takes only what was recorded: a revision is never run again, as it
 // may have changed the worktree and called models.
 func (a reviser) Reconcile(ctx context.Context, scheduled engine.ScheduledAction) (durable.Reconciliation, error) {
-	var r Request
+	var r RevisionRequest
 	if err := json.Unmarshal(scheduled.Action.Data, &r); err != nil {
 		return ambiguous, fmt.Errorf("decode revision action: %w", err)
 	}
@@ -85,16 +84,16 @@ func (a reviser) Reconcile(ctx context.Context, scheduled engine.ScheduledAction
 	if res, err = a.revalidate(ctx, r, res); err != nil {
 		return ambiguous, err
 	}
-	return done(completion(eventFinished, res))
+	return done(revisionCompletion(revisionEventFinished, res))
 }
 
 // publisher publishes an accepted revision.
-type publisher struct{ host Host }
+type publisher struct{ host RevisionHost }
 
 var _ durable.Adapter = publisher{}
 
 func failedPublish(format string, args ...any) (durable.Completion, error) {
-	return completion(eventPublishFailed, publishFailed{Reason: fmt.Sprintf(format, args...)})
+	return revisionCompletion(eventPublishFailed, publishFailed{Reason: fmt.Sprintf(format, args...)})
 }
 
 // Execute pushes only if the pull request is at the expected head now, and
@@ -120,7 +119,7 @@ func (a publisher) Execute(ctx context.Context, scheduled engine.ScheduledAction
 	case applied.Failure != nil:
 		return failedPublish("%v", applied.Failure)
 	}
-	return completion(eventPublished, publishDone{Pushed: applied.Pushed})
+	return revisionCompletion(eventPublished, publishDone{Pushed: applied.Pushed})
 }
 
 // Reconcile reads the remote. It never pushes: an update that was not applied
@@ -136,7 +135,7 @@ func (a publisher) Reconcile(ctx context.Context, scheduled engine.ScheduledActi
 	}
 	switch head.Readback(p.Publication.Update.Old, p.Publication.Update.New) {
 	case github.ReadbackNew:
-		return done(completion(eventPublished, publishDone{}))
+		return done(revisionCompletion(eventPublished, publishDone{}))
 	case github.ReadbackOld:
 		return done(failedPublish("an earlier push was not applied"))
 	}

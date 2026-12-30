@@ -1,4 +1,4 @@
-package review
+package internal
 
 import (
 	"encoding/json"
@@ -6,12 +6,11 @@ import (
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/github"
-	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
-// version names the definition. Change it if the states, the saved data or the
+// reviewVersion names the definition. Change it if the states, the saved data or the
 // meaning of the events change.
-const version = "sdlc-review/1"
+const reviewVersion = "sdlc-review/1"
 
 // The states of a review.
 const (
@@ -21,13 +20,13 @@ const (
 )
 
 const (
-	eventObserved  engine.EventType = "pr.observed"
-	eventRequested engine.EventType = "review.requested"
-	eventCompleted engine.EventType = "review.completed"
-	eventStale     engine.EventType = "review.stale"
-	eventFailed    engine.EventType = "review.failed"
+	eventObserved        engine.EventType = "pr.observed"
+	reviewEventRequested engine.EventType = "review.requested"
+	eventCompleted       engine.EventType = "review.completed"
+	eventStale           engine.EventType = "review.stale"
+	eventFailed          engine.EventType = "review.failed"
 
-	actionReview = "sdlc.review"
+	reviewActionReview = "sdlc.review"
 )
 
 // attempt is one request for a review and the evidence pinned for it. It is the
@@ -61,9 +60,9 @@ type outcome struct {
 	Reason    string       `json:"reason,omitempty"`  // failed
 }
 
-// data is the saved data of an instance. Attempt, Verdict and Failure are those
+// reviewData is the saved data of an instance. Attempt, Verdict and Failure are those
 // of the latest request, and are cleared once the head changes or closes.
-type data struct {
+type reviewData struct {
 	PR      github.PullRequestID `json:"pr"`
 	Head    *github.Head         `json:"head,omitempty"` // as last observed
 	Attempt *attempt             `json:"attempt,omitempty"`
@@ -71,7 +70,7 @@ type data struct {
 	Failure string               `json:"failure,omitempty"`
 }
 
-func cloneData(d data) data {
+func reviewCloneData(d reviewData) reviewData {
 	if d.Head != nil {
 		h := *d.Head
 		d.Head = &h
@@ -94,35 +93,35 @@ func cloneData(d data) data {
 
 // moved reports whether observing h ends the current attempt: the pull request
 // is closed, or its head is another one than last observed.
-func moved(d data, h github.Head) bool {
+func moved(d reviewData, h github.Head) bool {
 	return h.State != github.StateOpen || d.Head == nil || d.Head.State != github.StateOpen || d.Head.SHA != h.SHA
 }
 
 // unchanged guards an observation that leaves the current attempt standing.
-func unchanged(d data, e engine.Event) bool {
-	h, err := result.Decode[github.Head](e)
+func unchanged(d reviewData, e engine.Event) bool {
+	h, err := decodeEvent[github.Head](e)
 	return err == nil && !moved(d, h)
 }
 
-func changed(d data, e engine.Event) bool { return !unchanged(d, e) }
+func changed(d reviewData, e engine.Event) bool { return !unchanged(d, e) }
 
-func requestsOpen(_ data, e engine.Event) bool {
-	a, err := result.Decode[attempt](e)
+func requestsOpen(_ reviewData, e engine.Event) bool {
+	a, err := decodeEvent[attempt](e)
 	return err == nil && a.Evidence.Head.State == github.StateOpen
 }
 
-func requestsClosed(d data, e engine.Event) bool { return !requestsOpen(d, e) }
+func requestsClosed(d reviewData, e engine.Event) bool { return !requestsOpen(d, e) }
 
 // current guards a result: one of another attempt is late, and ignored.
-func current(d data, e engine.Event) bool {
-	o, err := result.Decode[outcome](e)
+func current(d reviewData, e engine.Event) bool {
+	o, err := decodeEvent[outcome](e)
 	return err == nil && d.Attempt != nil && o.RequestID == d.Attempt.RequestID && o.SHA == d.Attempt.Evidence.Head.SHA
 }
 
-func reset(d *data) { d.Attempt, d.Verdict, d.Failure = nil, nil, "" }
+func reset(d *reviewData) { d.Attempt, d.Verdict, d.Failure = nil, nil, "" }
 
-func observe(d *data, e engine.Event) ([]engine.Action, error) {
-	h, err := result.Decode[github.Head](e)
+func observe(d *reviewData, e engine.Event) ([]engine.Action, error) {
+	h, err := decodeEvent[github.Head](e)
 	if err != nil {
 		return nil, err
 	}
@@ -133,8 +132,8 @@ func observe(d *data, e engine.Event) ([]engine.Action, error) {
 	return nil, nil
 }
 
-func request(d *data, e engine.Event) ([]engine.Action, error) {
-	a, err := result.Decode[attempt](e)
+func reviewRequest(d *reviewData, e engine.Event) ([]engine.Action, error) {
+	a, err := decodeEvent[attempt](e)
 	if err != nil {
 		return nil, err
 	}
@@ -145,11 +144,11 @@ func request(d *data, e engine.Event) ([]engine.Action, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []engine.Action{{Type: actionReview, Data: encoded}}, nil
+	return []engine.Action{{Type: reviewActionReview, Data: encoded}}, nil
 }
 
-func requestClosed(d *data, e engine.Event) ([]engine.Action, error) {
-	a, err := result.Decode[attempt](e)
+func requestClosed(d *reviewData, e engine.Event) ([]engine.Action, error) {
+	a, err := decodeEvent[attempt](e)
 	if err != nil {
 		return nil, err
 	}
@@ -158,8 +157,8 @@ func requestClosed(d *data, e engine.Event) ([]engine.Action, error) {
 	return nil, nil
 }
 
-func completed(d *data, e engine.Event) ([]engine.Action, error) {
-	o, err := result.Decode[outcome](e)
+func completed(d *reviewData, e engine.Event) ([]engine.Action, error) {
+	o, err := decodeEvent[outcome](e)
 	if err != nil {
 		return nil, err
 	}
@@ -167,8 +166,8 @@ func completed(d *data, e engine.Event) ([]engine.Action, error) {
 	return nil, nil
 }
 
-func stale(d *data, e engine.Event) ([]engine.Action, error) {
-	o, err := result.Decode[outcome](e)
+func stale(d *reviewData, e engine.Event) ([]engine.Action, error) {
+	o, err := decodeEvent[outcome](e)
 	if err != nil {
 		return nil, err
 	}
@@ -177,8 +176,8 @@ func stale(d *data, e engine.Event) ([]engine.Action, error) {
 	return nil, nil
 }
 
-func failed(d *data, e engine.Event) ([]engine.Action, error) {
-	o, err := result.Decode[outcome](e)
+func failed(d *reviewData, e engine.Event) ([]engine.Action, error) {
+	o, err := decodeEvent[outcome](e)
 	if err != nil {
 		return nil, err
 	}
@@ -186,24 +185,24 @@ func failed(d *data, e engine.Event) ([]engine.Action, error) {
 	return nil, nil
 }
 
-func definition() (*engine.Definition[data], error) {
-	var rows []engine.Transition[data]
+func reviewDefinition() (*engine.Definition[reviewData], error) {
+	var rows []engine.Transition[reviewData]
 	for _, from := range []engine.State{AwaitingReview, Reviewing, Reviewed} {
 		// An explicit request supersedes whatever came before it.
 		rows = append(rows,
-			engine.Transition[data]{From: from, Event: eventRequested, Guard: requestsOpen, To: Reviewing, Callback: request},
-			engine.Transition[data]{From: from, Event: eventRequested, Guard: requestsClosed, To: AwaitingReview, Callback: requestClosed},
+			engine.Transition[reviewData]{From: from, Event: reviewEventRequested, Guard: requestsOpen, To: Reviewing, Callback: reviewRequest},
+			engine.Transition[reviewData]{From: from, Event: reviewEventRequested, Guard: requestsClosed, To: AwaitingReview, Callback: requestClosed},
 		)
 	}
 	rows = append(rows,
-		engine.Transition[data]{From: AwaitingReview, Event: eventObserved, To: AwaitingReview, Callback: observe},
-		engine.Transition[data]{From: Reviewing, Event: eventObserved, Guard: unchanged, To: Reviewing, Callback: observe},
-		engine.Transition[data]{From: Reviewing, Event: eventObserved, Guard: changed, To: AwaitingReview, Callback: observe},
-		engine.Transition[data]{From: Reviewed, Event: eventObserved, Guard: unchanged, To: Reviewed, Callback: observe},
-		engine.Transition[data]{From: Reviewed, Event: eventObserved, Guard: changed, To: AwaitingReview, Callback: observe},
-		engine.Transition[data]{From: Reviewing, Event: eventCompleted, Guard: current, To: Reviewed, Callback: completed},
-		engine.Transition[data]{From: Reviewing, Event: eventStale, Guard: current, To: AwaitingReview, Callback: stale},
-		engine.Transition[data]{From: Reviewing, Event: eventFailed, Guard: current, To: AwaitingReview, Callback: failed},
+		engine.Transition[reviewData]{From: AwaitingReview, Event: eventObserved, To: AwaitingReview, Callback: observe},
+		engine.Transition[reviewData]{From: Reviewing, Event: eventObserved, Guard: unchanged, To: Reviewing, Callback: observe},
+		engine.Transition[reviewData]{From: Reviewing, Event: eventObserved, Guard: changed, To: AwaitingReview, Callback: observe},
+		engine.Transition[reviewData]{From: Reviewed, Event: eventObserved, Guard: unchanged, To: Reviewed, Callback: observe},
+		engine.Transition[reviewData]{From: Reviewed, Event: eventObserved, Guard: changed, To: AwaitingReview, Callback: observe},
+		engine.Transition[reviewData]{From: Reviewing, Event: eventCompleted, Guard: current, To: Reviewed, Callback: completed},
+		engine.Transition[reviewData]{From: Reviewing, Event: eventStale, Guard: current, To: AwaitingReview, Callback: stale},
+		engine.Transition[reviewData]{From: Reviewing, Event: eventFailed, Guard: current, To: AwaitingReview, Callback: failed},
 	)
-	return engine.NewDefinition(cloneData, rows)
+	return engine.NewDefinition(reviewCloneData, rows)
 }

@@ -1,6 +1,6 @@
 //go:build unix
 
-package publication
+package internal
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"github.com/rustyeddy/agency/engine/durable"
 )
 
-var pins = PullPins{Digest: "d", RunID: "run", Repo: "acme/tiny", BaseBranch: "main", Base: "b",
+var topicTestPins = PullPins{Digest: "d", RunID: "run", Repo: "acme/tiny", BaseBranch: "main", Base: "b",
 	Branch: "agency/x", Commit: "c", Title: "t", Body: "body", Issue: 7}
 
 // pulls is a fake GitHub: open is the number of the matching pull request there,
@@ -71,9 +71,9 @@ func (p *pulls) Register(_ context.Context, _ PullPins, number int) error {
 	return nil
 }
 
-func openPulls(t *testing.T, store *durable.Store, h PullHost) *PullWorkflow {
+func openPulls(t *testing.T, store *durable.Store, h PullHost) *Pull {
 	t.Helper()
-	w, err := OpenPull(PullConfig{Store: store, Instance: "pr-1", Pins: pins, Host: h})
+	w, err := OpenPull(PullConfig{Store: store, Instance: "pr-1", Pins: topicTestPins, Host: h})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,13 +90,13 @@ func publishPulls(t *testing.T, store *durable.Store, h PullHost) (PullOutcome, 
 }
 
 func TestPull(t *testing.T) {
-	store, h := newStore(t), &pulls{reply: 3, lands: 3}
+	store, h := topicTestNewStore(t), &pulls{reply: 3, lands: 3}
 	w := openPulls(t, store, h)
 	out, err := w.Publish(t.Context())
-	if err != nil || out != (PullOutcome{State: Recorded, Number: 3, Opened: true}) {
+	if err != nil || out != (PullOutcome{State: PullRecorded, Number: 3, Opened: true}) {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	want := PullOutcome{State: Recorded, Number: 3}
+	want := PullOutcome{State: PullRecorded, Number: 3}
 	if out, err = w.Publish(t.Context()); err != nil || out != want {
 		t.Fatalf("again: %+v, %v", out, err)
 	}
@@ -110,10 +110,10 @@ func TestPull(t *testing.T) {
 }
 
 func TestPullExisting(t *testing.T) {
-	store, h := newStore(t), &pulls{open: 5}
+	store, h := topicTestNewStore(t), &pulls{open: 5}
 	for range 2 {
 		out, err := publishPulls(t, store, h)
-		if err != nil || out != (PullOutcome{State: Existing, Number: 5}) {
+		if err != nil || out != (PullOutcome{State: PullExisting, Number: 5}) {
 			t.Fatalf("%+v, %v", out, err)
 		}
 	}
@@ -128,9 +128,9 @@ func TestPullRefused(t *testing.T) {
 		"find":      {find: errors.New("no")},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store := newStore(t)
+			store := topicTestNewStore(t)
 			out, err := publishPulls(t, store, h)
-			if err != nil || out.State != Approved || out.Refused != "no" || h.creates != 0 {
+			if err != nil || out.State != PublicationApproved || out.Refused != "no" || h.creates != 0 {
 				t.Fatalf("%+v, %v, %d creates", out, err, h.creates)
 			}
 			*h = pulls{reply: 3}
@@ -143,7 +143,7 @@ func TestPullRefused(t *testing.T) {
 
 // A saved create that did not begin is carried out once.
 func TestPullReopenPending(t *testing.T) {
-	store, h := newStore(t), &pulls{reply: 3}
+	store, h := topicTestNewStore(t), &pulls{reply: 3}
 	w := openPulls(t, store, h)
 	err := w.runner.Submit(t.Context(), engine.Event{ID: "1", Type: eventPull, Source: "host", Target: "pr-1", Data: []byte("{}")})
 	if err != nil {
@@ -174,7 +174,7 @@ func TestPullStartedCreate(t *testing.T) {
 		"no number":     {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store, h := newStore(t), &first
+			store, h := topicTestNewStore(t), &first
 			func() {
 				defer func() { _ = recover() }()
 				_, err := publishPulls(t, store, h)
@@ -193,11 +193,11 @@ func TestPullStartedCreate(t *testing.T) {
 			// It appears after all, or the operator opens it.
 			h.open = 3
 			out, err := publishPulls(t, store, h)
-			if err != nil || out != (PullOutcome{State: Existing, Number: 3, Found: true}) {
+			if err != nil || out != (PullOutcome{State: PullExisting, Number: 3, Found: true}) {
 				t.Fatalf("%+v, %v", out, err)
 			}
 			out, err = publishPulls(t, store, h)
-			if err != nil || out != (PullOutcome{State: Existing, Number: 3}) || h.creates != 1 || len(h.reads) != 0 {
+			if err != nil || out != (PullOutcome{State: PullExisting, Number: 3}) || h.creates != 1 || len(h.reads) != 0 {
 				t.Errorf("%+v, %v, %d creates, reads %v", out, err, h.creates, h.reads)
 			}
 		})
@@ -210,8 +210,8 @@ func TestPullUnusableReplyWithAMatch(t *testing.T) {
 		"no number": {lands: 3},
 	} {
 		t.Run(name, func(t *testing.T) {
-			out, err := publishPulls(t, newStore(t), h)
-			if err != nil || out != (PullOutcome{State: Existing, Number: 3, Found: true}) || h.creates != 1 || len(h.reads) != 0 {
+			out, err := publishPulls(t, topicTestNewStore(t), h)
+			if err != nil || out != (PullOutcome{State: PullExisting, Number: 3, Found: true}) || h.creates != 1 || len(h.reads) != 0 {
 				t.Errorf("%+v, %v, %d creates, reads %v", out, err, h.creates, h.reads)
 			}
 		})
@@ -222,7 +222,7 @@ func TestPullCancelledCreate(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	h := &pulls{create: errors.New("killed"), cancel: cancel}
-	_, err := openPulls(t, newStore(t), h).Publish(ctx)
+	_, err := openPulls(t, topicTestNewStore(t), h).Publish(ctx)
 	if !errors.Is(err, errUncertain) || !errors.Is(err, context.Canceled) {
 		t.Errorf("%v", err)
 	}
@@ -230,7 +230,7 @@ func TestPullCancelledCreate(t *testing.T) {
 
 // The number is saved before the readback, which is retried from it.
 func TestPullReadbackFails(t *testing.T) {
-	store, h := newStore(t), &pulls{reply: 3, lands: 3, register: errors.New("no answer")}
+	store, h := topicTestNewStore(t), &pulls{reply: 3, lands: 3, register: errors.New("no answer")}
 	for range 2 {
 		if _, err := publishPulls(t, store, h); !errors.Is(err, h.register) {
 			t.Fatal(err)
@@ -238,7 +238,7 @@ func TestPullReadbackFails(t *testing.T) {
 	}
 	h.register, h.open = nil, 0
 	out, err := publishPulls(t, store, h)
-	if err != nil || out != (PullOutcome{State: Recorded, Number: 3, Opened: true}) {
+	if err != nil || out != (PullOutcome{State: PullRecorded, Number: 3, Opened: true}) {
 		t.Fatalf("%+v, %v", out, err)
 	}
 	if h.creates != 1 || !slices.Equal(h.reads, []int{3, 3, 3}) {
@@ -247,22 +247,22 @@ func TestPullReadbackFails(t *testing.T) {
 }
 
 func TestPullCrashAfterTheRecord(t *testing.T) {
-	store, h := newStore(t), &pulls{reply: 3, recordThenFail: true}
+	store, h := topicTestNewStore(t), &pulls{reply: 3, recordThenFail: true}
 	if _, err := publishPulls(t, store, h); err == nil {
 		t.Fatal("no error")
 	}
 	out, err := publishPulls(t, store, h)
-	if err != nil || out.State != Recorded || h.creates != 1 || !slices.Equal(h.records, []int{3}) {
+	if err != nil || out.State != PullRecorded || h.creates != 1 || !slices.Equal(h.records, []int{3}) {
 		t.Errorf("%+v, %v, %d creates, records %v", out, err, h.creates, h.records)
 	}
 }
 
 // Of overlapping calls, only one is credited with the one create.
 func TestPullOverlapping(t *testing.T) {
-	store := newStore(t)
+	store := topicTestNewStore(t)
 	h := &pulls{reply: 3, entered: make(chan struct{}), release: make(chan struct{})}
 	w := openPulls(t, store, h)
-	if second, err := OpenPull(PullConfig{Store: store, Instance: "pr-1", Pins: pins, Host: h}); !errors.Is(err, durable.ErrLocked) {
+	if second, err := OpenPull(PullConfig{Store: store, Instance: "pr-1", Pins: topicTestPins, Host: h}); !errors.Is(err, durable.ErrLocked) {
 		if err == nil {
 			second.Close()
 		}
@@ -271,7 +271,7 @@ func TestPullOverlapping(t *testing.T) {
 	opened := make(chan bool)
 	publish := func() {
 		out, err := w.Publish(t.Context())
-		if err != nil || out.State != Recorded {
+		if err != nil || out.State != PullRecorded {
 			t.Errorf("%+v, %v", out, err)
 		}
 		opened <- out.Opened
@@ -288,7 +288,7 @@ func TestPullOverlapping(t *testing.T) {
 }
 
 func TestPullOtherPins(t *testing.T) {
-	store, h := newStore(t), &pulls{}
+	store, h := topicTestNewStore(t), &pulls{}
 	openPulls(t, store, h).Close()
 	for name, change := range map[string]func(*PullPins){
 		"digest": func(p *PullPins) { p.Digest = "e" },
@@ -302,7 +302,7 @@ func TestPullOtherPins(t *testing.T) {
 		"body":   func(p *PullPins) { p.Body = "other" },
 		"issue":  func(p *PullPins) { p.Issue = 8 },
 	} {
-		other := pins
+		other := topicTestPins
 		change(&other)
 		if w, err := OpenPull(PullConfig{Store: store, Instance: "pr-1", Pins: other, Host: h}); err == nil {
 			w.Close()

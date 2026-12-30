@@ -1,4 +1,4 @@
-package publication
+package internal
 
 // The durable opening of the draft pull request of a published topic branch.
 
@@ -12,7 +12,6 @@ import (
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
-	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
 // pullVersion names the definition. Change it if the states, the saved data or
@@ -21,10 +20,10 @@ const pullVersion = "sdlc-pull/1"
 
 // The states of a pull request, besides Approved.
 const (
-	Creating  engine.State = "creating"  // The request to open it may be sent.
-	Verifying engine.State = "verifying" // It was opened, and is to be read back.
-	Recorded  engine.State = "recorded"  // It was opened, read back and recorded.
-	Existing  engine.State = "existing"  // One was there; it is not recorded.
+	PullCreating  engine.State = "creating"  // The request to open it may be sent.
+	PullVerifying engine.State = "verifying" // It was opened, and is to be read back.
+	PullRecorded  engine.State = "recorded"  // It was opened, read back and recorded.
+	PullExisting  engine.State = "existing"  // One was there; it is not recorded.
 )
 
 const (
@@ -34,8 +33,8 @@ const (
 	eventNotCreated engine.EventType = "pull.refused"
 	eventRegistered engine.EventType = "pull.registered"
 
-	actionCreate = "sdlc.create-pull"
-	actionVerify = "sdlc.verify-pull"
+	topicActionCreate = "sdlc.create-pull"
+	actionVerify      = "sdlc.verify-pull"
 )
 
 // errUncertain is of a request to open a pull request whose effect is unknown.
@@ -134,14 +133,14 @@ func (a creator) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 		number, err = a.host.Find(ctx, p)
 	}
 	if err != nil {
-		return completion(eventNotCreated, refused{Reason: err.Error()})
+		return publicationCompletion(eventNotCreated, publicationRefused{Reason: err.Error()})
 	}
 	if number > 0 {
-		return completion(eventExisting, existing{Number: number})
+		return publicationCompletion(eventExisting, existing{Number: number})
 	}
 	number, createErr := a.host.Create(ctx, p)
 	if createErr == nil && number > 0 {
-		return completion(eventCreated, created{Number: number})
+		return publicationCompletion(eventCreated, created{Number: number})
 	}
 	if createErr == nil {
 		createErr = errors.New("sdlc: the reply gave no pull request number")
@@ -150,7 +149,7 @@ func (a creator) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 	// for the one this request opened.
 	found, findErr := a.host.Find(ctx, p)
 	if findErr == nil && found > 0 {
-		return completion(eventExisting, existing{Number: found, AfterPost: true})
+		return publicationCompletion(eventExisting, existing{Number: found, AfterPost: true})
 	}
 	return durable.Completion{}, errors.Join(errUncertain, createErr, findErr)
 }
@@ -170,7 +169,7 @@ func (a creator) Reconcile(ctx context.Context, scheduled engine.ScheduledAction
 	if err != nil {
 		return ambiguous, errors.Join(errUncertain, err)
 	}
-	c, err := completion(eventExisting, existing{Number: number, AfterPost: true})
+	c, err := publicationCompletion(eventExisting, existing{Number: number, AfterPost: true})
 	if err != nil {
 		return ambiguous, err
 	}
@@ -190,7 +189,7 @@ func (a verifier) Execute(ctx context.Context, scheduled engine.ScheduledAction)
 	if err := a.host.Register(ctx, v.Pins, v.Number); err != nil {
 		return durable.Completion{}, err
 	}
-	return completion(eventRegistered, registered{})
+	return publicationCompletion(eventRegistered, registered{})
 }
 
 // Reconcile has Execute run again: Register only reads the remote and makes an
@@ -201,22 +200,22 @@ func (a verifier) Reconcile(context.Context, engine.ScheduledAction) (durable.Re
 
 func pullDefinition() (*engine.Definition[pullData], error) {
 	found := func(d *pullData, e engine.Event) ([]engine.Action, error) {
-		v, err := result.Decode[existing](e)
+		v, err := decodeEvent[existing](e)
 		d.Number, d.AfterPost = v.Number, v.AfterPost
 		return nil, err
 	}
 	return engine.NewDefinition(func(d pullData) pullData { return d }, []engine.Transition[pullData]{
-		{From: Approved, Event: eventPull, To: Creating, Callback: func(d *pullData, _ engine.Event) ([]engine.Action, error) {
+		{From: PublicationApproved, Event: eventPull, To: PullCreating, Callback: func(d *pullData, _ engine.Event) ([]engine.Action, error) {
 			d.Failure = ""
 			encoded, err := json.Marshal(d.Pins)
 			if err != nil {
 				return nil, err
 			}
-			return []engine.Action{{Type: actionCreate, Data: encoded}}, nil
+			return []engine.Action{{Type: topicActionCreate, Data: encoded}}, nil
 		}},
 		// The number is saved with this transition, before the readback can start.
-		{From: Creating, Event: eventCreated, To: Verifying, Callback: func(d *pullData, e engine.Event) ([]engine.Action, error) {
-			v, err := result.Decode[created](e)
+		{From: PullCreating, Event: eventCreated, To: PullVerifying, Callback: func(d *pullData, e engine.Event) ([]engine.Action, error) {
+			v, err := decodeEvent[created](e)
 			if err != nil {
 				return nil, err
 			}
@@ -227,13 +226,13 @@ func pullDefinition() (*engine.Definition[pullData], error) {
 			}
 			return []engine.Action{{Type: actionVerify, Data: encoded}}, nil
 		}},
-		{From: Creating, Event: eventExisting, To: Existing, Callback: found},
-		{From: Creating, Event: eventNotCreated, To: Approved, Callback: func(d *pullData, e engine.Event) ([]engine.Action, error) {
-			f, err := result.Decode[refused](e)
+		{From: PullCreating, Event: eventExisting, To: PullExisting, Callback: found},
+		{From: PullCreating, Event: eventNotCreated, To: PublicationApproved, Callback: func(d *pullData, e engine.Event) ([]engine.Action, error) {
+			f, err := decodeEvent[publicationRefused](e)
 			d.Failure = f.Reason
 			return nil, err
 		}},
-		{From: Verifying, Event: eventRegistered, To: Recorded, Callback: func(*pullData, engine.Event) ([]engine.Action, error) {
+		{From: PullVerifying, Event: eventRegistered, To: PullRecorded, Callback: func(*pullData, engine.Event) ([]engine.Action, error) {
 			return nil, nil
 		}},
 	})
@@ -270,9 +269,9 @@ type PullOutcome struct {
 	Found bool
 }
 
-// PullWorkflow is one open pull request publication. While it is open, no other
+// Pull is one open pull request publication. While it is open, no other
 // can open it.
-type PullWorkflow struct {
+type Pull struct {
 	runner   *durable.Runner[pullData]
 	instance string
 	clock    engine.Clock
@@ -283,7 +282,7 @@ type PullWorkflow struct {
 
 // OpenPull opens the publication, saving the pins if the store has none. It
 // calls no host.
-func OpenPull(cfg PullConfig) (*PullWorkflow, error) {
+func OpenPull(cfg PullConfig) (*Pull, error) {
 	if cfg.Host == nil {
 		return nil, errors.New("sdlc: nil host")
 	}
@@ -302,11 +301,11 @@ func OpenPull(cfg PullConfig) (*PullWorkflow, error) {
 		Instance:   cfg.Instance,
 		Version:    pullVersion,
 		Definition: def,
-		Initial:    Approved,
+		Initial:    PublicationApproved,
 		Data:       pullData{Pins: cfg.Pins},
 		Adapters: map[string]durable.Adapter{
-			actionCreate: creator{host: cfg.Host},
-			actionVerify: verifier{host: cfg.Host},
+			topicActionCreate: creator{host: cfg.Host},
+			actionVerify:      verifier{host: cfg.Host},
 		},
 		Clock: cfg.Clock,
 	})
@@ -320,14 +319,14 @@ func OpenPull(cfg PullConfig) (*PullWorkflow, error) {
 	if err != nil {
 		return nil, errors.Join(err, runner.Close())
 	}
-	return &PullWorkflow{runner: runner, instance: cfg.Instance, clock: cfg.Clock}, nil
+	return &Pull{runner: runner, instance: cfg.Instance, clock: cfg.Clock}, nil
 }
 
 // Publish takes the publication to Recorded or Existing, or back to Approved if
 // it was refused before anything was sent. A saved request that did not begin is
 // carried out, and one that did is only looked for. An error means that the
 // outcome is not verified. Overlapping calls run one at a time.
-func (w *PullWorkflow) Publish(ctx context.Context) (PullOutcome, error) {
+func (w *Pull) Publish(ctx context.Context) (PullOutcome, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	// Saved events first, up to an unfinished action.
@@ -341,7 +340,7 @@ func (w *PullWorkflow) Publish(ctx context.Context) (PullOutcome, error) {
 		}
 	}
 	before := w.runner.Status()
-	if before.State == Approved && len(before.Actions) == 0 {
+	if before.State == PublicationApproved && len(before.Actions) == 0 {
 		err := w.runner.Submit(ctx, engine.Event{ID: "pull:" + rand.Text(), Type: eventPull, Source: "host",
 			Target: w.instance, Timestamp: w.clock.Now(), Data: []byte("{}")})
 		if err != nil {
@@ -359,19 +358,19 @@ func (w *PullWorkflow) Publish(ctx context.Context) (PullOutcome, error) {
 	}
 	after := w.runner.Status()
 	out := PullOutcome{State: after.State, Number: after.Data.Number, Refused: after.Data.Failure}
-	out.Opened = before.State != Recorded && after.State == Recorded
-	out.Found = before.State != Existing && after.State == Existing && after.Data.AfterPost
+	out.Opened = before.State != PullRecorded && after.State == PullRecorded
+	out.Found = before.State != PullExisting && after.State == PullExisting && after.Data.AfterPost
 	return out, nil
 }
 
 // stopped is the error of a step that failed. A cancelled step gives only the
 // context's error, so an unfinished create is said to be uncertain here.
-func (w *PullWorkflow) stopped(ctx context.Context, err error) error {
+func (w *Pull) stopped(ctx context.Context, err error) error {
 	if ctx.Err() == nil {
 		return err
 	}
 	for _, a := range w.runner.Status().Actions {
-		if a.Started && a.Action.Type == actionCreate {
+		if a.Started && a.Action.Type == topicActionCreate {
 			return errors.Join(errUncertain, err)
 		}
 	}
@@ -379,4 +378,4 @@ func (w *PullWorkflow) stopped(ctx context.Context, err error) error {
 }
 
 // Close waits for a step in progress and releases the instance.
-func (w *PullWorkflow) Close() error { return w.runner.Close() }
+func (w *Pull) Close() error { return w.runner.Close() }

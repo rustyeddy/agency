@@ -1,4 +1,4 @@
-package review
+package internal
 
 import (
 	"context"
@@ -14,8 +14,8 @@ import (
 	"github.com/rustyeddy/agency/github"
 )
 
-// Config describes the review of one pull request.
-type Config struct {
+// ReviewConfig describes the review of one pull request.
+type ReviewConfig struct {
 	Store *durable.Store
 
 	// Instance identifies the review in the store. It is used for one pull
@@ -31,8 +31,8 @@ type Config struct {
 	Clock engine.Clock
 }
 
-// Status describes a review as far as it has been driven.
-type Status struct {
+// ReviewStatus describes a review as far as it has been driven.
+type ReviewStatus struct {
 	State engine.State // AwaitingReview, Reviewing or Reviewed.
 	PR    github.PullRequestID
 
@@ -57,10 +57,10 @@ type Status struct {
 	Err error
 }
 
-// Workflow is the open review of one pull request. Its methods are safe for
+// ReviewWorkflow is the open review of one pull request. Its methods are safe for
 // concurrent use.
-type Workflow struct {
-	runner   *durable.Runner[data]
+type ReviewWorkflow struct {
+	runner   *durable.Runner[reviewData]
 	instance string
 	pr       github.PullRequestID
 	reader   Reader
@@ -97,9 +97,9 @@ func (o *observations) release() {
 	}
 }
 
-// Open opens the review, creating it if the store has none. It calls neither
+// OpenReview opens the review, creating it if the store has none. It calls neither
 // the reader nor the reviewer. It refuses an instance of another pull request.
-func Open(cfg Config) (*Workflow, error) {
+func OpenReview(cfg ReviewConfig) (*ReviewWorkflow, error) {
 	switch {
 	case cfg.Reader == nil:
 		return nil, errors.New("sdlc: nil reader")
@@ -112,19 +112,19 @@ func Open(cfg Config) (*Workflow, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = engine.SystemClock{}
 	}
-	def, err := definition()
+	def, err := reviewDefinition()
 	if err != nil {
 		return nil, err
 	}
 	observing := &observations{}
-	runner, err := durable.Open(durable.Config[data]{
+	runner, err := durable.Open(durable.Config[reviewData]{
 		Store:      cfg.Store,
 		Instance:   cfg.Instance,
-		Version:    version,
+		Version:    reviewVersion,
 		Definition: def,
 		Initial:    AwaitingReview,
-		Data:       data{PR: cfg.PR},
-		Adapters:   map[string]durable.Adapter{actionReview: adapter{reader: cfg.Reader, reviewer: cfg.Reviewer, observing: observing}},
+		Data:       reviewData{PR: cfg.PR},
+		Adapters:   map[string]durable.Adapter{reviewActionReview: reviewAdapter{reader: cfg.Reader, reviewer: cfg.Reviewer, observing: observing}},
 		Clock:      cfg.Clock,
 	})
 	if err != nil {
@@ -143,12 +143,12 @@ func Open(cfg Config) (*Workflow, error) {
 		return nil, errors.Join(err, runner.Close())
 	}
 	// The saved spelling is used, so that observations compare equal.
-	return &Workflow{runner: runner, instance: cfg.Instance, pr: status.Data.PR, reader: cfg.Reader, clock: cfg.Clock, observing: observing}, nil
+	return &ReviewWorkflow{runner: runner, instance: cfg.Instance, pr: status.Data.PR, reader: cfg.Reader, clock: cfg.Clock, observing: observing}, nil
 }
 
 // Refresh reads the pull request and submits what it found. It takes effect
-// when [Workflow.Step] reaches it, and schedules no review.
-func (w *Workflow) Refresh(ctx context.Context) error {
+// when [ReviewWorkflow.Step] reaches it, and schedules no review.
+func (w *ReviewWorkflow) Refresh(ctx context.Context) error {
 	w.observing.Lock()
 	defer w.observing.Unlock()
 	evidence, err := w.read(ctx)
@@ -162,7 +162,7 @@ func (w *Workflow) Refresh(ctx context.Context) error {
 // as it is now. The host gives each new request its own ID; submitting an ID
 // again, for example after an error, schedules no second review. If the pull
 // request is closed, no review is scheduled.
-func (w *Workflow) RequestReview(ctx context.Context, id string) error {
+func (w *ReviewWorkflow) RequestReview(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("sdlc: empty request ID")
 	}
@@ -172,7 +172,7 @@ func (w *Workflow) RequestReview(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return w.submit(ctx, "request:"+id, eventRequested, attempt{RequestID: id, Evidence: evidence})
+	return w.submit(ctx, "request:"+id, reviewEventRequested, attempt{RequestID: id, Evidence: evidence})
 }
 
 // RequestCandidateReview submits a request to review candidate, a commit that is
@@ -180,11 +180,11 @@ func (w *Workflow) RequestReview(ctx context.Context, id string) error {
 // request and refuses unless it is open at parent. The head is checked again
 // just before and after the reviewer, and the verdict must be about candidate.
 // payload is saved with the request and given to the reviewer.
-func (w *Workflow) RequestCandidateReview(ctx context.Context, id, parent, candidate string, payload []byte) error {
+func (w *ReviewWorkflow) RequestCandidateReview(ctx context.Context, id, parent, candidate string, payload []byte) error {
 	switch {
 	case id == "":
 		return errors.New("sdlc: empty request ID")
-	case !fullSHA.MatchString(parent) || !fullSHA.MatchString(candidate) || parent == candidate:
+	case !reviewFullSHA.MatchString(parent) || !reviewFullSHA.MatchString(candidate) || parent == candidate:
 		return errors.New("sdlc: a candidate review needs a full parent SHA and another full candidate SHA")
 	}
 	w.observing.Lock()
@@ -196,11 +196,11 @@ func (w *Workflow) RequestCandidateReview(ctx context.Context, id, parent, candi
 	if evidence.Head.State != github.StateOpen || evidence.Head.SHA != parent {
 		return fmt.Errorf("sdlc: pull request %s is %s at %s, not open at the parent %s", w.pr, evidence.Head.State, evidence.Head.SHA, parent)
 	}
-	return w.submit(ctx, "request:"+id, eventRequested, attempt{RequestID: id, Evidence: evidence, Candidate: candidate, Payload: payload})
+	return w.submit(ctx, "request:"+id, reviewEventRequested, attempt{RequestID: id, Evidence: evidence, Candidate: candidate, Payload: payload})
 }
 
 // read reads fresh evidence, unless the review is paused.
-func (w *Workflow) read(ctx context.Context) (github.Evidence, error) {
+func (w *ReviewWorkflow) read(ctx context.Context) (github.Evidence, error) {
 	if err := w.runner.Status().Err; err != nil {
 		return github.Evidence{}, err
 	}
@@ -211,7 +211,7 @@ func (w *Workflow) read(ctx context.Context) (github.Evidence, error) {
 	return evidence, checkHead(evidence.Head, w.pr)
 }
 
-func (w *Workflow) submit(ctx context.Context, id string, typ engine.EventType, payload any) error {
+func (w *ReviewWorkflow) submit(ctx context.Context, id string, typ engine.EventType, payload any) error {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("sdlc: encode %s: %w", typ, err)
@@ -227,7 +227,7 @@ func (w *Workflow) submit(ctx context.Context, id string, typ engine.EventType, 
 }
 
 // Step does at most one unit of work, as [durable.Runner.Step] does.
-func (w *Workflow) Step(ctx context.Context) (bool, error) {
+func (w *ReviewWorkflow) Step(ctx context.Context) (bool, error) {
 	w.stepping.Lock()
 	defer w.stepping.Unlock()
 	// Deferred, to run once the runner has accepted the adapter's result.
@@ -236,32 +236,32 @@ func (w *Workflow) Step(ctx context.Context) (bool, error) {
 }
 
 // Status returns a copy of the current status.
-func (w *Workflow) Status() Status {
+func (w *ReviewWorkflow) Status() ReviewStatus {
 	s := w.runner.Status()
-	status := statusOf(s.State, s.Data)
+	status := reviewStatusOf(s.State, s.Data)
 	status.PR, status.Err = w.pr, s.Err
 	return status
 }
 
-func statusOf(state engine.State, d data) Status {
-	status := Status{State: state, PR: d.PR, Head: d.Head, Verdict: d.Verdict, Failure: d.Failure}
+func reviewStatusOf(state engine.State, d reviewData) ReviewStatus {
+	status := ReviewStatus{State: state, PR: d.PR, Head: d.Head, Verdict: d.Verdict, Failure: d.Failure}
 	if a := d.Attempt; a != nil {
 		status.RequestID, status.Evidence, status.Candidate = a.RequestID, &a.Evidence, a.Candidate
 	}
 	return status
 }
 
-// Peek reads a saved review without opening it, and whether there is one.
-func Peek(dir, instance string) (Status, bool, error) {
-	saved, found, err := durable.Peek[data](dir, instance)
+// PeekReview reads a saved review without opening it, and whether there is one.
+func PeekReview(dir, instance string) (ReviewStatus, bool, error) {
+	saved, found, err := durable.Peek[reviewData](dir, instance)
 	if err != nil || !found {
-		return Status{}, false, err
+		return ReviewStatus{}, false, err
 	}
-	if saved.Version != version {
-		return Status{}, false, fmt.Errorf("sdlc: instance %q was saved as %q, and this build reads %q", instance, saved.Version, version)
+	if saved.Version != reviewVersion {
+		return ReviewStatus{}, false, fmt.Errorf("sdlc: instance %q was saved as %q, and this build reads %q", instance, saved.Version, reviewVersion)
 	}
-	return statusOf(saved.State, saved.Data), true, nil
+	return reviewStatusOf(saved.State, saved.Data), true, nil
 }
 
 // Close waits for a step in progress and releases the instance.
-func (w *Workflow) Close() error { return w.runner.Close() }
+func (w *ReviewWorkflow) Close() error { return w.runner.Close() }

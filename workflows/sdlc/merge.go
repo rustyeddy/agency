@@ -2,35 +2,37 @@ package sdlc
 
 // The merge of an approved pull request. The host does the work.
 
-import "github.com/rustyeddy/agency/workflows/sdlc/internal/merge"
+import "github.com/rustyeddy/agency/workflows/sdlc/internal"
 
 type (
 	// MergeConfig describes the merge of one run.
-	MergeConfig = merge.Config
+	MergeConfig = internal.MergeConfig
 	// Merge is the open merge of a run.
-	Merge = merge.Workflow
+	Merge = internal.Merge
 	// MergePins is the merge as the operator approved it.
-	MergePins = merge.Pins
+	MergePins = internal.MergePins
 	// MergeHost does the GitHub work of a merge.
-	MergeHost = merge.Host
+	MergeHost = internal.MergeHost
 	// MergePull is a pull request as the host read it.
-	MergePull = merge.Pull
+	MergePull = internal.MergePull
 	// MergeStatus is the saved merge of a run.
-	MergeStatus = merge.Status
+	MergeStatus = internal.MergeStatus
 )
 
 // The states of a merge.
 const (
-	MergeApproved = merge.Approved // Nothing is under way, and nothing was sent.
-	MergeReadying = merge.Readying
-	MergeMerging  = merge.Merging
-	MergeMerged   = merge.Merged   // Verified as approved.
-	MergeDiverged = merge.Diverged // Merged, but not as approved.
+	MergeApproved = internal.MergeApproved // Nothing is under way, and nothing was sent.
+	MergeReadying = internal.MergeReadying
+	MergeMerging  = internal.MergeMerging
+	MergeMerged   = internal.MergeMerged   // Verified as approved.
+	MergeDiverged = internal.MergeDiverged // Merged, but not as approved.
 )
 
 // OpenMerge opens the merge of a run. It calls no host.
-func OpenMerge(cfg MergeConfig) (*Merge, error) { return merge.Open(cfg) }
+func OpenMerge(cfg MergeConfig) (*Merge, error) { return internal.OpenMerge(cfg) }
 
 // PeekMerge reads a saved merge without opening it, and whether there is one. It
 // writes nothing.
-func PeekMerge(dir, instance string) (MergeStatus, bool, error) { return merge.Peek(dir, instance) }
+func PeekMerge(dir, instance string) (MergeStatus, bool, error) {
+	return internal.PeekMerge(dir, instance)
+}

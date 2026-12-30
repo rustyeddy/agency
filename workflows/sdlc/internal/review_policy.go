@@ -1,6 +1,7 @@
-// Package review is the durable, read-only review of a pull request: its state
+package internal
+
+// Review is the durable, read-only review of a pull request: its state
 // machine, the adapter that runs the reviewer and the rules for a verdict.
-package review
 
 import (
 	"context"
@@ -48,17 +49,17 @@ type Reader interface {
 	Evidence(context.Context, github.PullRequestID) (github.Evidence, error)
 }
 
-// check reports whether v is a usable verdict about commit.
-func check(v Verdict, commit string) error {
+// reviewCheck reports whether v is a usable verdict about commit.
+func reviewCheck(v Verdict, commit string) error {
 	return reviewverdict.Validate(v, commit)
 }
 
-// fullSHA matches what pins a commit exactly, as [github.Reader] requires.
-var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+// reviewFullSHA matches what pins a commit exactly, as [github.Reader] requires.
+var reviewFullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // checkHead reports whether a reply of a Reader is about pr and usable.
 func checkHead(h github.Head, pr github.PullRequestID) error {
-	if h.PR != pr || !fullSHA.MatchString(h.SHA) || (h.State != github.StateOpen && h.State != github.StateClosed) {
+	if h.PR != pr || !reviewFullSHA.MatchString(h.SHA) || (h.State != github.StateOpen && h.State != github.StateClosed) {
 		return fmt.Errorf("the reader returned an unusable head for %s", pr)
 	}
 	return nil

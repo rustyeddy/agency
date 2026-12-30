@@ -1,4 +1,4 @@
-package admission
+package internal
 
 import (
 	"context"
@@ -15,32 +15,32 @@ import (
 	"github.com/rustyeddy/agency/engine/durable"
 )
 
-// host counts the calls and gives the answers it was set up with.
-type host struct {
+// admissionTestHost counts the calls and gives the answers it was set up with.
+type admissionTestHost struct {
 	creates, looks     int
-	result             Result
-	found              *Result
+	result             AdmissionResult
+	found              *AdmissionResult
 	createErr, lookErr error
 }
 
-func (h *host) Create(context.Context, Pins) (Result, error) {
+func (h *admissionTestHost) Create(context.Context, AdmissionPins) (AdmissionResult, error) {
 	h.creates++
 	return h.result, h.createErr
 }
 
-func (h *host) Look(context.Context, Pins) (*Result, error) {
+func (h *admissionTestHost) Look(context.Context, AdmissionPins) (*AdmissionResult, error) {
 	h.looks++
 	return h.found, h.lookErr
 }
 
-const instance = "adm-1"
+const admissionTestInstance = "adm-1"
 
-func pins() Pins {
-	return Pins{RunID: "run", Repo: "acme/tiny", Issue: 7, PlanDigest: "digest", Approver: "someone", Base: "base",
+func admissionTestPins() AdmissionPins {
+	return AdmissionPins{RunID: "run", Repo: "acme/tiny", Issue: 7, PlanDigest: "digest", Approver: "someone", Base: "base",
 		Checkout: []byte("/checkout"), Branch: "agency/issue-7", Path: []byte("/worktree"), Token: "token"}
 }
 
-func newStore(t *testing.T, dir string) *durable.Store {
+func admissionTestNewStore(t *testing.T, dir string) *durable.Store {
 	t.Helper()
 	store, err := durable.OpenStore(dir)
 	if err != nil {
@@ -49,9 +49,9 @@ func newStore(t *testing.T, dir string) *durable.Store {
 	return store
 }
 
-func open(t *testing.T, store *durable.Store, h Host) *Workflow {
+func admissionTestOpen(t *testing.T, store *durable.Store, h AdmissionHost) *Admission {
 	t.Helper()
-	w, err := Open(Config{Store: store, Instance: instance, Host: h})
+	w, err := OpenAdmission(AdmissionConfig{Store: store, Instance: admissionTestInstance, Host: h})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,22 +59,22 @@ func open(t *testing.T, store *durable.Store, h Host) *Workflow {
 	return w
 }
 
-func submit(t *testing.T, w *Workflow) {
+func submit(t *testing.T, w *Admission) {
 	t.Helper()
-	encoded, err := json.Marshal(request{Pins: pins()})
+	encoded, err := json.Marshal(admissionRequest{Pins: admissionTestPins()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.runner.Submit(t.Context(), engine.Event{ID: "admission:test", Type: eventRequested, Source: "host",
-		Target: instance, Timestamp: time.Now(), Data: encoded}); err != nil {
+	if err := w.runner.Submit(t.Context(), engine.Event{ID: "admission:test", Type: admissionEventRequested, Source: "host",
+		Target: admissionTestInstance, Timestamp: time.Now(), Data: encoded}); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestPendingCreationIsDoneOnce(t *testing.T) {
-	store := newStore(t, t.TempDir())
-	h := &host{}
-	w := open(t, store, h)
+	store := admissionTestNewStore(t, t.TempDir())
+	h := &admissionTestHost{}
+	w := admissionTestOpen(t, store, h)
 	submit(t, w)
 	// The event is handled, and the action is left pending.
 	if _, err := w.runner.Step(t.Context()); err != nil {
@@ -84,10 +84,10 @@ func TestPendingCreationIsDoneOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w = open(t, store, h)
+	w = admissionTestOpen(t, store, h)
 	for range 2 {
-		s, err := w.Request(t.Context(), pins())
-		if err != nil || s.State != Created {
+		s, err := w.Request(t.Context(), admissionTestPins())
+		if err != nil || s.State != AdmissionCreated {
 			t.Fatalf("%+v: %v", s, err)
 		}
 	}
@@ -98,19 +98,19 @@ func TestPendingCreationIsDoneOnce(t *testing.T) {
 
 func TestStartedCreationIsReconciled(t *testing.T) {
 	for name, tc := range map[string]struct {
-		host    host
+		host    admissionTestHost
 		creates int
 		state   engine.State
 		fails   bool
 	}{
-		"done":      {host{found: &Result{}}, 0, Created, false},
-		"nothing":   {host{}, 1, Created, false},
-		"uncertain": {host{lookErr: errors.New("half")}, 0, Creating, true},
+		"done":      {admissionTestHost{found: &AdmissionResult{}}, 0, AdmissionCreated, false},
+		"nothing":   {admissionTestHost{}, 1, AdmissionCreated, false},
+		"uncertain": {admissionTestHost{lookErr: errors.New("half")}, 0, AdmissionCreating, true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store := newStore(t, t.TempDir())
-			w := open(t, store, &host{createErr: errors.New("cut off")})
-			if _, err := w.Request(t.Context(), pins()); err == nil {
+			store := admissionTestNewStore(t, t.TempDir())
+			w := admissionTestOpen(t, store, &admissionTestHost{createErr: errors.New("cut off")})
+			if _, err := w.Request(t.Context(), admissionTestPins()); err == nil {
 				t.Fatal("no error")
 			}
 			if err := w.Close(); err != nil {
@@ -118,7 +118,7 @@ func TestStartedCreationIsReconciled(t *testing.T) {
 			}
 
 			h := tc.host
-			s, err := open(t, store, &h).Request(t.Context(), pins())
+			s, err := admissionTestOpen(t, store, &h).Request(t.Context(), admissionTestPins())
 			if (err != nil) != tc.fails || tc.fails && !errors.Is(err, durable.ErrAmbiguousOutcome) {
 				t.Fatalf("%v", err)
 			}
@@ -129,45 +129,45 @@ func TestStartedCreationIsReconciled(t *testing.T) {
 	}
 }
 
-func TestOtherPinsAreRefused(t *testing.T) {
-	store := newStore(t, t.TempDir())
-	h := &host{createErr: errors.New("cut off")}
-	w := open(t, store, h)
-	if _, err := w.Request(t.Context(), pins()); err == nil {
+func TestAdmissionOtherPinsAreRefused(t *testing.T) {
+	store := admissionTestNewStore(t, t.TempDir())
+	h := &admissionTestHost{createErr: errors.New("cut off")}
+	w := admissionTestOpen(t, store, h)
+	if _, err := w.Request(t.Context(), admissionTestPins()); err == nil {
 		t.Fatal("no error")
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	h = &host{}
-	w = open(t, store, h)
-	other := pins()
+	h = &admissionTestHost{}
+	w = admissionTestOpen(t, store, h)
+	other := admissionTestPins()
 	other.Token = "another"
 	s, err := w.Request(t.Context(), other)
-	if err == nil || !s.Pins.Equal(pins()) || h.creates != 0 || h.looks != 0 {
+	if err == nil || !s.Pins.Equal(admissionTestPins()) || h.creates != 0 || h.looks != 0 {
 		t.Errorf("%+v, %d creates, %d looks: %v", s, h.creates, h.looks, err)
 	}
 }
 
 func TestReturnedPinsAreACopy(t *testing.T) {
-	w := open(t, newStore(t, t.TempDir()), &host{})
-	s, err := w.Request(t.Context(), pins())
+	w := admissionTestOpen(t, admissionTestNewStore(t, t.TempDir()), &admissionTestHost{})
+	s, err := w.Request(t.Context(), admissionTestPins())
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Pins.Checkout[0], s.Pins.Path[0] = 'x', 'x'
-	s, err = w.Request(t.Context(), pins())
-	if err != nil || !s.Pins.Equal(pins()) {
+	s, err = w.Request(t.Context(), admissionTestPins())
+	if err != nil || !s.Pins.Equal(admissionTestPins()) {
 		t.Errorf("%+v: %v", s, err)
 	}
 }
 
 func TestRefusalIsFinal(t *testing.T) {
-	h := &host{result: Result{Refused: "no"}}
-	w := open(t, newStore(t, t.TempDir()), h)
+	h := &admissionTestHost{result: AdmissionResult{Refused: "no"}}
+	w := admissionTestOpen(t, admissionTestNewStore(t, t.TempDir()), h)
 	for range 2 {
-		s, err := w.Request(t.Context(), pins())
-		if err != nil || s.State != Failed || s.Refused != "no" {
+		s, err := w.Request(t.Context(), admissionTestPins())
+		if err != nil || s.State != AdmissionFailed || s.Refused != "no" {
 			t.Fatalf("%+v: %v", s, err)
 		}
 	}
@@ -180,14 +180,14 @@ func TestUnusableSavedRequestIsNotReplaced(t *testing.T) {
 	for name, data := range map[string]string{"unreadable": `{"pins":1}`, "no run": `{"pins":{}}`} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			h := &host{}
-			w := open(t, newStore(t, dir), h)
-			if err := w.runner.Submit(t.Context(), engine.Event{ID: "admission:test", Type: eventRequested, Source: "host",
-				Target: instance, Timestamp: time.Now(), Data: json.RawMessage(data)}); err != nil {
+			h := &admissionTestHost{}
+			w := admissionTestOpen(t, admissionTestNewStore(t, dir), h)
+			if err := w.runner.Submit(t.Context(), engine.Event{ID: "admission:test", Type: admissionEventRequested, Source: "host",
+				Target: admissionTestInstance, Timestamp: time.Now(), Data: json.RawMessage(data)}); err != nil {
 				t.Fatal(err)
 			}
 			before := files(t, dir)
-			if _, err := w.Request(t.Context(), pins()); err == nil {
+			if _, err := w.Request(t.Context(), admissionTestPins()); err == nil {
 				t.Fatal("no error")
 			}
 			if !maps.Equal(before, files(t, dir)) || h.creates != 0 || h.looks != 0 {
@@ -199,9 +199,9 @@ func TestUnusableSavedRequestIsNotReplaced(t *testing.T) {
 
 func TestPinsThatCannotBeSavedAreRefused(t *testing.T) {
 	dir := t.TempDir()
-	h := &host{}
-	w := open(t, newStore(t, dir), h)
-	p := pins()
+	h := &admissionTestHost{}
+	w := admissionTestOpen(t, admissionTestNewStore(t, dir), h)
+	p := admissionTestPins()
 	p.Approver = "\xff"
 	before := files(t, dir)
 	if _, err := w.Request(t.Context(), p); err == nil || !maps.Equal(before, files(t, dir)) || h.creates != 0 {
@@ -229,20 +229,20 @@ func files(t *testing.T, dir string) map[string]string {
 
 func TestPeekWritesNothing(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
-	if _, found, err := Peek(dir, instance); found || err != nil {
+	if _, found, err := PeekAdmission(dir, admissionTestInstance); found || err != nil {
 		t.Fatal(found, err)
 	}
 	if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Peek made the store: %v", err)
 	}
-	w := open(t, newStore(t, dir), &host{})
+	w := admissionTestOpen(t, admissionTestNewStore(t, dir), &admissionTestHost{})
 	submit(t, w)
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
 	before := files(t, dir)
-	s, found, err := Peek(dir, instance)
-	if err != nil || !found || s.State != Approved || !s.Pins.Equal(pins()) {
+	s, found, err := PeekAdmission(dir, admissionTestInstance)
+	if err != nil || !found || s.State != AdmissionApproved || !s.Pins.Equal(admissionTestPins()) {
 		t.Errorf("%+v, %v: %v", s, found, err)
 	}
 	if after := files(t, dir); !maps.Equal(before, after) {
