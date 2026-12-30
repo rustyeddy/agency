@@ -171,7 +171,7 @@ func commonDir(ctx context.Context, dir string) (string, error) {
 
 // holds reports whether the index is the tree staged, and nothing in the
 // worktree differs from the index or is hidden from that comparison. It writes
-// nothing: not the index either.
+// nothing: not the index either, as gitEnv turns optional locks off.
 func (t *tree) holds(ctx context.Context, staged string) (bool, error) {
 	out, err := t.git(ctx, nil, listLimit, "diff-index", "--cached", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", staged, "--")
 	if err != nil || out != "" {
@@ -268,8 +268,8 @@ func (h *roundHost) Commit(ctx context.Context, s rounds.Step) (rounds.Committed
 }
 
 // ReconcileCommit accepts only the intended commit: the one in the run's record,
-// or the one recorded before the branch was moved, where the branch is at it and
-// its only parent, tree, message and identity are the intended. A branch that
+// or the one recorded before the branch was moved, where the branch is still at it
+// and its only parent, tree, message and identity are the intended. A branch that
 // only advanced proves nothing. No commit was made if the branch was never to be
 // moved, is at the parent, and the worktree holds exactly the intended tree. It
 // writes nothing.
@@ -282,19 +282,17 @@ func (h *roundHost) ReconcileCommit(ctx context.Context, s rounds.Step) (*rounds
 	if err != nil {
 		return nil, false, err
 	}
-	if r := d.report.Rounds[i]; d.stages[i] != stageOpen {
-		ok, err := t.isIntended(ctx, r.Commit, in)
-		if err != nil || !ok {
-			return nil, false, err
-		}
-		return &rounds.Committed{Round: s.Round, Commit: r.Commit}, false, nil
-	}
 	at, err := git(ctx, t.wt.Path, "rev-parse", "--verify", "refs/heads/"+s.Session.Branch)
 	if err != nil {
 		return nil, false, err
 	}
-	if d.moving != "" {
-		if at != d.moving {
+	// The commit that the run's record says was made, or was about to be.
+	made := d.moving
+	if d.stages[i] != stageOpen {
+		made = d.report.Rounds[i].Commit
+	}
+	if made != "" || d.stages[i] != stageOpen {
+		if at != made {
 			return nil, false, nil
 		}
 		ok, err := t.isIntended(ctx, at, in)

@@ -22,11 +22,12 @@ import (
 )
 
 // dying is a journal that "kills the process" instead of storing the first
-// record that holds mark.
+// record that holds mark, or right after storing it if stored is set.
 type dying struct {
 	journal.Journal
-	mark string
-	done bool
+	mark   string
+	stored bool
+	done   bool
 }
 
 type killed struct{}
@@ -34,6 +35,11 @@ type killed struct{}
 func (d *dying) Append(rec journal.Record) error {
 	if !d.done && strings.Contains(string(rec.Payload), d.mark) {
 		d.done = true
+		if d.stored {
+			if err := d.Journal.Append(rec); err != nil {
+				return err
+			}
+		}
 		panic(killed{})
 	}
 	return d.Journal.Append(rec)
@@ -334,7 +340,20 @@ func TestRoundsAmbiguousEditsStop(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.path, "summary.txt"), []byte("edited\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A stale time in the index is what git status would refresh it for.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(r.path, "summary.txt"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	index := r.git("-C", r.path, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r.refused(first.RunID, "commit of round 1 is uncertain")
+	if after, err := os.ReadFile(index); err != nil || string(after) != string(before) {
+		t.Error("the retained index was written:", err)
+	}
 }
 
 // A review that was cut off may have been paid for: it is not made again.
@@ -422,6 +441,45 @@ func TestRoundsBranchMovedBackStops(t *testing.T) {
 	id := r.dies(opts)
 	r.git("update-ref", "refs/heads/"+r.plan.Branch(), r.plan.Base)
 	r.refused(id, "commit of round 1 is uncertain")
+}
+
+// The run's record has the commit and the workflow does not have the result: the
+// commit is taken up only while the branch is still at it.
+func TestRoundsKilledAfterTheCommitIsRecorded(t *testing.T) {
+	recorded := func(t *testing.T) (roundRig, string) {
+		r := newRoundRig(t)
+		opts := r.options()
+		opts.Journal = &dying{Journal: r.j, mark: `"stage":"committed"`, stored: true}
+		return r, r.dies(opts)
+	}
+	t.Run("unmoved", func(t *testing.T) {
+		r, id := recorded(t)
+		made := r.git("rev-parse", r.plan.Branch())
+		got := r.approves(id)
+		if r.calls != 1 || got.Commit != made || len(got.Rounds) != 1 || r.checkRuns() != 1 || r.reviews != 1 {
+			t.Errorf("%d coder calls, commit %s, not %s", r.calls, got.Commit, made)
+		}
+	})
+	for name, move := range map[string]func(roundRig){
+		"moved back": func(r roundRig) {
+			r.git("update-ref", "refs/heads/"+r.plan.Branch(), r.plan.Base)
+		},
+		"advanced": func(r roundRig) {
+			r.git("-C", r.path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "more")
+		},
+		"another commit": func(r roundRig) {
+			r.git("-C", r.path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--amend", "-m", "other")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, id := recorded(t)
+			move(r)
+			r.refused(id, "commit of round 1 is uncertain")
+			if r.checkRuns() != 0 || r.reviews != 0 {
+				t.Errorf("%d check runs, %d reviews", r.checkRuns(), r.reviews)
+			}
+		})
+	}
 }
 
 // Recovery changes nothing in Git for a run that does not verify.
