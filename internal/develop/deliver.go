@@ -89,6 +89,11 @@ type DeliverOptions struct {
 	// of the session. llm.ErrRefused never reaches it.
 	PaidCoder    PaidCoder
 	PaidReviewer PaidReviewer
+
+	// Admit, if not nil, creates the worktree of a new run in place of Deliver
+	// doing it itself; what it made is then read back (see Admission.Look). It
+	// is not recorded.
+	Admit func(context.Context, Admission) error
 }
 
 // Call is one model call that was made.
@@ -375,6 +380,7 @@ type delivery struct {
 	began    time.Time       // When this session began.
 	prior    time.Duration   // Running time of the sessions before it.
 	log      runLog
+	root     string // The checkout's canonical root, of a new run.
 	// planOut holds, for each role whose plan reached its quota in this session,
 	// the error that said so. The paid route has the role from then on.
 	planOut map[string]error
@@ -429,9 +435,11 @@ func (d *delivery) begin(ctx context.Context, checkout string) error {
 		}
 	}
 	branch := sessionBranch(d.plan, 1)
-	if _, err := precheck(ctx, checkout, d.plan, d.approval, d.plan.Base, branch, d.opts.Dir); err != nil {
+	root, err := precheck(ctx, checkout, d.plan, d.approval, d.plan.Base, branch, d.opts.Dir)
+	if err != nil {
 		return err
 	}
+	d.root = root
 	// The last look before there is anything to record.
 	if err := ctx.Err(); err != nil {
 		return err
@@ -453,12 +461,18 @@ func (d *delivery) run(ctx context.Context, checkout string) error {
 	if err := d.save(stepWorktree); err != nil {
 		return err
 	}
-	wt, err := addWorktree(ctx, checkout, d.plan.Repo, s.Start, s.Branch, s.Path)
-	d.report.Worktree = wt
-	// A non-empty Worktree is one this call made, whatever the error.
-	if wt.Path != "" {
-		if merr := own(wt.Path, s.Token); merr != nil {
-			err = errors.Join(err, fmt.Errorf("mark worktree %s as the run's: %w", wt.Path, merr))
+	var wt Worktree
+	var err error
+	if d.opts.Admit != nil {
+		wt, err = d.admit(ctx, s)
+	} else {
+		wt, err = addWorktree(ctx, checkout, d.plan.Repo, s.Start, s.Branch, s.Path)
+		d.report.Worktree = wt
+		// A non-empty Worktree is one this call made, whatever the error.
+		if wt.Path != "" {
+			if merr := own(wt.Path, s.Token); merr != nil {
+				err = errors.Join(err, fmt.Errorf("mark worktree %s as the run's: %w", wt.Path, merr))
+			}
 		}
 	}
 	if serr := d.save(stepNone); serr != nil {
@@ -471,6 +485,26 @@ func (d *delivery) run(ctx context.Context, checkout string) error {
 		return err
 	}
 	return d.rounds(ctx)
+}
+
+// admit has the worktree of session s created by opts.Admit and reads it back.
+// The report names it, whatever the error, if it has the session's marker.
+func (d *delivery) admit(ctx context.Context, s storedSession) (Worktree, error) {
+	a := Admission{RunID: d.log.id, Plan: d.plan, Approval: d.approval, Checkout: d.root,
+		Branch: s.Branch, Path: s.Path, Token: s.Token}
+	wt := Worktree{Path: s.Path, Branch: s.Branch, Base: s.Start}
+	err := d.opts.Admit(ctx, a)
+	if err == nil {
+		var created bool
+		if created, err = a.Look(ctx); err == nil && !created {
+			err = fmt.Errorf("worktree %s on branch %s is not there, and it is not made again", s.Path, s.Branch)
+		}
+	}
+	// An error here means only that the marker cannot be shown to be there.
+	if marked, merr := a.marked(); merr == nil && marked {
+		d.report.Worktree = wt
+	}
+	return wt, err
 }
 
 // rounds takes up the last round where it stands and goes on until a commit is

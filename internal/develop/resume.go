@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -31,6 +32,10 @@ type ResumeOptions struct {
 	// recorded: without them here, a resumed run makes no paid call.
 	PaidCoder    PaidCoder
 	PaidReviewer PaidReviewer
+
+	// Admit is as in DeliverOptions. Only DeliverAdmitted uses it, and requires
+	// it.
+	Admit func(context.Context, Admission) error
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
@@ -148,6 +153,132 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	token := random(16)
 	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
 	d.log = runLog{journal: opts.Journal, id: runID, writer: token, created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
+	d.report.RunID = runID
+	return d, nil
+}
+
+// unstarted reports whether the run can be resumed and has done nothing but,
+// perhaps, make its first worktree.
+func (s runState) unstarted() bool {
+	return s.Outcome.Resumable() && len(s.Sessions) == 1 && len(s.Calls) == 0 &&
+		!slices.ContainsFunc(s.Rounds, func(r storedRound) bool { return r.Stage != stageOpen })
+}
+
+// Unstarted returns the run and whether it is one that DeliverAdmitted can take
+// up: it can be resumed, has one session, made no call and has no commit. It
+// writes nothing.
+func Unstarted(j journal.Journal, runID string) (Report, bool, error) {
+	s, _, err := loadState(j, runID)
+	if err != nil {
+		return Report{}, false, err
+	}
+	return loaded(runID, s), s.unstarted(), nil
+}
+
+// Commands returns the check and format commands that the run recorded. It
+// writes nothing.
+func Commands(j journal.Journal, runID string) (checks, format [][]string, err error) {
+	s, _, err := loadState(j, runID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, c := range s.Checks {
+		checks = append(checks, c.Argv)
+	}
+	for _, c := range s.Format {
+		format = append(format, c.Argv)
+	}
+	return checks, format, nil
+}
+
+// Limits returns the limits that the run would have if it were taken up with
+// those of opts, or why it could not be. It writes nothing.
+func Limits(j journal.Journal, runID string, opts ResumeOptions) (maxCalls int, timeout time.Duration, maxUSD float64, err error) {
+	s, _, err := loadState(j, runID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	d := s.restore()
+	if err := d.raise(opts); err != nil {
+		return 0, 0, 0, err
+	}
+	return d.opts.MaxCalls, d.opts.Timeout, d.opts.MaxUSD, nil
+}
+
+// DeliverAdmitted takes up a run of Deliver with an Admit that did not get past
+// its first worktree (see Unstarted). Unlike Resume it keeps the recorded
+// session: the same path, branch and marker, which opts.Admit creates or finds
+// created. opts.Dir is not used. Limits and paid agents are as for Resume, and
+// so is a run whose first process is still alive.
+func DeliverAdmitted(ctx context.Context, checkout, runID string, coder Coder, reviewer Reviewer, opts ResumeOptions) (Report, error) {
+	d, err := admitted(ctx, time.Now(), checkout, runID, coder, reviewer, opts)
+	if err != nil {
+		return Report{}, fmt.Errorf("deliver run %s: %w", runID, err)
+	}
+	return d.drive(ctx, "deliver", checkout, nil)
+}
+
+// admitted checks everything about taking up an unstarted run, in a session that
+// began at began, and writes nothing. It does not ask that the branch and the
+// directory are free, as they may have been made.
+func admitted(ctx context.Context, began time.Time, checkout, runID string, coder Coder, reviewer Reviewer, opts ResumeOptions) (_ *delivery, err error) {
+	switch {
+	case coder == nil || reviewer == nil:
+		return nil, errors.New("a coder and a reviewer are required")
+	case opts.Admit == nil:
+		return nil, errors.New("an admission is required")
+	case opts.MaxCalls < 0 || opts.Timeout < 0 || opts.MaxUSD < 0 || math.IsNaN(opts.MaxUSD) || math.IsInf(opts.MaxUSD, 0):
+		return nil, errors.New("a limit is negative or not a number")
+	}
+	s, rec, err := loadState(opts.Journal, runID)
+	if err != nil {
+		return nil, err
+	}
+	if !s.unstarted() {
+		return nil, errors.New("the run has started or ended, so its first worktree is not taken up")
+	}
+	d := s.restore()
+	d.coder, d.reviewer, d.began = coder, reviewer, began
+	if err := d.raise(opts); err != nil {
+		return nil, err
+	}
+	parent := ctx
+	ctx, cancel := context.WithDeadline(ctx, d.deadline())
+	defer cancel()
+	defer func() {
+		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = errors.Join(fmt.Errorf("%w: the run's time ran out while it was being checked; raise Timeout", errLimit), err)
+		}
+	}()
+	if (opts.PaidCoder != nil || opts.PaidReviewer != nil) && d.opts.MaxUSD == 0 {
+		return nil, errors.New("a paid fallback needs a dollar cap")
+	}
+	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
+	d.opts.Dir, d.opts.Journal, d.opts.Admit = d.sessions[0].Path, opts.Journal, opts.Admit
+	if err := Verify(d.plan, d.approval); err != nil {
+		return nil, err
+	}
+	if err := recordable(d.plan, d.approval, d.opts); err != nil {
+		return nil, err
+	}
+	if checkout == "" {
+		return nil, errors.New("a checkout path is required")
+	}
+	if err := repo.RefusePartialClone(ctx, checkout); err != nil {
+		return nil, err
+	}
+	// The admission is pinned to the root, whatever directory of it was given.
+	top, err := git(ctx, checkout, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, fmt.Errorf("checkout %s: not a git checkout: %w", checkout, err)
+	}
+	if d.root, err = filepath.EvalSymlinks(top); err != nil {
+		return nil, fmt.Errorf("checkout %s: %w", checkout, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	d.log = runLog{journal: opts.Journal, id: runID, writer: random(16), created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
 	d.report.RunID = runID
 	return d, nil
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/repo"
 	"github.com/rustyeddy/agency/internal/target"
+	"github.com/rustyeddy/agency/workflows/sdlc"
 )
 
 // Paid asks for the paid fallback of a run.
@@ -48,6 +49,9 @@ type StartRequest struct {
 	PlanFile   string // Empty means the plan in a comment of the issue.
 	CheckImage string // Empty means the map's container.
 	HostChecks bool
+	// HostChecksSet is whether HostChecks was given, false included. A run that
+	// a start goes on with is refused if it recorded otherwise.
+	HostChecksSet bool
 	RunOptions
 }
 
@@ -57,13 +61,25 @@ type Start struct {
 	Plan         develop.Plan
 	BaseBranch   string
 	Checks       [][]string
-	ChecksFrom   string // The file that names the checks.
+	ChecksFrom   string // The file that names the checks; empty with Recover.
 	Format       [][]string
 	CheckOptions develop.CheckOptions
 	MaxCalls     int // The defaults filled in, as Timeout.
 	Timeout      time.Duration
 	MaxUSD       float64      // The cap of the paid fallback; zero without one.
 	Comment      *PlanComment // Where the plan is; nil for a file.
+	// Recover is set if starting goes on with an unfinished run of the plan
+	// instead of making a new one. Checks, Format, CheckOptions and the limits
+	// are then those that it will have; MaxUSD is its cap, which it keeps even
+	// without the paid fallback.
+	Recover *Recovery
+}
+
+// Recovery is an unfinished run that a start goes on with: one that was admitted
+// and got no further than its worktree.
+type Recovery struct {
+	RunID, Branch, Worktree string
+	Paid                    bool // Whether the paid fallback was asked for.
 }
 
 // PlanComment is the comment of the issue that holds the plan.
@@ -153,10 +169,112 @@ func (s Service) PlanStart(ctx context.Context, req StartRequest) (Start, error)
 	if err != nil {
 		return start, err
 	}
-	if err := s.hasRun(ctx, local, start.Plan); err != nil {
-		return Start{}, err
+	if start.Recover == nil {
+		if err := s.hasRun(ctx, local, start.Plan); err != nil {
+			return Start{}, err
+		}
 	}
 	return start, nil
+}
+
+// recoverable returns the run of plan, in the checkout local, that a start goes
+// on with, or nil if there is none. It only reads. With more than one, the error
+// is a *HasRunError. A journal that cannot be read gives none, as for hasRun.
+func (s Service) recoverable(local *repo.Repo, plan develop.Plan) (*Run, error) {
+	runs, err := s.Runs()
+	if err != nil {
+		return nil, nil
+	}
+	digest := plan.Digest()
+	var found []Run
+	for _, r := range runs {
+		if r.Err != nil || r.Report.PlanDigest != digest {
+			continue
+		}
+		dir, j, err := s.ExistingJournal()
+		if err != nil {
+			return nil, err
+		}
+		report, unstarted, err := develop.Unstarted(j, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !unstarted {
+			continue
+		}
+		saved, ok, err := sdlc.PeekAdmission(filepath.Join(dir, admitStore), admitName(report.Plan.Repo, r.ID))
+		if err != nil {
+			return nil, fmt.Errorf("read the saved admission of run %s: %w", r.ID, err)
+		}
+		if ok && saved.State != sdlc.AdmissionFailed && string(saved.Pins.Checkout) == local.Root {
+			found = append(found, Run{ID: r.ID, Report: report})
+		}
+	}
+	switch len(found) {
+	case 0:
+		return nil, nil
+	case 1:
+		return &found[0], nil
+	}
+	return nil, &HasRunError{Runs: found}
+}
+
+// recovery makes start that of going on with run, and refuses what of req does
+// not agree with what the run recorded. It only reads.
+func (s Service) recovery(start *Start, req StartRequest, trusted bool, run Run) error {
+	r := run.Report
+	first := r.Sessions[0]
+	refuse := func(what string) error {
+		return fmt.Errorf("the plan has the unfinished run %s, on branch %s in worktree %s, which a start goes on with: %s",
+			run.ID, first.Branch, first.Path, what)
+	}
+	if req.WorktreeDir != "" {
+		dir, err := filepath.Abs(req.WorktreeDir)
+		if err != nil {
+			return err
+		}
+		if dir != first.Path {
+			return refuse("--worktree names another directory")
+		}
+	}
+	switch {
+	case req.CheckImage != "" && r.HostChecks:
+		return refuse("its checks run on the host, not in the image of --check-image")
+	case req.CheckImage != "" && req.CheckImage != r.CheckImage:
+		return refuse(fmt.Sprintf("its checks run in image %q, not that of --check-image", r.CheckImage))
+	case req.HostChecks && !r.HostChecks:
+		return refuse(fmt.Sprintf("its checks run in image %q, not on the host as --host-checks asks", r.CheckImage))
+	case req.HostChecksSet && !req.HostChecks && r.HostChecks:
+		return refuse("its checks run on the host, not in an image as --host-checks=false asks")
+	}
+	if r.HostChecks && !trusted {
+		return &NoTrustError{Repo: start.Target.GitHub}
+	}
+	// Only the request is checked here; the cap shown is the run's, below.
+	if _, err := paidCap(req.Paid, r.MaxUSD); err != nil {
+		return err
+	}
+	_, j, err := s.ExistingJournal()
+	if err != nil {
+		return err
+	}
+	opts := develop.ResumeOptions{MaxCalls: req.MaxCalls, Timeout: req.Timeout}
+	if req.Paid != nil {
+		opts.MaxUSD = req.Paid.MaxUSD
+	}
+	calls, timeout, usd, err := develop.Limits(j, run.ID, opts)
+	if err != nil {
+		return refuse(err.Error())
+	}
+	checks, format, err := develop.Commands(j, run.ID)
+	if err != nil {
+		return err
+	}
+	start.Checks, start.ChecksFrom, start.Format = checks, "", format
+	start.CheckOptions = develop.CheckOptions{Host: r.HostChecks, Image: r.CheckImage}
+	start.MaxCalls, start.Timeout, start.MaxUSD = calls, timeout, usd
+	start.Recover = &Recovery{RunID: run.ID, Branch: first.Branch, Worktree: first.Path, Paid: req.Paid != nil}
+	return nil
 }
 
 // hasRun returns a *HasRunError if the checkout has the branch of plan and the
@@ -207,8 +325,10 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		return none, err
 	}
 	// Before anything is written.
-	if err := s.hasRun(ctx, local, plan); err != nil {
-		return none, err
+	if start.Recover == nil {
+		if err := s.hasRun(ctx, local, plan); err != nil {
+			return none, err
+		}
 	}
 	// Shared with other runs; it keeps a revision of the issue out.
 	release, err := develop.LockTarget(ctx, local.Root, plan.Repo, plan.Issue, false)
@@ -216,8 +336,10 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		return none, err
 	}
 	defer release()
-	worktree, err := newWorktreeDir(req.WorktreeDir, t.Shortcut, t.Number)
-	if err != nil {
+	var worktree string
+	if start.Recover != nil {
+		worktree = start.Recover.Worktree
+	} else if worktree, err = newWorktreeDir(req.WorktreeDir, t.Shortcut, t.Number); err != nil {
 		return none, err
 	}
 	j, dir, err := s.openJournal(dir)
@@ -225,17 +347,32 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		return none, err
 	}
 	coder, reviewer := s.agents(req.CoderImage, req.TokenEnv)
-	opts := develop.DeliverOptions{
+	var paidCoder develop.PaidCoder
+	var paidReviewer develop.PaidReviewer
+	if req.Paid != nil {
+		paidCoder, paidReviewer = s.paidAgents(req.CoderImage, req.Paid.KeyEnv)
+	}
+	admit := func(ctx context.Context, a develop.Admission) error { return Admit(ctx, dir, a) }
+	if req.Begun != nil {
+		limit := start.MaxUSD
+		if req.Paid == nil {
+			limit = 0 // A recovered run's cap, without the paid fallback.
+		}
+		req.Begun(Begun{Worktree: worktree, Journal: dir, MaxUSD: limit})
+	}
+	if start.Recover != nil {
+		opts := develop.ResumeOptions{Journal: j, MaxCalls: req.MaxCalls, Timeout: req.Timeout,
+			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit}
+		if req.Paid != nil {
+			opts.MaxUSD = req.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
+		}
+		return develop.DeliverAdmitted(ctx, t.Checkout, start.Recover.RunID, coder, reviewer, opts)
+	}
+	return develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, develop.DeliverOptions{
 		Dir: worktree, Checks: asChecks(start.Checks), Format: asChecks(start.Format), CheckOptions: start.CheckOptions, Journal: j,
 		MaxCalls: req.MaxCalls, Timeout: req.Timeout, MaxUSD: start.MaxUSD,
-	}
-	if req.Paid != nil {
-		opts.PaidCoder, opts.PaidReviewer = s.paidAgents(req.CoderImage, req.Paid.KeyEnv)
-	}
-	if req.Begun != nil {
-		req.Begun(Begun{Worktree: worktree, Journal: dir, MaxUSD: start.MaxUSD})
-	}
-	return develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, opts)
+		PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit,
+	})
 }
 
 // Resume goes on with a run. An error before develop.Resume comes with an empty
@@ -303,12 +440,14 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 	return develop.Resume(ctx, t.Checkout, runID, coder, reviewer, resume)
 }
 
-// planStart is PlanStart, which also returns the opened checkout.
+// planStart is PlanStart without hasRun, which also returns the opened checkout.
 func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.Repo, error) {
 	var none Start
-	limit, err := paidCap(req.Paid, 0)
-	if err != nil {
-		return none, nil, err
+	// A missing cap or place for the checks is not yet an error: a run that is
+	// recovered has recorded its own.
+	limit, capErr := paidCap(req.Paid, 0)
+	if capErr != nil && !errors.Is(capErr, ErrNoCap) {
+		return none, nil, capErr
 	}
 	m, err := target.LoadMap()
 	if err != nil {
@@ -318,9 +457,10 @@ func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.
 	if err != nil {
 		return none, nil, err
 	}
-	options, err := checkOptions(ref.Repo, req.CheckImage, req.HostChecks)
-	if err != nil {
-		return none, nil, err
+	options, placeErr := checkOptions(ref.Repo, req.CheckImage, req.HostChecks)
+	var noPlace *NoCheckPlaceError
+	if placeErr != nil && !errors.As(placeErr, &noPlace) {
+		return none, nil, placeErr
 	}
 	var body string
 	if req.PlanFile != "" {
@@ -368,8 +508,22 @@ func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.
 	if timeout == 0 {
 		timeout = develop.DefaultTimeout
 	}
-	return Start{Target: t, Plan: plan, BaseBranch: branch, Checks: commands, ChecksFrom: source, Format: formats,
-		CheckOptions: options, MaxCalls: calls, Timeout: timeout, MaxUSD: limit, Comment: comment}, local, nil
+	start := Start{Target: t, Plan: plan, BaseBranch: branch, Checks: commands, ChecksFrom: source, Format: formats,
+		CheckOptions: options, MaxCalls: calls, Timeout: timeout, MaxUSD: limit, Comment: comment}
+	run, err := s.recoverable(local, plan)
+	if err != nil {
+		return none, nil, err
+	}
+	if run != nil {
+		if err := s.recovery(&start, req, ref.Repo.TrustHostChecks, *run); err != nil {
+			return none, nil, err
+		}
+	} else if capErr != nil {
+		return none, nil, capErr
+	} else if placeErr != nil {
+		return none, nil, placeErr
+	}
+	return start, local, nil
 }
 
 // commentPlan is the plan of the newest comment on t that holds one and is by

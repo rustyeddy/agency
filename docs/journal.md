@@ -306,6 +306,12 @@ what is left, nothing is written. If the `agency` process is killed, a model
 call it had started can go on by itself until it finishes or times out. It
 still uses the plan, and a coder's edits go to the old worktree only.
 
+**Admission.** `agency develop start` also saves, in the durable store
+`<journal>/sdlc-admit/`, what a new run is pinned to before its worktree is
+made, so that a later `start` can [recover an interrupted
+creation](develop.md#runs). It is not part of the run's records, which are as
+before; runs without one are never recovered that way.
+
 **Abandon** appends the outcome `abandoned` and deletes nothing. Its report, and
 `Load`'s, list each session's worktree and branch and whether the path still
 exists. Those worktrees may hold uncommitted edits.
