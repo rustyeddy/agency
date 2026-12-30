@@ -312,6 +312,12 @@ made, so that a later `start` can [recover an interrupted
 creation](develop.md#runs). It is not part of the run's records, which are as
 before; runs without one are never recovered that way.
 
+**Validation.** `agency develop start` and `resume` save, in the durable store
+`<journal>/sdlc-validate/`, each committed candidate's SHA and check commands
+before its checks and review. A resumed round runs fresh checks and review under
+a new instance. An unfinished action is left as it is and never replayed. The
+delivery journal remains the only record of calls, cost and resume state.
+
 **Abandon** appends the outcome `abandoned` and deletes nothing. Its report, and
 `Load`'s, list each session's worktree and branch and whether the path still
 exists. Those worktrees may hold uncommitted edits.

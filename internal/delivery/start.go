@@ -353,6 +353,9 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		paidCoder, paidReviewer = s.paidAgents(req.CoderImage, req.Paid.KeyEnv)
 	}
 	admit := func(ctx context.Context, a develop.Admission) error { return Admit(ctx, dir, a) }
+	validate := func(ctx context.Context, v develop.Validation) (develop.ValidationState, error) {
+		return Validate(ctx, dir, v)
+	}
 	if req.Begun != nil {
 		limit := start.MaxUSD
 		if req.Paid == nil {
@@ -362,7 +365,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	}
 	if start.Recover != nil {
 		opts := develop.ResumeOptions{Journal: j, MaxCalls: req.MaxCalls, Timeout: req.Timeout,
-			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit}
+			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate}
 		if req.Paid != nil {
 			opts.MaxUSD = req.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
 		}
@@ -371,7 +374,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	return develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, develop.DeliverOptions{
 		Dir: worktree, Checks: asChecks(start.Checks), Format: asChecks(start.Format), CheckOptions: start.CheckOptions, Journal: j,
 		MaxCalls: req.MaxCalls, Timeout: req.Timeout, MaxUSD: start.MaxUSD,
-		PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit,
+		PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate,
 	})
 }
 
@@ -429,7 +432,10 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 		return none, err
 	}
 	coder, reviewer := s.agents(opts.CoderImage, opts.TokenEnv)
-	resume := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: opts.MaxCalls, Timeout: opts.Timeout}
+	resume := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: opts.MaxCalls, Timeout: opts.Timeout,
+		Validate: func(ctx context.Context, v develop.Validation) (develop.ValidationState, error) {
+			return Validate(ctx, dir, v)
+		}}
 	if opts.Paid != nil {
 		resume.MaxUSD = opts.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
 		resume.PaidCoder, resume.PaidReviewer = s.paidAgents(opts.CoderImage, opts.Paid.KeyEnv)

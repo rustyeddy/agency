@@ -36,6 +36,9 @@ type ResumeOptions struct {
 	// Admit is as in DeliverOptions. Only DeliverAdmitted uses it, and requires
 	// it.
 	Admit func(context.Context, Admission) error
+
+	// Validate is as in DeliverOptions.
+	Validate func(context.Context, Validation) (ValidationState, error)
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
@@ -116,7 +119,7 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 		return nil, errors.New("a paid fallback needs a dollar cap")
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
-	d.opts.Dir, d.opts.Journal = opts.Dir, opts.Journal
+	d.opts.Dir, d.opts.Journal, d.opts.Validate = opts.Dir, opts.Journal, opts.Validate
 	if err := recordable(d.plan, d.approval, d.opts); err != nil {
 		return nil, err
 	}
@@ -255,6 +258,7 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Admit = d.sessions[0].Path, opts.Journal, opts.Admit
+	d.opts.Validate = opts.Validate
 	if err := Verify(d.plan, d.approval); err != nil {
 		return nil, err
 	}

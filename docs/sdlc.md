@@ -465,6 +465,38 @@ status, err := w.Request(ctx, pins) // only after approval
   fully created and owned, or nothing of it exists and it is safe to do, or else
   the instance pauses.
 
+## Embedded durable candidate validation
+
+[`develop start` and `resume`](develop.md#runs) check and review each committed
+candidate through `sdlc-validate/1`, one instance for each validation. The
+states are `committed`, `checking`, `reviewing` and the final `checks_failed`,
+`blocked` and `approved`. The workflow runs no command, calls no model and uses
+no Git: the host gives `OpenValidation` a store, an instance ID and a
+`ValidationHost`, and passes `Request` the `ValidationPins`.
+
+```go
+w, err := sdlc.OpenValidation(sdlc.ValidationConfig{Store: store, Instance: id, Host: host})
+defer w.Close()
+status, err := w.Request(ctx, pins) // only for a committed candidate
+```
+
+- **Pins:** the run ID, attempt ID, round number, repository, plan digest, base
+  and candidate SHAs, branch, worktree path, session token, the ordered checks
+  (argv and timeout) and the host's opaque review context (the previous findings
+  and rerun evidence, without check output). They are saved before anything is
+  dispatched and are never replaced. `PeekValidation` reads them, and the
+  results, without opening.
+- **Actions:** `sdlc.check-candidate`, then `sdlc.review-candidate`.
+- **Guards:** the review is scheduled only if there is one result for each pinned
+  check, in order, with its argv, on the candidate and without error.
+  `checks_failed` needs such results up to a failed last one. `approved` needs a
+  review and a verdict that both name the candidate, `APPROVE` and no blocking
+  finding; `blocked` the same with `BLOCKED` and a blocking finding. A result
+  that satisfies no guard changes nothing, so it can never approve.
+- **Reconcile:** there is no external evidence of an unfinished check or model
+  call, so a started action is always ambiguous and the instance pauses; it is
+  never run again. A saved completion is handled from the record.
+
 ## Not in this step
 
 Replacing a plan, starting work because a comment appeared, automatic merge,
