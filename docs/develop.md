@@ -785,15 +785,19 @@ changed, it:
    not retried: the pull request is then read, and only one that is merged, into
    the default branch, with that head, counts. If it is not, it may still have
    been marked ready;
-4. if your checkout is on the default branch, runs
-   `git pull --ff-only origin BRANCH` there as you would, with your environment,
-   login, git settings and hooks. On another branch, the checkout is not touched;
-5. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
+4. saves the approved [local work](#the-saved-local-work) in
+   `journal/sdlc-local/`, before any of it is done;
+5. if your checkout is on the default branch and clean (no uncommitted change and
+   no untracked file), runs `git pull --ff-only origin BRANCH` there as you
+   would, with your environment, login, git settings and hooks. On another
+   branch, the checkout is not touched. A dirty or divergent checkout is left as
+   it is: nothing is stashed, reset or rebased;
+6. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
    ignored files included.
 
-A failed pull does not stop the cleanup. Any error after the merge says that the
-pull request **is merged**, and names the command that finishes the work. A new
-preview is refused then. If GitHub confirms the merge but gives another head
+A checkout that could not be updated does not stop the cleanup. Any error after
+the merge says that the pull request **is merged**, and names the command that
+finishes the work. A new preview is refused then. If GitHub confirms the merge but gives another head
 than the approved commit, the command stops, and pulls and removes nothing.
 Look at the pull request, then finish with the commands that the error names:
 `git pull --ff-only origin BRANCH` in the checkout, and
@@ -815,11 +819,13 @@ While that request is not finished, no other digest does anything:
   plainly refused it, for example by branch protection, and no other preview of
   this run can send one either. If the pull request is seen merged as approved,
   the command finishes. Else it stops.
-- After the merge, the checkout is pulled and the work removed only if what there
-  is to remove is what was approved, or nothing is left. Else, and also if the
-  checkout or the journal cannot be read, the command says that the pull request
-  is merged, leaves your local work, and names the commands to run; `cleanup`
-  shows its own preview.
+- After the merge, the pull request is read again. If the local work was not
+  saved yet, the checkout is pulled and the work removed only if what there is to
+  remove is what was approved, or nothing is left. If it was saved, only [what is
+  left of it](#the-saved-local-work) is done. Else, and also if the checkout or
+  the journal cannot be read, the command says that the pull request is merged,
+  leaves your local work, and names the commands to run; `cleanup` shows its own
+  preview.
 
 **If it stops**, look at the pull request before you do anything by hand:
 
@@ -849,9 +855,12 @@ differs, look at the preview again.
 **It needs** the run's record in the journal (give `--journal` if it is in
 another one), an outcome (a run with none may still be running; see `abandon`),
 and a **merged** pull request of the branch of the run's last session, into the
-default branch, with its head and base in this repository. A run that ended
-`blocked` or `stopped` and that you finished by hand counts too. Merge commit,
-squash and rebase are all the same here. The issue may be closed.
+default branch, with its head and base in this repository. If the journal
+records which pull request the run was published as, it must be that one, at the
+head that was last published. A run without that record, merged outside
+`agency`, is cleaned up as well. A run that ended `blocked` or `stopped` and that
+you finished by hand counts too. Merge commit, squash and rebase are all the
+same here. The issue may be closed.
 
 **It shows** the repository, the run, the pull request and its head commit, each
 worktree and branch to be removed with its commit, what is gone already, and a
@@ -883,12 +892,44 @@ Parent directories and the journal's record stay.
 - its branch checked out in another worktree;
 - a worktree that holds the journal directory in use.
 
-If it stops halfway, it says what was removed. Preview and run it again.
+If it stops halfway, it says what was removed and what was not. Approve the same
+digest again to take up [what is left](#the-saved-local-work), or preview again:
+the new preview shows only what still exists, under a new digest.
 
 **It leaves your own branch and GitHub alone.** It writes nothing to GitHub and
 fetches nothing. Run `git pull --ff-only` yourself. GitHub can delete merged
 branches by a setting of the repository. Runs that were never merged are not
 covered.
+
+### The saved local work
+
+After your yes, `merge` and `cleanup` save in `journal/sdlc-local/` the checkout,
+the pull request, its head, the default branch and what is to be removed. The
+update of the checkout, each worktree and each branch is then a step of its own,
+saved before and after it. Both commands take the issue's lock, so they fail
+while a run or a revision of the issue is active.
+
+Approving the **same digest** again takes up only what is left of that plan:
+
+- The pull request must still be read as merged with the same head into the same
+  default branch, and the checkout must be the same.
+- A step that is finished is never done again. If what was removed is there
+  again, it is left for you.
+- A step that failed, or was not tried, is tried again after the same checks as
+  before: a new file, another list of ignored files, a changed or checked-out
+  branch or another worktree stops it.
+- A removal that was started and not saved as finished counts as done only if git
+  no longer lists the worktree **and** nothing is at its path, or the branch is
+  gone. It is done again only if it is exactly as approved. Otherwise, for
+  example if a worktree is partly removed, the command stops and changes nothing:
+  look at it, and remove it by hand.
+- An update of the checkout that was started counts as done only if the default
+  branch there moved forward from where it was, to GitHub's tip or a commit
+  before it. If it did not move, it is tried again. Anything else stops the
+  command, and nothing is overwritten.
+
+A new preview of `cleanup` shows what still exists, and is approved by its own
+digest. It does not pull.
 
 ## Where things are kept
 
@@ -898,8 +939,9 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 - `journal/`: the record of every run and revision; `journal/sdlc/` holds each
   revision's approval and state, `journal/sdlc-publish/` the [branch and
   pull request checkpoints](#the-branch-checkpoint) of each first publication,
-  and `journal/sdlc-merge/` each run's approved [merge](#merge) and what was
-  verified of it.
+  `journal/sdlc-merge/` each run's approved [merge](#merge) and what was
+  verified of it, and `journal/sdlc-local/` the [local
+  work](#the-saved-local-work) of each merge and cleanup.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.

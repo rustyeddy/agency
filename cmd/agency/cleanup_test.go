@@ -107,7 +107,13 @@ func (p *publishRig) kept() map[string]string {
 			delete(files, name)
 		}
 	}
-	maps.Copy(files, fileBytes(p.t, filepath.Join(p.state, "agency", "journal")))
+	// The cleanup's own saved steps are all that it adds to the journal.
+	saved := filepath.Join(p.state, "agency", "journal", "sdlc-local")
+	for name, content := range fileBytes(p.t, filepath.Join(p.state, "agency", "journal")) {
+		if name != saved && !strings.HasPrefix(name, saved+string(filepath.Separator)) {
+			files[name] = content
+		}
+	}
 	files["HEAD"] = p.git("symbolic-ref", "HEAD") + " " + p.git("rev-parse", "HEAD")
 	files["main"] = p.git("rev-parse", "refs/heads/main")
 	files["other"] = p.git("rev-parse", "refs/heads/agency/other")

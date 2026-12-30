@@ -199,7 +199,8 @@ func waitMerge(ctx context.Context, plan func() (Merge, error), waiting func(why
 }
 
 // ApplyMerge plans the merge again and, if digest is that of the plan, merges
-// the pull request, updates the checkout and removes what the plan holds.
+// the pull request, updates the checkout and removes what the plan holds, each as
+// a saved step that a later call with the same digest takes up.
 // Everything up to the comparison of the digests is read-only. Once the pull
 // request is merged, every error says so; if the checkout or the cleanup failed,
 // it returns what was done and an *UnfinishedMergeError.
@@ -286,7 +287,7 @@ func (s Service) ApplyMerge(ctx context.Context, runID, digest string) (Merged, 
 		release() // finishSaved takes it again, and looks at everything anew.
 		return s.finishSaved(ctx, l, pins)
 	}
-	return finishMerge(ctx, local, m)
+	return s.finishMerge(ctx, l, local, name, m, digest)
 }
 
 // finishSaved does what is left to do locally of a saved merge that is verified.
@@ -310,36 +311,52 @@ func (s Service) finishSaved(ctx context.Context, l loadedRun, pins sdlc.MergePi
 		return left(local.Root, err)
 	}
 	defer release()
+	if err := verifyMerged(ctx, local, r.GitHub, pins.Pull, pins.URL, pins.Commit, pins.BaseBranch); err != nil {
+		return left(local.Root, err)
+	}
+	saved, found, err := peekLocal(l, pins.Digest, true)
+	if err != nil {
+		return left(local.Root, err)
+	}
+	if found {
+		if err := admitLocal(local, l, saved.Pins); err != nil {
+			return left(local.Root, err)
+		}
+		return s.mergeTail(ctx, l, local, r.GitHub, m, saved.Pins, saved)
+	}
 	cleanup, err := s.approvedTail(ctx, local, l.run.RunID, pins)
 	if err != nil {
 		return left(local.Root, err)
 	}
 	m.Cleanup = cleanup
-	return finishMerge(ctx, local, m)
+	return s.finishMerge(ctx, l, local, r.GitHub, m, pins.Digest)
 }
 
-// finishMerge updates the checkout and removes what m holds, after the merge.
-func finishMerge(ctx context.Context, local *repo.Repo, m Merge) (Merged, error) {
-	wctx, wcancel := context.WithTimeout(ctx, mergeTimeout)
-	defer wcancel()
-	done := Merged{Merge: m}
-	var pullErr error
-	on, err := local.CurrentBranch(wctx)
-	switch {
-	case err == nil && on != m.Branch:
-		// The checkout is not touched.
-	default:
-		if err == nil {
-			err = local.PullFastForward(wctx, m.Branch)
-		}
-		pullErr = err
-		done.Updated = err == nil
+// finishMerge saves the local work of the merge m that digest approved, then
+// updates the checkout and removes what m holds.
+func (s Service) finishMerge(ctx context.Context, l loadedRun, local *repo.Repo, name string, m Merge, digest string) (Merged, error) {
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	before, err := local.LocalBranch(rctx, m.Branch)
+	if err != nil {
+		return Merged{Merge: m}, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,
+			Pull: err, Cleanup: errors.New("nothing was removed")}
 	}
+	pins := localPins(m.Cleanup, digest, m.Pull.URL, m.Branch)
+	pins.Update, pins.Before = true, before
+	return s.mergeTail(ctx, l, local, name, m, pins, sdlc.LocalStatus{})
+}
 
-	cleanupErr := m.Cleanup.Remove(ctx)
-	if pullErr != nil || cleanupErr != nil {
+// mergeTail does what is left of the local work pins, which was as before.
+func (s Service) mergeTail(ctx context.Context, l loadedRun, local *repo.Repo, name string, m Merge,
+	pins sdlc.LocalPins, before sdlc.LocalStatus) (Merged, error) {
+	after, runErr := s.runLocal(ctx, l, local, name, pins)
+	report := reportLocal(pins, before, after, runErr)
+	m.Cleanup = report.removed
+	done := Merged{Merge: m, Updated: report.updated}
+	if report.pullErr != nil || report.left != nil {
 		return done, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,
-			Pull: pullErr, Cleanup: cleanupErr}
+			Pull: report.pullErr, Cleanup: report.left}
 	}
 	return done, nil
 }

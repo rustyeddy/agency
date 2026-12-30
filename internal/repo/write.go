@@ -197,6 +197,54 @@ func (r *Repo) PostComment(ctx context.Context, name string, number int, body st
 	return made.ID, nil
 }
 
+// Clean reports whether the checkout has no uncommitted change and no untracked
+// file. It asks the operator's git, with their environment, so that what they
+// ignore is ignored, as it is for the pull. It writes nothing.
+func (r *Repo) Clean(ctx context.Context) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain", "--untracked-files=normal")
+	var out, errb bytes.Buffer
+	cmd.Dir, cmd.Stdout, cmd.Stderr = r.Root, &out, &errb
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errb.String())
+		return false, fmt.Errorf("git status failed: %w: %q", err, msg[:min(len(msg), maxPushMessage)])
+	}
+	return out.Len() == 0, nil
+}
+
+// LocalBranch is the commit of the checkout's branch, or empty if it has none.
+func (r *Repo) LocalBranch(ctx context.Context, branch string) (string, error) {
+	if !ValidBranch(branch) {
+		return "", fmt.Errorf("invalid branch name %q", branch)
+	}
+	ref := "refs/heads/" + branch
+	out, err := r.git(ctx, "for-each-ref", "--format=%(refname) %(objectname)", ref)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if name, sha, ok := strings.Cut(line, " "); ok && name == ref {
+			return sha, nil
+		}
+	}
+	return "", nil
+}
+
+// IsAncestor reports whether the commit old is sha or one of its ancestors. It
+// fails if the checkout lacks either.
+func (r *Repo) IsAncestor(ctx context.Context, old, sha string) (bool, error) {
+	if err := checkSHAs(old, sha); err != nil {
+		return false, err
+	}
+	_, err := r.gitRaw(ctx, "merge-base", "--is-ancestor", old, sha)
+	var exit *exec.ExitError
+	if err != nil && ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // PullFastForward runs "git pull --ff-only origin <branch>" in the checkout. It
 // is the command the operator would type, so unlike every other git process here
 // it has their own environment, and with it their login, settings and hooks.
