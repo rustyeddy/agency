@@ -514,9 +514,8 @@ same digest. One that had not started is then carried out. One that had started
 only reads GitHub: the new commit there is success, and the old one means it was
 not applied, which needs your approval again; anything else stays stopped.
 
-The next revision starts from the newly published head. `merge` and `cleanup`
-are unchanged: `merge` accepts only a pull request whose head is the **run's**
-commit, so merge a revised pull request on GitHub, then use `cleanup`.
+The next revision starts from the newly published head. [`merge`](#merge) then
+merges the last **published** revision, and [`cleanup`](#clean-up) is unchanged.
 
 ## Publish
 
@@ -743,8 +742,9 @@ one.
 - the run is approved, and your checkout's only `origin` is its repository;
 - the default branch is still at the run's base, and your `origin/<branch>` is at
   it too;
-- GitHub has one open pull request for the run's branch, at the run's commit, as
-  [`publish`](#publish) would reuse it;
+- no revision of the run is unfinished, or ready and not yet published;
+- GitHub has one open pull request for it, at the commit to merge, as
+  [`publish`](#publish) would reuse it (see below);
 - GitHub says that it is mergeable (if it is still working that out, try again
   shortly);
 - every check run of the commit is completed as `success`, `neutral` or
@@ -753,6 +753,15 @@ one.
   `none reported`;
 - the repository allows a merge commit or, failing that, a squash;
 - the run could be [cleaned up](#clean-up).
+
+**Which commit and pull request.** The commit to merge is that of the last
+published [revision](#revise-a-published-run), or the run's own if none was
+published. A published revision must still have its recorded approving review and
+passed checks. A rejected revision is passed over, but the cleanup refuses any
+work it left behind. If the journal records which pull request the run was
+published as, only that number is taken, and GitHub's branch must be at the
+commit too. A run with a revision must have that record. A run with neither is
+matched by its branch, as before.
 
 **`--wait`** delays the preview while a check is not finished, or GitHub is still
 working out whether the pull request is mergeable. It looks every 15 seconds, for
@@ -768,24 +777,62 @@ that GitHub adds only after all others have finished may be missed, as without
 **After your yes, or with `--approve`**, if nothing that the digest covers has
 changed, it:
 
-1. marks the pull request ready, if it is a draft;
-2. asks GitHub once to merge it, only if its head is still the run's commit. It
-   is not retried: the pull request is then read, to see whether it was merged.
-   If it was not, it may still have been marked ready;
-3. if your checkout is on the default branch, runs
+1. saves the approved request in `journal/sdlc-merge/`, before anything is
+   written to GitHub;
+2. marks the pull request ready, if it is a draft, and reads it back;
+3. reads the pull request, its head, the base and the checks again, and asks
+   GitHub once to merge it, only if its head is still the approved commit. It is
+   not retried: the pull request is then read, and only one that is merged, into
+   the default branch, with that head, counts. If it is not, it may still have
+   been marked ready;
+4. if your checkout is on the default branch, runs
    `git pull --ff-only origin BRANCH` there as you would, with your environment,
    login, git settings and hooks. On another branch, the checkout is not touched;
-4. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
+5. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
    ignored files included.
 
 A failed pull does not stop the cleanup. Any error after the merge says that the
-pull request **is merged**, and names the command that finishes the work. Running
-`merge` again is refused then. If GitHub confirms the merge but gives another
-head than the run's commit, the command stops, and pulls and removes nothing.
+pull request **is merged**, and names the command that finishes the work. A new
+preview is refused then. If GitHub confirms the merge but gives another head
+than the approved commit, the command stops, and pulls and removes nothing.
 Look at the pull request, then finish with the commands that the error names:
 `git pull --ff-only origin BRANCH` in the checkout, and
-[`cleanup`](#clean-up). Nothing is recorded in the journal. It does not turn
-on auto-merge, rebase or change branch protection.
+[`cleanup`](#clean-up). It does not turn on auto-merge, rebase or change branch
+protection.
+
+**If it stops halfway**, or GitHub's answer is lost, run
+`merge ... --approve` with the **same digest**. It takes up the saved request,
+even though the default branch has moved or the pull request is merged by now.
+While that request is not finished, no other digest does anything:
+
+- A request or a step that was saved and never started is carried out, after the
+  same checks as before. If they no longer give the approved digest, nothing is
+  sent.
+- A request to mark the pull request ready that may have been sent is never sent
+  again. If the pull request is seen ready and the checks still pass, the merge
+  goes on; else it stops.
+- A merge request that may have been sent is **never sent again**, even if GitHub
+  plainly refused it, for example by branch protection, and no other preview of
+  this run can send one either. If the pull request is seen merged as approved,
+  the command finishes. Else it stops.
+- After the merge, the checkout is pulled and the work removed only if what there
+  is to remove is what was approved, or nothing is left. Else, and also if the
+  checkout or the journal cannot be read, the command says that the pull request
+  is merged, leaves your local work, and names the commands to run; `cleanup`
+  shows its own preview.
+
+**If it stops**, look at the pull request before you do anything by hand:
+
+- If GitHub could not be read, the outcome is unknown. Approve the same digest
+  again once it can be.
+- If its head or base is no longer the approved one, do not mark it ready or
+  merge it: that work was not approved.
+- A merge request may still take effect after the pull request was read as open.
+  Approve the same digest again to look again.
+- Only after you have verified on GitHub that the same pull request is still open,
+  with the approved commit as its head, into the approved branch and base, mark it
+  ready or merge it yourself. Then approve the same digest, or, once it is merged,
+  use [`cleanup`](#clean-up).
 
 ## Clean up
 
@@ -849,8 +896,10 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 `~/.local/state/agency`:
 
 - `journal/`: the record of every run and revision; `journal/sdlc/` holds each
-  revision's approval and state, and `journal/sdlc-publish/` the [branch and
-  pull request checkpoints](#the-branch-checkpoint) of each first publication.
+  revision's approval and state, `journal/sdlc-publish/` the [branch and
+  pull request checkpoints](#the-branch-checkpoint) of each first publication,
+  and `journal/sdlc-merge/` each run's approved [merge](#merge) and what was
+  verified of it.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.

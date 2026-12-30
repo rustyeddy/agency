@@ -126,7 +126,11 @@ func (f *developFlags) printMerged(stdout io.Writer, done delivery.Merged, unfin
 		b.WriteString("Checkout:     NOT updated\n")
 		// The remote and branch are named: the branch may have no upstream, or
 		// another one. The branch is a ValidBranch, so it needs no quoting.
-		pull := "`git pull --ff-only origin " + unfinished.Branch + "` in " + strconv.Quote(unfinished.Checkout)
+		where := "the checkout"
+		if unfinished.Checkout != "" { // Not known if the repository map could not be read.
+			where = strconv.Quote(unfinished.Checkout)
+		}
+		pull := "`git pull --ff-only origin " + unfinished.Branch + "` in " + where
 		problems = append(problems, fmt.Errorf("the checkout was not updated: %w; finish with %s", pullErr, pull))
 	case done.Updated:
 		b.WriteString("Checkout:     updated with git pull --ff-only\n")

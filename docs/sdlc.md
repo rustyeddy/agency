@@ -356,7 +356,47 @@ must be idempotent.
   and `out.Found` if this call found one after the request may have been sent.
   `recorded` and `existing` are final.
 
+## Embedded durable merge
+
+[`agency develop merge`](develop.md#merge) merges on GitHub through a definition
+of its own. The host selects the commit, which after a
+[revision](develop.md#revise-a-published-run) is the last published one, and has
+the operator approve it. It gives `OpenMerge` a store, one instance ID per run
+and a `MergeHost`; `Request` then takes the `MergePins` (the approved digest, the
+run, repository, pull request number, head, base branch and commit, method and
+cleanup digest) and whether the pull request is a draft.
+
+```go
+w, err := sdlc.OpenMerge(sdlc.MergeConfig{Store: store, Instance: id, Host: host})
+defer w.Close()
+status, err := w.Request(ctx, pins, draft) // only after approval
+// After a restart, with the same approval:
+status, err = w.Run(ctx, pins.Digest)
+```
+
+The host's `Check` and `Read` only read; `Read` takes the pinned number, never
+the branch, and `Check` returns the pull request as it judged it. `MarkReady` and
+`Merge` send one request each, and `Merge` pins the head.
+
+- The states are `approved`, `readying`, `merging`, `merged` and `diverged`. The
+  pins are saved before either write. `PeekMerge` reads a saved merge without
+  opening it. An error from `Request` or `Run` means the outcome is not verified.
+- `Active` says that a saved request has not come to an end, which may be so
+  while the state is still `approved`. Then only the same approval takes it up:
+  `Run` with its digest, or `Request` with its pins.
+- `Check` runs before readiness, again before the merge is scheduled, and again
+  before it is sent; the last two refuse a draft. A failure returns to `approved`
+  with `Refused` saying why, and a new `Request` may follow, with other pins.
+- Only the same pull request read as merged, into the approved base branch and
+  with the approved head, ends in `merged`, with `Evidence`. Merged otherwise it
+  is `diverged`.
+- A started step is only reconciled by reading. A pull request seen ready
+  advances to the merge; one seen merged ends the merge. Anything else, an open
+  pull request after a merge request included, pauses, and nothing is sent again.
+- The workflow does nothing locally. What the host does after `merged` is its
+  own task.
+
 ## Not in this step
 
-Replacing a plan, starting work because a comment appeared, merge
-authorization, rollbacks and a daemon.
+Replacing a plan, starting work because a comment appeared, automatic merge,
+rollbacks and a daemon.

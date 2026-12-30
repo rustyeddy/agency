@@ -16,6 +16,9 @@ type Saved[C any] struct {
 	State   engine.State
 	Data    C
 
+	// Events are the accepted events not yet processed, oldest first.
+	Events []engine.Event
+
 	// Actions are the unfinished actions, in execution order.
 	Actions []PendingAction
 }
@@ -51,6 +54,9 @@ func Peek[C any](dir, instance string) (Saved[C], bool, error) {
 		return none, false, err
 	}
 	saved := Saved[C]{Version: string(snap.Version), State: engine.State(snap.State), Data: data}
+	for _, stored := range snap.Inbox {
+		saved.Events = append(saved.Events, stored.event())
+	}
 	for _, a := range snap.Actions {
 		if a.Status != statusDone {
 			saved.Actions = append(saved.Actions, PendingAction{Started: a.Status == statusStarted,
