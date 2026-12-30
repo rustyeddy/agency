@@ -149,6 +149,19 @@ func TestOtherPinsAreRefused(t *testing.T) {
 	}
 }
 
+func TestReturnedPinsAreACopy(t *testing.T) {
+	w := open(t, newStore(t, t.TempDir()), &host{})
+	s, err := w.Request(t.Context(), pins())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Pins.Checkout[0], s.Pins.Path[0] = 'x', 'x'
+	s, err = w.Request(t.Context(), pins())
+	if err != nil || !s.Pins.Equal(pins()) {
+		t.Errorf("%+v: %v", s, err)
+	}
+}
+
 func TestRefusalIsFinal(t *testing.T) {
 	h := &host{result: Result{Refused: "no"}}
 	w := open(t, newStore(t, t.TempDir()), h)

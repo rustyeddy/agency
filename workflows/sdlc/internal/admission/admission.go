@@ -158,8 +158,13 @@ func (a adapter) Reconcile(ctx context.Context, scheduled engine.ScheduledAction
 }
 
 func definition() (*engine.Definition[data], error) {
-	// The pins are never changed.
-	clone := func(d data) data { return d }
+	// A status gives out the pins, so it must not share the paths with what is
+	// saved: a later Request compares against them.
+	clone := func(d data) data {
+		d.Pins.Checkout = bytes.Clone(d.Pins.Checkout)
+		d.Pins.Path = bytes.Clone(d.Pins.Path)
+		return d
+	}
 	finished := func(refused bool) engine.Guard[data] {
 		return func(_ data, e engine.Event) bool {
 			v, err := result.Decode[Result](e)
