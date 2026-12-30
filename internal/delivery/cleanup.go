@@ -159,6 +159,9 @@ func (s Service) ApplyCleanup(ctx context.Context, runID, digest string) (Cleanu
 	if digest != fresh.Digest() {
 		return fresh, ErrNotApproved
 	}
+	if err := fresh.Mark(); err != nil {
+		return fresh, fmt.Errorf("%w; nothing was removed", err)
+	}
 	pins := localPins(fresh.Cleanup, digest, fresh.PullURL, fresh.defaultBranch)
 	return s.cleanupTail(ctx, l, local, name, pins, sdlc.LocalStatus{})
 }

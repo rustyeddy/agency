@@ -146,6 +146,40 @@ func TestDevelopCleanupInterruptedReplaced(t *testing.T) {
 	}
 }
 
+// The mark tells a replacement apart even where the filesystem records nothing
+// that does, as when it gives the same inode and coarse file times.
+func TestDevelopCleanupInterruptedUnmarked(t *testing.T) {
+	p := newCleanupRig(t)
+	_, digest := p.cleanupDigest()
+	resume := p.interrupt(":")
+	if out, err := p.cleanup("--approve", digest); err == nil {
+		t.Fatalf("no error\n%s", out)
+	}
+	resume()
+	admin := p.git("-C", p.run.Worktree.Path, "rev-parse", "--absolute-git-dir")
+	if err := os.Remove(filepath.Join(admin, "agency-cleanup")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := p.cleanup("--approve", digest)
+	if err == nil || out != "" || !strings.Contains(err.Error(), "changed since the plan") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	p.stillThere()
+}
+
+// A replacement made between the preview and the approval needs a new preview.
+func TestDevelopCleanupReplacedAfterPreview(t *testing.T) {
+	p := newCleanupRig(t)
+	_, digest := p.cleanupDigest()
+	p.git("worktree", "remove", p.run.Worktree.Path)
+	time.Sleep(50 * time.Millisecond) // File times are coarse.
+	p.git("worktree", "add", "-q", p.run.Worktree.Path, p.branch)
+	if out, err := p.cleanup("--approve", digest); err == nil {
+		t.Fatalf("no error\n%s", out)
+	}
+	p.stillThere()
+}
+
 // After the worktree is gone, a branch that was taken or that advanced is kept.
 func TestDevelopCleanupInterruptedBranchChanged(t *testing.T) {
 	p := newCleanupRig(t)
@@ -251,6 +285,26 @@ func TestDevelopMergeInterruptedUpdate(t *testing.T) {
 	}
 	if len(p.calls("put")) != 1 {
 		t.Error("sent again")
+	}
+	p.cleanedUp()
+}
+
+// A pull that was cut short before it moved the branch, after which the checkout
+// was switched, is not taken for one to skip.
+func TestDevelopMergeInterruptedBeforeUpdateSwitched(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	p.interruptedPull(digest)
+	p.git("reset", "-q", "--hard", p.run.Plan.Base) // Where the branch was.
+	p.git("switch", "-q", "-c", "elsewhere")
+	out, err := p.merge("--approve", digest)
+	if err == nil || !strings.Contains(err.Error(), "Nothing is overwritten") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	p.stillThere()
+	p.git("switch", "-q", "main")
+	if out, err := p.merge("--approve", digest); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
 	p.cleanedUp()
 }

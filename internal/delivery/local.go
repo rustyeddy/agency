@@ -43,7 +43,7 @@ func localPins(c develop.Cleanup, digest, url, branch string) sdlc.LocalPins {
 	p := sdlc.LocalPins{Digest: digest, RunID: c.RunID, Repo: c.Repo, Checkout: []byte(c.Checkout()),
 		Pull: c.Pull, URL: url, Head: c.Head, Branch: branch, Cleanup: c.Digest()}
 	for _, i := range c.Items {
-		item := sdlc.LocalItem{Path: []byte(i.Path), Branch: i.Branch, Worktree: []byte(i.Worktree), Commit: i.Commit, ID: i.ID}
+		item := sdlc.LocalItem{Path: []byte(i.Path), Branch: i.Branch, Worktree: []byte(i.Worktree), Commit: i.Commit, ID: i.ID, Mark: i.Mark}
 		for _, name := range i.Ignored {
 			item.Ignored = append(item.Ignored, []byte(name))
 		}
@@ -53,7 +53,7 @@ func localPins(c develop.Cleanup, digest, url, branch string) sdlc.LocalPins {
 }
 
 func cleanupItem(i sdlc.LocalItem) develop.CleanupItem {
-	item := develop.CleanupItem{Path: string(i.Path), Branch: i.Branch, Worktree: string(i.Worktree), Commit: i.Commit, ID: i.ID}
+	item := develop.CleanupItem{Path: string(i.Path), Branch: i.Branch, Worktree: string(i.Worktree), Commit: i.Commit, ID: i.ID, Mark: i.Mark}
 	for _, name := range i.Ignored {
 		item.Ignored = append(item.Ignored, string(name))
 	}
@@ -404,13 +404,18 @@ func (h *localHost) Look(ctx context.Context, p sdlc.LocalPins, kind sdlc.LocalK
 // updated reports whether a started update of the checkout is seen to be done:
 // the checkout is on the branch, which moved forward from where it was to the
 // tip read after the merge, or past it along GitHub's. False with no error means
-// that the branch is where it was, so that the update may be tried.
+// that the checkout is still on the branch and that is where it was, or that
+// there is no such branch, so that the update may be tried. A switched checkout
+// is an error even if the branch did not move.
 func (h *localHost) updated(ctx context.Context, p sdlc.LocalPins) (bool, error) {
 	tip, err := h.local.LocalBranch(ctx, p.Branch)
-	if err != nil || tip == p.Before {
+	if err != nil || tip == "" && p.Before == "" {
 		return false, err
 	}
 	on, err := h.local.CurrentBranch(ctx)
+	if err == nil && on == p.Branch && tip == p.Before {
+		return false, nil
+	}
 	var remote string
 	if err == nil {
 		remote, err = h.local.BranchSHA(ctx, h.name, p.Branch)

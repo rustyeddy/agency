@@ -344,9 +344,13 @@ func (s Service) finishSaved(ctx context.Context, l loadedRun, pins sdlc.MergePi
 func (s Service) finishMerge(ctx context.Context, l loadedRun, local *repo.Repo, name string, m Merge, digest string) (Merged, error) {
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
+	err := m.Cleanup.Mark()
+	if err != nil {
+		return Merged{Merge: m}, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,
+			Pull: errors.New("it was not tried"), Cleanup: fmt.Errorf("%w; nothing was removed", err)}
+	}
 	pins := localPins(m.Cleanup, digest, m.Pull.URL, m.Branch)
 	pins.Update = true
-	var err error
 	pins.Before, pins.Tip, err = (&localHost{local: local, name: name}).Refs(rctx, pins)
 	if err != nil {
 		return Merged{Merge: m}, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,

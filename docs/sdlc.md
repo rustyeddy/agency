@@ -405,7 +405,8 @@ approve the plan, gives `OpenLocal` a store, one instance ID for each run and
 approval and a `LocalHost`, and passes `Request` the `LocalPins`: the approval's
 digest, the run, repository, canonical checkout, merged pull request, head and
 default branch, the items to remove, each worktree with what tells it from a
-replacement, and their digest, and, for an update, the commit the branch was at
+replacement (its filesystem identity, which the digest covers, and a mark left in
+git's directory of it after approval), and their digest, and, for an update, the commit the branch was at
 and GitHub's after the merge.
 
 ```go

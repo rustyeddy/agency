@@ -48,6 +48,7 @@ type Item struct {
 	Ignored  [][]byte `json:"ignored"`
 	Commit   string   `json:"commit"` // Empty if there is no branch to delete.
 	ID       string   `json:"id"`     // Tells the worktree from a replacement.
+	Mark     string   `json:"mark"`   // As ID, left in git's directory of it.
 }
 
 // Pins is the local work as it was approved.

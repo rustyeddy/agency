@@ -5,6 +5,7 @@ package develop
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -41,9 +42,13 @@ type CleanupItem struct {
 	Worktree string   // The worktree to remove, as git lists it; empty if gone.
 	Ignored  []string // Its ignored paths, which are deleted with it.
 	Commit   string   // The branch's commit; empty if the branch is gone.
-	// ID tells the worktree from another made later at the same path; empty
-	// without a worktree. It is not part of the digest.
+	// ID tells the worktree from another made later at the same path, as far as
+	// the filesystem can; empty without a worktree. It is part of the digest.
 	ID string
+	// Mark is what Cleanup.Mark left in git's directory of the worktree, which a
+	// worktree made later does not have; empty if it was not marked. It is not
+	// part of the digest.
+	Mark string
 }
 
 // UnknownOutcomeError is that of a removal whose write was started and may or may
@@ -62,9 +67,9 @@ func (c Cleanup) Empty() bool {
 // Digest is the lowercase hex SHA-256 of what would be removed, made as that of
 // a publish proposal is.
 func (c Cleanup) Digest() string {
-	fields := []string{"agency/develop/cleanup/v1", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, c.checkout, strconv.Itoa(len(c.Items))}
+	fields := []string{"agency/develop/cleanup/v2", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, c.checkout, strconv.Itoa(len(c.Items))}
 	for _, i := range c.Items {
-		fields = append(fields, i.Worktree, strconv.Itoa(len(i.Ignored)))
+		fields = append(fields, i.Worktree, i.ID, strconv.Itoa(len(i.Ignored)))
 		fields = append(fields, i.Ignored...)
 		fields = append(fields, i.Branch, i.Commit)
 	}
@@ -169,7 +174,7 @@ func (c Cleanup) Checkout() string { return c.checkout }
 
 // WithoutWorktree is the item as it is to be once its worktree is removed.
 func (i CleanupItem) WithoutWorktree() CleanupItem {
-	i.Worktree, i.Ignored, i.ID = "", nil, ""
+	i.Worktree, i.Ignored, i.ID, i.Mark = "", nil, "", ""
 	return i
 }
 
@@ -177,7 +182,8 @@ func (i CleanupItem) WithoutWorktree() CleanupItem {
 // only reads.
 func (c Cleanup) Untouched(ctx context.Context, item CleanupItem) error {
 	now, err := c.look(ctx, item.Path, item.Branch)
-	if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || now.ID != item.ID || !slices.Equal(now.Ignored, item.Ignored)) {
+	if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || now.ID != item.ID ||
+		item.Mark != "" && now.Mark != item.Mark || !slices.Equal(now.Ignored, item.Ignored)) {
 		err = fmt.Errorf("worktree %q or branch %s changed since the plan", item.Path, item.Branch)
 	}
 	return err
@@ -376,7 +382,11 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 		return item, fmt.Errorf("worktree %q holds the current directory: leave it first", path)
 	}
 	item.Worktree = real
-	if item.ID, err = identity(real); err != nil {
+	var admin string
+	if item.ID, admin, err = identity(real); err != nil {
+		return item, fmt.Errorf("worktree %q: %w", path, err)
+	}
+	if item.Mark, err = readMark(admin); err != nil {
 		return item, fmt.Errorf("worktree %q: %w", path, err)
 	}
 	item.Ignored, err = unchanged(ctx, real)
@@ -384,22 +394,94 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 }
 
 // identity is made of the ".git" file of the linked worktree at dir, which git
-// writes when it adds the worktree: its content and when it was written.
-func identity(dir string) (string, error) {
+// writes when it adds the worktree: its content, when it was written and its
+// inode, with that of dir. It also returns git's directory of the worktree,
+// which that file names. It only reads.
+func identity(dir string) (id, admin string, err error) {
 	name := filepath.Join(dir, ".git")
 	fi, err := os.Lstat(name)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", name)
+		return "", "", fmt.Errorf("%q is not a regular file", name)
 	}
 	data, err := os.ReadFile(name)
 	if err != nil {
+		return "", "", err
+	}
+	admin, ok := strings.CutPrefix(strings.TrimRight(string(data), "\r\n"), "gitdir: ")
+	if !ok {
+		return "", "", fmt.Errorf("%q does not name a git directory", name)
+	}
+	if !filepath.IsAbs(admin) {
+		admin = filepath.Join(dir, admin)
+	}
+	di, err := os.Lstat(dir)
+	if err != nil {
+		return "", "", err
+	}
+	dev, ino := fileID(fi)
+	_, dirIno := fileID(di)
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d:%d:%d:%d:%s", fi.ModTime().UnixNano(), dev, ino, dirIno, data))
+	return hex.EncodeToString(sum[:]), admin, nil
+}
+
+// markFile is the file, in git's directory of a worktree, that Mark leaves.
+// git deletes it with the worktree.
+const markFile = "agency-cleanup"
+
+func readMark(admin string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(admin, markFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+// Mark gives each worktree of c a random mark, or takes the one it has, so that
+// a removal that is taken up later can tell it from a replacement whatever the
+// filesystem records. It writes into git's directory of the worktree, so it is
+// only for an approved plan.
+func (c *Cleanup) Mark() error {
+	c.Items = slices.Clone(c.Items)
+	for n, item := range c.Items {
+		if item.Worktree == "" {
+			continue
+		}
+		id, admin, err := identity(item.Worktree)
+		if err == nil && id != item.ID {
+			err = errors.New("it changed since the plan")
+		}
+		if err == nil {
+			c.Items[n].Mark, err = mark(admin)
+		}
+		if err != nil {
+			return fmt.Errorf("worktree %q: %w", item.Path, err)
+		}
+	}
+	return nil
+}
+
+// mark is the mark in admin, which it makes if there is none. One that is there
+// is never overwritten.
+func mark(admin string) (string, error) {
+	if have, err := readMark(admin); err != nil || have != "" {
+		return have, err
+	}
+	f, err := os.OpenFile(filepath.Join(admin, markFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(fmt.Appendf(nil, "%d:%s", fi.ModTime().UnixNano(), data))
-	return hex.EncodeToString(sum[:]), nil
+	made := rand.Text()
+	_, err = f.WriteString(made)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(f.Name()))
+	}
+	return made, nil
 }
 
 // merged fails unless commit is an ancestor of the merged head.

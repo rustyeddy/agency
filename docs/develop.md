@@ -875,6 +875,11 @@ more); the digest covers them all, including every file in a directory that git
 names as a whole. git does not report named pipes, sockets and the like, so one
 in a worktree is deleted without being listed.
 
+The digest also covers which worktree is at each path, told by its `.git` file,
+that file's time and inode and the directory's inode, so one made anew after the
+preview needs a new preview. A filesystem that gives the new one the same inodes
+and, with coarse file times, the same time, cannot show it.
+
 **It removes**, for each session, the worktree (`git worktree remove`, never
 with `--force`) and then the branch, only if it is still at the same commit.
 Parent directories and the journal's record stay.
@@ -925,8 +930,9 @@ Approving the **same digest** again takes up only what is left of that plan:
 - A step that failed, or was not tried, is tried again after the same checks as
   before: a new file, another list of ignored files, a changed or checked-out
   branch, another worktree of the branch, or a worktree made anew at the same
-  path stops it. A new worktree is told by its `.git` file and when that was
-  written, which are saved with the plan.
+  path stops it. Before the plan is saved, a random mark is written to the file
+  `agency-cleanup` in git's directory of each worktree. git deletes it with the
+  worktree, so a new one does not have it.
 - A removal that was started and not saved as finished, or that failed after git
   may have changed something, counts as done only if git no longer lists the
   worktree **and** nothing is at its path, or the branch is gone. It is done again
@@ -937,9 +943,10 @@ Approving the **same digest** again takes up only what is left of that plan:
   and on GitHub, and pulls only if the checkout's is still there. A try that was
   started counts as done only if the checkout is on the default branch, and that
   moved forward from where it was to the saved GitHub tip, or past it along
-  GitHub's branch. If it did not move, it is tried again. Anything else, such as
-  another branch checked out or a commit short of the saved tip, stops the
-  command, and nothing is overwritten.
+  GitHub's branch. If the checkout is on it and it did not move, it is tried
+  again. Anything else, such as another branch checked out, even if the default
+  branch did not move, or a commit short of the saved tip, stops the command, and
+  nothing is overwritten.
 
 A new preview of `cleanup` shows what still exists, and is approved by its own
 digest. It does not pull.
