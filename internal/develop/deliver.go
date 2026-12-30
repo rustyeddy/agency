@@ -94,6 +94,11 @@ type DeliverOptions struct {
 	// doing it itself; what it made is then read back (see Admission.Look). It
 	// is not recorded.
 	Admit func(context.Context, Admission) error
+
+	// Validate, if not nil, has each committed candidate checked and reviewed
+	// through the callbacks of the Validation, in place of Deliver calling them
+	// itself. What it returns must be what they recorded. It is not recorded.
+	Validate func(context.Context, Validation) (ValidationState, error)
 }
 
 // Call is one model call that was made.
@@ -386,6 +391,8 @@ type delivery struct {
 	planOut map[string]error
 	// revision is set for a revision of a published run; see Revise.
 	revision *Revision
+	// validations counts those of this session.
+	validations int
 }
 
 // validate checks what can be checked before anything is written.
@@ -542,18 +549,11 @@ func (d *delivery) rounds(ctx context.Context) error {
 		// Results of an earlier session do not count.
 		r.Checks, r.Verdict = nil, nil
 		head := r.Commit
-		failed, err := d.check(ctx, i, head, r)
+		state, err := d.validateRound(ctx, i, head, previous, r)
 		if err != nil {
 			return err
 		}
-		if failed {
-			continue
-		}
-		blocked, err := d.review(ctx, i, head, previous, r)
-		if err != nil {
-			return err
-		}
-		if !blocked {
+		if state == ValidationApproved {
 			beforeApproval()
 			if err := ctx.Err(); err != nil {
 				return err

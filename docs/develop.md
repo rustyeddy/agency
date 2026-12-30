@@ -397,6 +397,13 @@ that was created and later removed is not made again.
 
 `resume` is unchanged: it always makes a new worktree, on the `-r2` branch.
 
+**Validations.** Before the checks and review of a committed candidate, `start`
+and `resume` save its SHA and the check commands in `journal/sdlc-validate/`. A
+resumed round runs fresh checks and review under a new instance, without calling
+the coder again for that commit. An unfinished action is left as it is and never
+replayed. The delivery journal remains the only record of calls, cost and resume
+state.
+
 ## Revise a published run
 
 After [`publish`](#publish), you can have selected feedback on the pull request
