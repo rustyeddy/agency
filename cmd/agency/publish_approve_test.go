@@ -438,6 +438,35 @@ func TestDevelopPublishPostFails(t *testing.T) {
 	})
 }
 
+// A push whose effect cannot be seen opens no pull request and is not made
+// again; the branch on GitHub at the commit completes it.
+func TestDevelopPublishUnverifiedTopic(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	before := p.refs()
+	pushes := 0
+	pushURL = func(string) string {
+		pushes++
+		return filepath.Join(p.bare, "none")
+	}
+	for range 2 {
+		out, err := p.publish(digest)
+		if err == nil || out != "" || len(p.posts()) != 0 || p.refs() != before || pushes != 1 {
+			t.Fatalf("%v, %d pushes, %d posts\n%s", err, pushes, len(p.posts()), out)
+		}
+		for _, want := range []string{p.branch, p.head, "no draft pull request was opened", "not verified"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error lacks %q: %v", want, err)
+			}
+		}
+	}
+	p.git("push", "-q", p.bare, p.head+":refs/heads/"+p.branch)
+	out, err := p.publish(digest)
+	if err != nil || !strings.Contains(out, "(was already there)") || !strings.Contains(out, "(opened; a draft)") || pushes != 1 {
+		t.Fatalf("%v, %d pushes\n%s", err, pushes, out)
+	}
+}
+
 func TestDevelopPublishReadsBack(t *testing.T) {
 	for name, c := range map[string]struct{ old, new, want string }{
 		"not a draft":    {`"draft":true`, `"draft":false`, "not a draft"},

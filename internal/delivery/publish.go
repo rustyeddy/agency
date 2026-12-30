@@ -138,11 +138,15 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 		}
 		return nil
 	}
-	pr, how, err := s.send(wctx, local, t.GitHub, proposal, remote, record)
+	pushed, err := s.publishTopic(wctx, local, t.GitHub, proposal)
+	if err != nil {
+		return Published{}, err
+	}
+	pr, how, err := s.openPull(wctx, local, t.GitHub, proposal, remote, record)
 	if err != nil {
 		return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: err}
 	}
-	return Published{Proposal: proposal, Pull: pr, Pushed: !remote.Branch, How: how}, nil
+	return Published{Proposal: proposal, Pull: pr, Pushed: pushed, How: how}, nil
 }
 
 // recordPublication keeps which pull request the run was published as; the first
@@ -288,21 +292,13 @@ const (
 	pullFound = "found after the request to open it failed"
 )
 
-// send pushes the proposal's branch, unless remote has it, and opens its draft
-// pull request, unless remote has one. It returns the pull request as read back,
-// and how it came by it. opened is given the number of a pull request that it
-// opens, as soon as GitHub has answered with it.
-func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote,
+// openPull opens the draft pull request of the proposal's branch, which GitHub
+// must have, unless there is one. It returns the pull request as read back, and
+// how it came by it. remote is what GitHub had before the branch was published.
+// opened is given the number of a pull request that it opens, as soon as GitHub
+// has answered with it.
+func (s Service) openPull(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote,
 	opened func(number int) error) (*repo.PullRequest, string, error) {
-	if !remote.Branch {
-		url := "https://github.com/" + name + ".git"
-		if s.PushURL != nil {
-			url = s.PushURL(name)
-		}
-		if err := local.Push(ctx, url, p.Commit, p.Branch); err != nil {
-			return nil, "", err
-		}
-	}
 	there, err := local.ReadBranch(ctx, name, p.Branch, p.Commit)
 	if err != nil {
 		return nil, "", err
@@ -311,9 +307,17 @@ func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publ
 		return nil, "", fmt.Errorf("GitHub does not show branch %s at %s", p.Branch, p.Commit)
 	}
 
+	// Looked at again: one may have been opened since remote was read.
+	seen, err := local.ReadPull(ctx, name, p.Branch)
+	if err != nil {
+		return nil, "", err
+	}
+	if seen == nil {
+		seen = remote.Pull
+	}
 	number, how := 0, pullOpened
-	if remote.Pull != nil {
-		number, how = remote.Pull.Number, pullReused
+	if seen != nil {
+		number, how = seen.Number, pullReused
 	} else {
 		var made repo.PullRequest
 		out, err := local.CreateDraft(ctx, name, p.BaseBranch, p.Branch, p.Title, p.Body)
