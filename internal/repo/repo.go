@@ -2,7 +2,7 @@
 // reads its settings and instruction files from the base commit (never from the
 // working tree), resolves the pull request being reviewed, and checks the
 // result when the run ends. Only PullFastForward writes to the checkout, and
-// only Push, CreateDraft, MarkReady, MergePull and PostComment write to GitHub:
+// only Push, PushFastForward, CreateDraft, MarkReady, MergePull and PostComment write to GitHub:
 // they publish, merge and post for the operator, and are not tools.
 //
 // All reads go through git objects at pinned commits, so they cannot leave the

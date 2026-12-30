@@ -23,6 +23,11 @@ type Publication struct {
 	Proposal publish.Proposal
 	Remote   repo.OnRemote     // What GitHub has already.
 	Findings []develop.Finding // Of the approving review; no part of the proposal.
+
+	// Update is set if the run has a revision: it is what would be published
+	// then, and of the fields above only Findings and Proposal.Branch are set.
+	Update  *publish.Update
+	Applied bool // GitHub has the update's new commit already.
 }
 
 // Published is what ApplyPublish did.
@@ -31,6 +36,8 @@ type Published struct {
 	Pull     *repo.PullRequest // As read back.
 	Pushed   bool              // False if GitHub had the branch already.
 	How      string            // How the pull request was come by, in words.
+	// Update is set if a revision was published: then Pull and How are not.
+	Update *publish.Update
 }
 
 // UnfinishedPublishError is that of a publish that failed once its writes could
@@ -48,14 +55,51 @@ func (e *UnfinishedPublishError) Unwrap() error { return e.Err }
 
 // PlanPublish returns what a publish of the run would do. It only reads.
 func (s Service) PlanPublish(ctx context.Context, runID string) (Publication, error) {
+	update, revised, err := s.revisedRun(runID)
+	if err != nil {
+		return Publication{}, err
+	}
+	if revised {
+		planned, err := s.planUpdate(ctx, update)
+		return planned.publication, err
+	}
 	plan, _, err := s.planPublish(ctx, runID)
 	return plan, err
+}
+
+// revisedRun reads the run and whether it has revisions, which a publish is then
+// of. A run without any is left to the first publication.
+func (s Service) revisedRun(runID string) (loadedRun, bool, error) {
+	dir, j, err := s.ExistingJournal()
+	if err != nil {
+		return loadedRun{}, false, err
+	}
+	run, err := develop.Load(j, runID)
+	if err != nil {
+		return loadedRun{}, false, err
+	}
+	attempts, err := revisions(dir, j, run)
+	if err != nil {
+		return loadedRun{}, false, err
+	}
+	return loadedRun{dir: dir, journal: j, run: run, attempts: attempts}, len(attempts) > 0, nil
 }
 
 // ApplyPublish plans the publish again and, if digest is that of the proposal,
 // publishes it. Everything up to the comparison of the digests is read-only. An
 // error from the writes on is an *UnfinishedPublishError.
 func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Published, error) {
+	update, revised, err := s.revisedRun(runID)
+	if err != nil {
+		return Published{}, err
+	}
+	if revised {
+		planned, err := s.planUpdate(ctx, update)
+		if err != nil {
+			return Published{}, err
+		}
+		return s.applyUpdate(ctx, planned, digest)
+	}
 	plan, local, err := s.planPublish(ctx, runID)
 	if err != nil {
 		return Published{}, err
@@ -85,11 +129,34 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 	if now != proposal.BaseBranch {
 		return Published{}, fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, proposal.BaseBranch)
 	}
-	pr, how, err := s.send(wctx, local, t.GitHub, proposal, remote)
+	// Only the number that GitHub gave for the pull request it opened says which
+	// one is the run's. One found instead may copy all of its text, so it is
+	// never recorded.
+	record := func(number int) error {
+		if err := s.recordPublication(runID, proposal, number); err != nil {
+			return fmt.Errorf("record the publication as pull request %d: %w", number, err)
+		}
+		return nil
+	}
+	pr, how, err := s.send(wctx, local, t.GitHub, proposal, remote, record)
 	if err != nil {
 		return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: err}
 	}
 	return Published{Proposal: proposal, Pull: pr, Pushed: !remote.Branch, How: how}, nil
+}
+
+// recordPublication keeps which pull request the run was published as; the first
+// record of a run stands.
+func (s Service) recordPublication(runID string, p publish.Proposal, number int) error {
+	dir, err := s.JournalPath()
+	if err != nil {
+		return err
+	}
+	j, _, err := s.openJournal(dir)
+	if err != nil {
+		return err
+	}
+	return appendOnce(j, publicationKind, runID, publicationRecord{Repo: p.Repo, Pull: number, Branch: p.Branch, Commit: p.Commit})
 }
 
 // planPublish is PlanPublish, which also returns the opened checkout.
@@ -128,35 +195,13 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	if err != nil {
 		return none, nil, err
 	}
-	required, _, err := local.ChecksAt(rctx, run.Plan.Base, baseBranch)
-	if err != nil {
-		return none, nil, err
-	}
-	if err := publish.Evidence(run, required); err != nil {
-		return none, nil, fmt.Errorf("run %s cannot be published: %w", runID, err)
-	}
 	branch := run.Worktree.Branch
-	if err := local.BranchIs(rctx, branch, run.Commit); err != nil {
-		return none, nil, err
-	}
-	line, err := local.Commits(rctx, run.Plan.Base, run.Commit)
+	commits, files, err := publicationEvidence(rctx, local, run, publicationRange{
+		subject: "run " + runID, planBase: run.Plan.Base, baseBranch: baseBranch,
+		from: run.Plan.Base, to: run.Commit, branch: branch,
+	})
 	if err != nil {
 		return none, nil, err
-	}
-	changed, err := local.ChangedFiles(rctx, run.Plan.Base, run.Commit)
-	if err != nil {
-		return none, nil, err
-	}
-	commits := make([]publish.Commit, len(line))
-	for i, c := range line {
-		commits[i] = publish.Commit(c)
-	}
-	files := make([]publish.File, len(changed))
-	for i, c := range changed {
-		files[i] = publish.File(c)
-	}
-	if err := scanCommits(rctx, local, run.Plan.Base, line); err != nil {
-		return none, nil, fmt.Errorf("run %s cannot be published: %w", runID, err)
 	}
 	remote, err := local.ReadRemote(rctx, t.GitHub, branch, run.Commit)
 	if err != nil {
@@ -166,6 +211,54 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	// Evidence has seen that the last round has an approving verdict.
 	findings := run.Rounds[len(run.Rounds)-1].Verdict.Findings
 	return Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings}, local, nil
+}
+
+// publicationRange is what one publication would publish.
+type publicationRange struct {
+	subject    string // Of a refusal.
+	planBase   string // The original plan's, whose checks are required.
+	baseBranch string
+	from, to   string // The commits after from, to to.
+	branch     string // The local branch that must be at to; empty if it need not.
+}
+
+// publicationEvidence fails unless report passed the required checks and its
+// review, and the commits of r pass the scan. It returns those commits and the
+// files they change.
+func publicationEvidence(ctx context.Context, local *repo.Repo, report develop.Report, r publicationRange) ([]publish.Commit, []publish.File, error) {
+	required, _, err := local.ChecksAt(ctx, r.planBase, r.baseBranch)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := publish.Evidence(report, required); err != nil {
+		return nil, nil, fmt.Errorf("%s cannot be published: %w", r.subject, err)
+	}
+	if r.branch != "" {
+		if err := local.BranchIs(ctx, r.branch, r.to); err != nil {
+			return nil, nil, err
+		}
+	}
+	// It fails unless to descends from from in one line.
+	line, err := local.Commits(ctx, r.from, r.to)
+	if err != nil {
+		return nil, nil, err
+	}
+	changed, err := local.ChangedFiles(ctx, r.from, r.to)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := scanCommits(ctx, local, r.from, line); err != nil {
+		return nil, nil, fmt.Errorf("%s cannot be published: %w", r.subject, err)
+	}
+	commits := make([]publish.Commit, len(line))
+	for i, c := range line {
+		commits[i] = publish.Commit(c)
+	}
+	files := make([]publish.File, len(changed))
+	for i, c := range changed {
+		files[i] = publish.File(c)
+	}
+	return commits, files, nil
 }
 
 // baseStill returns the name of the default branch of the repository, and fails
@@ -197,8 +290,10 @@ const (
 
 // send pushes the proposal's branch, unless remote has it, and opens its draft
 // pull request, unless remote has one. It returns the pull request as read back,
-// and how it came by it.
-func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote) (*repo.PullRequest, string, error) {
+// and how it came by it. opened is given the number of a pull request that it
+// opens, as soon as GitHub has answered with it.
+func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote,
+	opened func(number int) error) (*repo.PullRequest, string, error) {
 	if !remote.Branch {
 		url := "https://github.com/" + name + ".git"
 		if s.PushURL != nil {
@@ -239,6 +334,9 @@ func (s Service) send(ctx context.Context, local *repo.Repo, name string, p publ
 				return nil, "", fmt.Errorf("open the pull request: %w", err)
 			}
 			number, how = found.Number, pullFound
+		} else if err := opened(number); err != nil {
+			// Before the reading back, which may fail.
+			return nil, "", err
 		}
 	}
 

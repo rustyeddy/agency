@@ -101,7 +101,8 @@ func reviewRequest(in ReviewInput) (llm.Request, error) {
 		Commit           string
 		Checks           []reviewedCheck
 		PreviousFindings []Finding
-	}{in.Plan.Repo, in.Plan.Issue, in.Plan.Body, in.Base, in.Commit, checks, in.Previous})
+		Amendments       []string `json:",omitempty"`
+	}{in.Plan.Repo, in.Plan.Issue, in.Plan.Body, in.Base, in.Commit, checks, in.Previous, in.Amendments})
 	if err != nil {
 		return llm.Request{}, fmt.Errorf("encode the review input: %w", err)
 	}
@@ -120,6 +121,10 @@ Rules:
   {"verdict":"APPROVE" or "BLOCKED","commit":"<the full commit SHA you reviewed>","findings":[{"blocking":true or false,"path":"<file, or empty>","line":<line number, or 0>,"problem":"<what is wrong>"}]}
 - APPROVE means no finding is blocking. BLOCKED needs at least one blocking finding. With nothing to report, findings is [].`}
 	evidence := string(data)
+	if len(in.Amendments) > 0 {
+		req.Instructions += `
+- Amendments holds clarifications of the plan that the operator approved. The plan together with them is what the commit is judged against.`
+	}
 	if r := in.Rerun; r != nil && len(r.Checks) > 0 {
 		failed, err := json.Marshal(struct {
 			FailedCheck reviewedCheck

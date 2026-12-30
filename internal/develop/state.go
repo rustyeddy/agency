@@ -147,6 +147,7 @@ type storedCall struct {
 // nothing more: another process may have taken the run over.
 type runLog struct {
 	journal  journal.Journal
+	kind     string // Of the records; empty means recordKind.
 	id       string
 	writer   string
 	created  time.Time
@@ -167,7 +168,11 @@ func (l *runLog) append(s runState) error {
 		// What keeps two writers apart is that (kind, id, revision) is stored
 		// once.
 		id := l.id + "@" + strconv.Itoa(l.revision+1) + "." + l.writer
-		err = l.journal.Append(journal.Record{ID: l.id, Kind: recordKind, Revision: l.revision + 1,
+		kind := l.kind
+		if kind == "" {
+			kind = recordKind
+		}
+		err = l.journal.Append(journal.Record{ID: l.id, Kind: kind, Revision: l.revision + 1,
 			RevisionID: id, SchemaVersion: journal.SchemaVersion, CreatedAt: l.created,
 			SupersedesRevisionID: l.last, Payload: payload})
 		if err == nil {
@@ -206,6 +211,14 @@ func loadState(j journal.Journal, runID string) (runState, journal.Record, error
 }
 
 func decodeState(payload []byte, s *runState) error {
+	if err := decodeStored(payload, s); err != nil {
+		return err
+	}
+	return s.validate()
+}
+
+// decodeStored reads a payload without looking at whether it makes sense.
+func decodeStored(payload []byte, s *runState) error {
 	if err := strictjson.CheckObject(payload); err != nil {
 		return err
 	}
@@ -220,7 +233,7 @@ func decodeState(payload []byte, s *runState) error {
 	if err := dec.Decode(s); err != nil {
 		return fmt.Errorf("decode: %w", err)
 	}
-	return s.validate()
+	return nil
 }
 
 // validate fails unless s is a state that this package could have written. It

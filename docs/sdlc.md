@@ -231,11 +231,65 @@ Limits:
   included) or statuses, is an error. So is a state or conclusion that GitHub
   does not document.
 - An instance saved by another definition version cannot be opened.
-- Nothing is written to GitHub. There is no model provider, coding or revision
-  step, merge authorization or remote execution.
+- This review writes nothing to GitHub. It has no model provider, coding step,
+  merge authorization or remote execution.
+
+## Embedded durable revision
+
+The same package also revises an existing pull request. It is what
+[`agency develop revise`](develop.md#revise-a-published-run) and the publishing
+of a revision run on; that document has the operator's rules.
+
+The workflow holds no git, GitHub or model code. The host gives it a
+`RevisionRequest` (the approval's digest, the original plan's digest and
+approval, the pull request, the parent commit, the branch and worktree, the
+selected comments, the approved amendments and the required checks) and a
+`RevisionHost` that runs the coder, checks and review, reads the remote and
+pushes. `agency develop` runs its existing bounded loop, with its existing
+independent reviewer, as that host.
+
+Each commit that loop has reviewed goes through a durable review of its own:
+`Open` with a `Reader` for the pull request, then `RequestCandidateReview(ctx, id,
+parent, candidate, payload)` and `Step`. The parent, the candidate and the
+reviewer's input are saved before the reviewer is called. The pull request must
+be open at the parent just before and after it, and the verdict must be of the
+candidate. The revision's verdict is the one that review saved, which
+`PeekReview` reads.
+
+```go
+w, err := sdlc.OpenRevision(sdlc.RevisionConfig{Store: store, Instance: id, Request: request, Host: host})
+defer w.Close()
+err = w.Run(ctx) // to ready or rejected
+// Only after a separate approval:
+err = w.Publish(ctx, sdlc.Publication{Digest: update.Digest(), Update: update})
+```
+
+- The states are `approved`, `revising`, `ready`, `rejected`, `publishing` and
+  `published`. The request is saved when the instance is made, before any
+  effect.
+- The **parent** (the pull request's head on the remote) and the **candidate**
+  (the unpublished local commit) are pinned apart. A revision is `ready` only if
+  the outcome is approved, the candidate is a new commit shown to descend from
+  the parent, every required check passed on exactly that commit, the verdict
+  approves exactly that commit, and the pull request is still at the parent.
+- `update` is a `RevisionUpdate`: what is published. Its digest must be the
+  publication's, and it must name this revision, its approval, its pull request
+  and branch, and go from the parent to the candidate. So neither the revision's
+  approval nor an earlier publication's publishes it. The workflow pushes only
+  from the parent and reads back; only both at the parent after a failed push
+  count as not applied, and anything else unexpected pauses.
+- Opening an instance runs nothing. A step that was saved and not started runs at
+  the next `Run` (the revision) or `Publish` (the publish); neither carries out
+  the other's. `Publish` checks its publication first, and takes up a saved
+  publish only with the same digest. A started revision is taken only from what
+  the host recorded, and else pauses; it is never run again. A started publish
+  is only reconciled from the remote.
+- `PeekRevision` reads a saved revision without opening it. Keeping revisions of
+  one target apart is the host's task.
+
+The review of a published head (`Open` and `RequestReview`) is unchanged.
 
 ## Not in this step
 
-Writing code, branches or worktrees, running the repository's checks,
-publishing a PR, posting the result to GitHub, fix rounds, and a head
-re-pinning loop. [`agency develop`](develop.md) covers most of these.
+Replacing a plan, starting work because a comment appeared, merge
+authorization, rollbacks and a daemon.

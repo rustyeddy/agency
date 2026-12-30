@@ -93,6 +93,26 @@ func TestHeadReadsOnlyThePull(t *testing.T) {
 	}
 }
 
+// Head needs nothing of what only PullRequest reads, and does not even decode it.
+func TestHeadOfAMinimalReply(t *testing.T) {
+	for name, extra := range map[string]string{
+		"absent":     "",
+		"ill-typed":  `,"merged":"no","base":7`,
+		"ill-formed": `,"merged":null,"base":null`,
+	} {
+		f := good()
+		f.replies[pullPath] = []string{`{"number":7,"html_url":"https://github.com/owner/docs/pull/7","state":"closed","head":{"sha":"` + sha + `"}` + extra + `}`}
+		head, err := reader(t, f).Head(t.Context(), id)
+		want := Head{PR: id, URL: "https://github.com/owner/docs/pull/7", State: StateClosed, SHA: sha}
+		if err != nil || head != want {
+			t.Errorf("%s: head %+v, %v", name, head, err)
+		}
+		if _, err := reader(t, f).PullRequest(t.Context(), id); err == nil {
+			t.Errorf("%s: PullRequest took it", name)
+		}
+	}
+}
+
 func TestEmptyListsAreValid(t *testing.T) {
 	f := good()
 	f.replies[reviewsPath] = []string{`[]`}

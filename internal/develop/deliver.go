@@ -7,6 +7,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -375,6 +376,8 @@ type delivery struct {
 	// planOut holds, for each role whose plan reached its quota in this session,
 	// the error that said so. The paid route has the role from then on.
 	planOut map[string]error
+	// revision is set for a revision of a published run; see Revise.
+	revision *Revision
 }
 
 // validate checks what can be checked before anything is written.
@@ -441,6 +444,9 @@ func (d *delivery) begin(ctx context.Context, checkout string) error {
 
 // run makes the session's worktree and does the rounds that are left.
 func (d *delivery) run(ctx context.Context, checkout string) error {
+	if d.revision != nil {
+		return d.runExisting(ctx)
+	}
 	s := d.sessions[len(d.sessions)-1]
 	if err := d.save(stepWorktree); err != nil {
 		return err
@@ -475,7 +481,9 @@ func (d *delivery) rounds(ctx context.Context) error {
 		r := &d.report.Rounds[i]
 		feedback, previous := d.history(i)
 		if d.stages[i] == stageOpen {
-			head := d.plan.Base
+			// The plan's base, except in a revision, which starts at what was
+			// published.
+			head := d.tree.wt.Base
 			if i > 0 {
 				head = d.report.Rounds[i-1].Commit
 			}
@@ -685,7 +693,7 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 	if err != nil {
 		return err
 	}
-	task := Task{Plan: d.plan, Feedback: feedback}
+	task := Task{Plan: d.plan, Feedback: feedback, Revision: d.revision}
 	if planErr == nil {
 		if err := d.startCall(stepCoder, "coder"); err != nil {
 			return err
@@ -708,13 +716,21 @@ func (d *delivery) code(ctx context.Context, round int, head string, feedback *F
 			return err
 		}
 	}
+	// Before anything of it is committed. The worktree is left as it is.
+	if d.revision != nil && strings.HasPrefix(strings.TrimSpace(r.Summary), PlanChangeMarker) {
+		return fmt.Errorf("%w: the coder says the feedback needs a change of the plan, which is for the operator: %.2000q", errBlocked, r.Summary)
+	}
 	if err := d.inspect(ctx, "the coder", head, nested, ignored); err != nil {
 		return err
 	}
 	if err := d.format(ctx, head, nested, ignored, r); err != nil {
 		return err
 	}
-	message := fmt.Sprintf("agency: issue #%d, round %d\n\nPlan digest: %s", d.plan.Issue, round+1, d.report.PlanDigest)
+	what := "round"
+	if d.revision != nil {
+		what = "revision round"
+	}
+	message := fmt.Sprintf("agency: issue #%d, %s %d\n\nPlan digest: %s", d.plan.Issue, what, round+1, d.report.PlanDigest)
 	sha, err := t.commit(ctx, head, message, ignored)
 	r.Commit = sha
 	if err != nil {
@@ -901,6 +917,9 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 		return false, err
 	}
 	in := ReviewInput{Plan: d.plan, Base: d.plan.Base, Commit: head, Diff: diff, Checks: r.Checks, Previous: previous, Rerun: r.Rerun}
+	if d.revision != nil {
+		in.Amendments = d.revision.Amendments
+	}
 	var res ReviewResult
 	planErr := d.planOut["reviewer"]
 	if planErr == nil {

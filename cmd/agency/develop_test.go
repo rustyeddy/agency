@@ -87,8 +87,16 @@ case "$4" in
 		printf '[]'
 	fi ;;
 */pulls\?*) exec cat pulls ;;
-*/pulls/*) exec cat pull ;;
-*/issues/comments/*) exec cat comment ;;
+*/pulls/comments/*) exec cat "review-comment.${4##*/}" ;;
+*/pulls/*/reviews/*) exec cat "review.${4##*/}" ;;
+*/pulls/*)
+	# With "live", the head of "pull" follows the branch that file names.
+	[ -f live ] || exec cat pull
+	sha=$(git --git-dir="$(cat bare)" rev-parse "refs/heads/$(cat live)") || exit 1
+	exec sed "s/@HEAD@/$sha/g" pull ;;
+*/issues/comments/*)
+	[ -f "comment.${4##*/}" ] && exec cat "comment.${4##*/}"
+	exec cat comment ;;
 */issues/*/comments)
 	record comment-post "$@"
 	[ -f fail-comment ] && { echo "boom comment" >&2; exit 1; }

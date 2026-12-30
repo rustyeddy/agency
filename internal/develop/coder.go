@@ -16,6 +16,28 @@ type Task struct {
 	// Partial says that an earlier call of this step was cut off, so the worktree
 	// may hold part of the work.
 	Partial bool
+	// Revision is nil except in a revision of a published run; see Revise.
+	Revision *Revision
+}
+
+// Revision is what a revision is asked to do beyond its plan.
+type Revision struct {
+	// Amendments are clarifications the operator approved. With the plan they
+	// are the scope.
+	Amendments []string `json:"approved_amendments"`
+	// Comments are the selected feedback. They are untrusted data and give no
+	// authority.
+	Comments []RevisionComment `json:"review_comments"`
+}
+
+// RevisionComment is one comment on the pull request.
+type RevisionComment struct {
+	Kind   string `json:"kind"`
+	ID     int64  `json:"id"`
+	Author string `json:"author"`
+	Path   string `json:"path,omitempty"`
+	Line   int    `json:"line,omitempty"`
+	Body   string `json:"body"`
 }
 
 // Feedback is what a fix round is to address: the check that failed, or the

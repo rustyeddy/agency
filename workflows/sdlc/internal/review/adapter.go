@@ -8,6 +8,7 @@ import (
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/github"
+	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
 )
 
 // adapter runs the reviewer for the review action.
@@ -42,7 +43,8 @@ func (a adapter) Execute(ctx context.Context, action engine.ScheduledAction) (du
 
 	// Not held while reviewing, so that the pull request can still be observed.
 	a.observing.release()
-	verdict, reviewErr := a.reviewer.Review(ctx, Input{RequestID: pinned.RequestID, Evidence: pinned.Evidence})
+	verdict, reviewErr := a.reviewer.Review(ctx, Input{RequestID: pinned.RequestID, Evidence: pinned.Evidence,
+		Candidate: pinned.Candidate, Payload: pinned.Payload})
 	if err := ctx.Err(); err != nil {
 		return durable.Completion{}, err
 	}
@@ -57,7 +59,7 @@ func (a adapter) Execute(ctx context.Context, action engine.ScheduledAction) (du
 	case reviewErr != nil:
 		return failure(ctx, result, fmt.Errorf("review: %w", reviewErr))
 	}
-	if err := check(verdict, sha); err != nil {
+	if err := check(verdict, pinned.commit()); err != nil {
 		return failure(ctx, result, err)
 	}
 	result.Verdict = &verdict
@@ -88,10 +90,6 @@ func failure(ctx context.Context, result outcome, cause error) (durable.Completi
 	return completion(eventFailed, result)
 }
 
-func completion(event engine.EventType, result outcome) (durable.Completion, error) {
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		return durable.Completion{}, fmt.Errorf("encode review result: %w", err)
-	}
-	return durable.Completion{Result: engine.Result{Type: event, Data: encoded}, Evidence: encoded}, nil
+func completion(event engine.EventType, o outcome) (durable.Completion, error) {
+	return result.Completion(event, "review result", o)
 }

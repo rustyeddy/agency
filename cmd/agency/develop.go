@@ -60,9 +60,10 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		Long: "Have a model implement an approved plan in a new git worktree, run the repository's\n" +
 			"checks and have another model review the commit. `agency plan` writes and posts plans.\n" +
 			"`start` and `resume` push and merge nothing. `publish` pushes an approved run's new\n" +
-			"branch and opens a draft pull request. `merge` merges it, updates the checkout and cleans\n" +
+			"branch and opens a draft pull request. `revise` addresses selected review comments of it\n" +
+			"locally, for `publish` to send. `merge` merges it, updates the checkout and cleans\n" +
 			"up. `cleanup` removes a merged run's local worktrees and branches. Without --approve,\n" +
-			"`start`, `publish`, `merge` and `cleanup` first show a preview; they act only after a\n" +
+			"`start`, `revise`, `publish`, `merge` and `cleanup` first show a preview; they act only after a\n" +
 			"yes in a terminal or with --approve. A run is named by its ID or by its issue, as\n" +
 			"SHORTCUT NUMBER. See docs/develop.md.",
 		Args: cobra.NoArgs,
@@ -121,14 +122,14 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 
 	abandon := &cobra.Command{
 		Use:   "abandon {RUN_ID | SHORTCUT NUMBER}",
-		Short: "Give up an unfinished run for good; nothing is deleted",
+		Short: "Give up an unfinished run, or an approved run's unfinished revision, for good; nothing is deleted",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)
 			if err != nil || id == "" {
 				return err
 			}
-			report, err := f.service().Abandon(id)
+			report, err := f.service().Abandon(cmd.Context(), id)
 			if err != nil {
 				return err
 			}
@@ -160,7 +161,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		RunE:  func(*cobra.Command, []string) error { return f.list(stdout) },
 	}
 
-	group.AddCommand(start, resume, abandon, show, list, f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
+	group.AddCommand(start, resume, abandon, show, list, f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
 	return group
 }
 

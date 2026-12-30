@@ -188,6 +188,36 @@ func (r *Repo) ReadBranch(ctx context.Context, name, branch, sha string) (bool, 
 	return there, nil
 }
 
+// BranchSHA returns the commit GitHub has branch at, or empty if it has no such
+// branch.
+func (r *Repo) BranchSHA(ctx context.Context, name, branch string) (string, error) {
+	if !ValidBranch(branch) {
+		return "", fmt.Errorf("invalid branch name %q", branch)
+	}
+	var refs []*struct {
+		Ref    string `json:"ref"`
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := r.ReadGitHub(ctx, "repos/"+name+"/git/matching-refs/heads/"+branch, &refs); err != nil {
+		return "", err
+	}
+	if refs == nil { // "null".
+		return "", errUnexpectedReply
+	}
+	found := ""
+	for _, ref := range refs {
+		if ref == nil || !strings.HasPrefix(ref.Ref, "refs/heads/"+branch) || !sha1Hex.MatchString(ref.Object.SHA) {
+			return "", errUnexpectedReply
+		}
+		if ref.Ref == "refs/heads/"+branch {
+			found = ref.Object.SHA
+		}
+	}
+	return found, nil
+}
+
 // ReadPull returns the pull request of branch, in any state, or nil if there is
 // none.
 func (r *Repo) ReadPull(ctx context.Context, name, branch string) (*PullRequest, error) {

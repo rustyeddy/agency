@@ -44,3 +44,7 @@ const (
 // Open opens the review of a pull request, creating it if the store has none.
 // It calls neither the reader nor the reviewer.
 func Open(cfg Config) (*Workflow, error) { return review.Open(cfg) }
+
+// PeekReview reads a saved review without opening it, and whether there is one.
+// It writes nothing.
+func PeekReview(dir, instance string) (Status, bool, error) { return review.Peek(dir, instance) }
