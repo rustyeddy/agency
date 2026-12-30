@@ -17,7 +17,8 @@ import (
 	"github.com/rustyeddy/agency/internal/llm"
 )
 
-// text runs a develop command without --json and returns its stdout.
+// text runs a develop command with args as given, which may include --json, and
+// returns its stdout.
 func text(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	return runCLI(t, append([]string{"develop"}, args...)...)
