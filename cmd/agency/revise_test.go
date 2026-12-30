@@ -529,8 +529,17 @@ func TestDevelopReviseDurableFixRound(t *testing.T) {
 			made = append(made, name)
 		}
 	}
-	if len(made) != 1 {
-		t.Fatalf("new rounds %q", made)
+	j, err := journal.Open(filepath.Join(r.state, "agency", "journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := j.List("revision")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rounds are those of the recorded revision, not of the run.
+	if len(ids) != 1 || ids[0] == r.run.RunID || !slices.Equal(made, ids) {
+		t.Fatalf("new rounds %q, recorded revisions %q", made, ids)
 	}
 	pos, err := sdlc.PeekRounds(filepath.Join(r.state, "agency", "journal", "sdlc-round"), made[0])
 	if err != nil || pos.State != rounds.Approved || pos.Round != 2 || pos.Commit != head {

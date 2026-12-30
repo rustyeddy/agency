@@ -54,6 +54,14 @@ func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder
 	if err != nil {
 		return Report{}, fmt.Errorf("revise run %s: %w", req.RunID, err)
 	}
+	// The rounds are saved under req.ID, so it must not be that of a run, whose
+	// instance would be opened or whose ID would be taken.
+	if _, err := j.Latest(recordKind, req.ID); !errors.Is(err, journal.ErrNotFound) {
+		if err == nil {
+			err = errors.New("it is that of a run")
+		}
+		return Report{}, fmt.Errorf("revise run %s: revision ID %q cannot be used: %w", req.RunID, req.ID, err)
+	}
 	recorded := s.restore()
 	path, branch := s.Sessions[len(s.Sessions)-1].Path, s.Sessions[len(s.Sessions)-1].Branch
 	revision := req.Revision
