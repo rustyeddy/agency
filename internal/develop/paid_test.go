@@ -248,7 +248,8 @@ func TestAffordBoundaries(t *testing.T) {
 		{1, 0, 0.1, math.Inf(1), false},             //
 		{math.Inf(1), math.Inf(1), 0.1, 0.1, false}, // Not a number is left.
 	} {
-		d := &delivery{opts: DeliverOptions{MaxUSD: tt.cap}, spent: tt.spent}
+		d := &delivery{opts: DeliverOptions{MaxUSD: tt.cap}}
+		d.tally.Start(accounted(Call{Billing: llm.BillingMetered, CostUSD: &tt.spent}))
 		if _, err := d.afford("coder", Quote{tt.expected, tt.least}); (err == nil) != tt.ok || err != nil && !errors.Is(err, errLimit) {
 			t.Errorf("%+v: %v", tt, err)
 		}

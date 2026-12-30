@@ -46,11 +46,19 @@ stays with its owner. Switching clients does not transfer state or execution.
 
 Imports are relative to `github.com/rustyeddy/agency`.
 
-One package is implemented:
+These are the packages of the SDK described here that are implemented:
 
 | Package | Responsibility |
 | --- | --- |
 | `engine` | Typed transition tables, guards and staged decisions, with event envelopes and action descriptions; callable without a dispatcher ([ADR 0004](adr/0004-state-machine-api.md)) |
+| `accounting` | Model-call accounting: count an attempted call, account its result, and total calls, tokens and metered cost for a caller's budget decisions |
+
+`accounting` imports only the standard library. It holds no limits, admission
+policy, provider code or storage. Its caller's adapter normalizes usage and
+decides which cost to trust, and the caller persists whatever must outlive the
+process. An unknown count, cost, route or billing stays unknown, a reported zero
+is a known zero, and the cost of a subscription plan's call is never counted as
+metered spend. A `Tally` is not safe for concurrent use.
 
 The rest are future components and not part of the SDK yet. Their package
 boundaries and names remain open.

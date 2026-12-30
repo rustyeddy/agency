@@ -43,6 +43,23 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/llm` | Provider-independent `Agent` interface (text and tool calls) and shared outbound HTTP. `llm/claude` uses the Messages API and `llm/openai` the Responses API. Provider `openrouter` reuses `llm/claude` against OpenRouter's Anthropic-format endpoint, with bearer authentication and its provider, cost and BYOK response fields; the direct Claude provider ignores those fields. `llm/codex` and `llm/claudecode` run the official CLIs on a subscription plan (see the README), report `Billing: plan` and a quota snapshot, and expose `QuotaReader`; the model runtime reads the quota before a plan call and switches to the role's fallback. |
 | `internal/journal` | Append-only journal behind a narrow `Journal` interface, currently immutable JSON files. See [journal.md](journal.md). |
 | `internal/version` | The `version` command and `--version` flag. |
+| `accounting` | Public model-call accounting shared by `internal/model` and `internal/develop`; see [Model-call accounting](#model-call-accounting). |
+
+## Model-call accounting
+
+Both callers of models count and total their calls with `accounting.Tally`. Each
+keeps its own limits and persistence:
+
+| | `internal/model` (`agency run`) | `internal/develop` (`agency develop`) |
+| --- | --- | --- |
+| Tally | One per run, in memory, under the runtime's lock; dropped by `FinishRun`. | One per delivery, rebuilt on resume from the recorded calls. |
+| Persistence | A `model_call` journal record after each attempt, for reports. Nothing is read back: `run` has no resume. | The calls in the run's `delivery` record, the only persisted source: appended before a call is dispatched and again with its result. |
+| Admission | Call and token limits; a cap on known metered spend, which does not stop plan calls; a fallback's own cap per role. | A call limit; a dollar cap that refuses metered calls of unknown cost; a quote before each paid call, held to 110% of the cap. |
+
+Tool calls are counted apart from model calls, by `internal/model` alone.
+A `delivery` record holds no token counts or providers, so a develop call's are
+unknown. A call that was started and has no result counts against the call
+limit, and its unknown cost keeps a capped run from being resumed.
 
 ## Configuration
 

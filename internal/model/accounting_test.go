@@ -142,8 +142,8 @@ func TestUsagePresenceFromAdapterToJournalToMetrics(t *testing.T) {
 			if inv, ok := c["usage_invalid"]; ok != (tc.invalid != "") || ok && fmt.Sprint(inv) != tc.invalid {
 				t.Errorf("usage_invalid = %v, want %q", inv, tc.invalid)
 			}
-			if l := r.ledgerLocked("run1"); l.tokens != tc.tokens || l.costUSD != tc.spent {
-				t.Errorf("ledger = %+v, want %d tokens, $%v", *l, tc.tokens, tc.spent)
+			if u := r.ledgerLocked("run1").models.Totals(); u.Tokens != tc.tokens || u.SpentUSD != tc.spent {
+				t.Errorf("totals = %+v, want %d tokens, $%v", u, tc.tokens, tc.spent)
 			}
 
 			row := collect(t, j).Totals
@@ -421,8 +421,8 @@ func TestRetriesAndFallbackSwitchesAreReportedApart(t *testing.T) {
 			if want := (100*3.0 + 50*15.0) / tokensPerMillion; f64(row.EstimatedUSD) != want {
 				t.Errorf("estimate %v, want %v", f64(row.EstimatedUSD), want)
 			}
-			if l := r.ledgerLocked("run1"); l.calls != tc.attempts || int64(l.tokens) != wantIn+50 {
-				t.Errorf("ledger = %+v", *l)
+			if u := r.ledgerLocked("run1").models.Totals(); u.Calls != tc.attempts || int64(u.Tokens) != wantIn+50 {
+				t.Errorf("totals = %+v", u)
 			}
 
 			data, err := json.Marshal(rep)

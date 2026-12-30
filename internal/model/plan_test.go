@@ -71,8 +71,8 @@ func TestPlanCallStaysOnThePlanBelowTheThreshold(t *testing.T) {
 	if c["billing"] != "plan" || c["provider"] != "codex" || c["cost_usd"] != nil || c["fallback_from"] != nil || c["quota"] == nil {
 		t.Fatalf("record = %v", c)
 	}
-	if l := r.ledgers["run1"]; l.costUSD != 0 || l.tokens != 150 {
-		t.Fatalf("ledger = %+v: plan tokens count, plan dollars do not", *l)
+	if u := r.ledgers["run1"].models.Totals(); u.SpentUSD != 0 || u.Tokens != 150 || u.OffPlan {
+		t.Fatalf("totals = %+v: plan tokens count, plan dollars do not", u)
 	}
 }
 
@@ -96,7 +96,7 @@ func TestQuotaAtTheThresholdTakesTheFallbackAndSaysWhy(t *testing.T) {
 				c["fallback_reason"] == "" || c["quota"] == nil || c["cost_usd"] == nil {
 				t.Fatalf("record = %v", c)
 			}
-			if r.ledgers["run1"].costUSD <= 0 {
+			if r.ledgers["run1"].models.Totals().SpentUSD <= 0 {
 				t.Error("the fallback is metered and counts")
 			}
 		})
@@ -240,7 +240,7 @@ func TestDollarCapDoesNotStopPlanCalls(t *testing.T) {
 	plan := newPlan(goodJSON, used(1, 1))
 	r, _ := planRT(t, plan, nil)
 	r.limits.MaxCostUSDPerRun = 1
-	r.ledgers["run1"] = &ledger{costUSD: 5} // Metered spend already over the cap.
+	spend(r, "run1", 5) // Metered spend already over the cap.
 	if _, err := r.Execute(context.Background(), task("R"), nil); err != nil {
 		t.Fatalf("plan call stopped by the dollar cap: %v", err)
 	}
@@ -253,7 +253,7 @@ func TestDollarCapDoesNotStopPlanCalls(t *testing.T) {
 	fb := reply(goodJSON)
 	r2 := runtimeWith("R", fb)
 	r2.limits.MaxCostUSDPerRun = 1
-	r2.ledgers["run1"] = &ledger{costUSD: 5}
+	spend(r2, "run1", 5)
 	if _, err := r2.Execute(context.Background(), task("R"), nil); !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("metered: %v", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/rustyeddy/agency/accounting"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
@@ -306,7 +307,7 @@ func (d *delivery) drive(ctx context.Context, verb, checkout string, begin func(
 	if r.RunID != "" {
 		d.describe()
 	}
-	r.MeteredUSD = metered(r.Calls)
+	r.MeteredUSD = d.tally.Totals().MeteredUSD()
 	for _, s := range d.sessions {
 		r.Sessions = append(r.Sessions, s.report())
 	}
@@ -362,19 +363,11 @@ func (d *delivery) explain(verb string, err error) error {
 	return err
 }
 
-// metered is the total cost of the metered calls, or nil if one is unknown.
-func metered(calls []Call) *float64 {
-	total := 0.0
-	for _, c := range calls {
-		if c.Billing == llm.BillingPlan {
-			continue
-		}
-		if c.CostUSD == nil {
-			return nil
-		}
-		total += *c.CostUSD
-	}
-	return &total
+// accounted is c as the shared accounting has it. A Call records no usage and no
+// provider, so those are unknown.
+func accounted(c Call) accounting.Call {
+	return accounting.Call{Role: c.Role, Billing: accounting.Billing(c.Billing), CostUSD: c.CostUSD,
+		Requested: accounting.Route{Model: c.Model}, Served: accounting.Route{Model: c.Served}}
 }
 
 type delivery struct {
@@ -384,7 +377,9 @@ type delivery struct {
 	reviewer Reviewer
 	opts     DeliverOptions
 	tree     *tree
-	spent    float64 // Known metered dollars.
+	// tally counts report.Calls, call for call, for the limits. It is not
+	// recorded: restore builds it from the recorded calls.
+	tally    accounting.Tally
 	report   Report
 	stages   []string        // Of report.Rounds.
 	sessions []storedSession // The last one is this process's.
@@ -561,13 +556,14 @@ func blocking(findings []Finding) []Finding {
 
 // allow fails if another model call may not be made.
 func (d *delivery) allow(ctx context.Context) error {
+	used := d.tally.Totals()
 	switch {
 	case ctx.Err() != nil:
 		return ctx.Err()
-	case len(d.report.Calls) >= d.opts.MaxCalls:
-		return fmt.Errorf("%w: %d model calls were made", errLimit, len(d.report.Calls))
+	case used.Calls >= d.opts.MaxCalls:
+		return fmt.Errorf("%w: %d model calls were made", errLimit, used.Calls)
 	case d.capBlocks():
-		return fmt.Errorf("%w: metered calls cost $%.4f of a $%.4f cap", errLimit, d.spent, d.opts.MaxUSD)
+		return fmt.Errorf("%w: metered calls cost $%.4f of a $%.4f cap", errLimit, used.SpentUSD, d.opts.MaxUSD)
 	}
 	return nil
 }
@@ -577,9 +573,8 @@ func (d *delivery) allow(ctx context.Context) error {
 // nothing to it, and it may be what makes the paid work of use. But if a call
 // not made as a paid one was not billed to its plan, the next may not be either.
 func (d *delivery) capBlocks() bool {
-	return d.opts.MaxUSD > 0 && d.spent >= d.opts.MaxUSD && slices.ContainsFunc(d.report.Calls, func(c Call) bool {
-		return c.Billing != llm.BillingPlan && c.Billing != llm.BillingMetered
-	})
+	used := d.tally.Totals()
+	return d.opts.MaxUSD > 0 && used.SpentUSD >= d.opts.MaxUSD && used.Unconfirmed
 }
 
 // saveResult records a step that ended with err, and returns err. If err is
@@ -595,7 +590,9 @@ func (d *delivery) saveResult(err error) error {
 // startCall records that a call is about to be made. Until account replaces it,
 // it is a call of unknown billing and cost.
 func (d *delivery) startCall(step, role string) error {
-	d.report.Calls = append(d.report.Calls, Call{Role: role})
+	c := Call{Role: role}
+	d.tally.Start(accounted(c))
+	d.report.Calls = append(d.report.Calls, c)
 	return d.save(step)
 }
 
@@ -603,18 +600,14 @@ func (d *delivery) startCall(step, role string) error {
 // Result. callErr is the call's own error, which matters more than what the call
 // cost.
 func (d *delivery) account(role, billing string, cost *float64, model, served string, callErr error) error {
-	if cost != nil && (*cost < 0 || math.IsNaN(*cost) || math.IsInf(*cost, 0)) {
-		cost = nil
-	}
-	if cost != nil {
-		c := *cost
-		cost = &c
-	}
-	d.report.Calls[len(d.report.Calls)-1] = Call{Role: role, Billing: billing, CostUSD: cost,
-		Model: recordedName(model), Served: recordedName(served)}
-	if billing != llm.BillingPlan && cost != nil {
-		d.spent += *cost
-	}
+	n := len(d.report.Calls)
+	d.tally.Finish(n, accounted(Call{Role: role, Billing: billing, CostUSD: cost,
+		Model: recordedName(model), Served: recordedName(served)}))
+	// As accounted, a cost that cannot be one is unknown.
+	done := d.tally.Call(n)
+	cost = done.CostUSD
+	d.report.Calls[n-1] = Call{Role: role, Billing: billing, CostUSD: cost,
+		Model: done.Requested.Model, Served: done.Served.Model}
 	if callErr != nil {
 		note := ""
 		if d.opts.MaxUSD > 0 && billing != llm.BillingPlan && billing != llm.BillingMetered && errors.Is(callErr, llm.ErrQuota) {

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -528,6 +529,16 @@ func TestResumeDollarLimits(t *testing.T) {
 		t.Errorf("loaded %+v, %v", got, err)
 	}
 
+	// It takes its place among the calls all the same.
+	f = newFlow(t)
+	opts = f.options(t, &crash{Journal: f.journal, at: 3, after: true})
+	opts.MaxCalls = 1
+	report, err, _ = f.deliver(t, context.Background(), opts)
+	if !errors.Is(err, errDisk) {
+		t.Fatal(err)
+	}
+	refused(t, f, report.RunID, ResumeOptions{}, "1 model calls were made; raise MaxCalls")
+
 	// Dollars used up.
 	f = newFlow(t)
 	code := f.coder.Func
@@ -541,12 +552,34 @@ func TestResumeDollarLimits(t *testing.T) {
 	opts.MaxUSD = 1
 	report, err, _ = f.deliver(t, context.Background(), opts)
 	want(t, report, err, OutcomeLimit, "cap")
-	refused(t, f, report.RunID, ResumeOptions{}, "raise MaxUSD")
+	// The totals restored from the record are those of the run.
+	saved, err := Load(f.journal, report.RunID)
+	if err != nil || saved.MeteredUSD == nil || report.MeteredUSD == nil ||
+		*saved.MeteredUSD != *report.MeteredUSD || !reflect.DeepEqual(saved.Calls, report.Calls) {
+		t.Fatalf("loaded %+v, %v; ran %+v", saved, err, report)
+	}
+	attempts := len(f.coded) + len(f.reviewed)
+	refused(t, f, report.RunID, ResumeOptions{}, "metered calls cost $1.0000 of a $1.0000 cap; raise MaxUSD")
 	refused(t, f, report.RunID, ResumeOptions{MaxUSD: 0.5}, "lower than")
 	report, err = f.resume(t, context.Background(), report.RunID, ResumeOptions{MaxUSD: 10})
 	want(t, report, err, OutcomeApproved, "")
-	if report.MeteredUSD == nil || *report.MeteredUSD != 3 {
-		t.Errorf("metered %v of calls %+v", report.MeteredUSD, report.Calls)
+	// The resumed run keeps the saved calls and spend, and adds its own.
+	n := len(saved.Calls)
+	added := len(f.coded) + len(f.reviewed) - attempts
+	if added == 0 || len(report.Calls) != n+added || !reflect.DeepEqual(saved.Calls, report.Calls[:n]) {
+		t.Fatalf("saved %+v, %d more attempts; resumed %+v", saved.Calls, added, report.Calls)
+	}
+	spent := *saved.MeteredUSD
+	for _, c := range report.Calls[n:] {
+		if c.Billing != llm.BillingPlan {
+			if c.CostUSD == nil {
+				t.Fatalf("a call of unknown cost: %+v", c)
+			}
+			spent += *c.CostUSD
+		}
+	}
+	if report.MeteredUSD == nil || *report.MeteredUSD != spent || spent != 3 {
+		t.Errorf("metered %v, want %v, of calls %+v", report.MeteredUSD, spent, report.Calls)
 	}
 }
 

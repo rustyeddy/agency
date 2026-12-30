@@ -102,9 +102,10 @@ func (f FakePaidReviewer) ReviewPaid(ctx context.Context, in ReviewInput, room R
 // wrapping errLimit if it must not be started.
 func (d *delivery) afford(role string, q Quote) (Room, error) {
 	limit := d.opts.MaxUSD
-	room := Room{Left: limit - d.spent, Ceiling: capCeiling*limit - d.spent}
+	used := d.tally.Totals()
+	room := Room{Left: limit - used.SpentUSD, Ceiling: capCeiling*limit - used.SpentUSD}
 	switch {
-	case metered(d.report.Calls) == nil:
+	case used.UnknownCost:
 		return Room{}, fmt.Errorf("%w: a metered call is of unknown cost, so the dollar cap cannot be kept", errLimit)
 	case !(q.Expected > 0 && q.Least > 0) || math.IsInf(q.Expected, 0) || math.IsInf(q.Least, 0):
 		return Room{}, fmt.Errorf("%w: the paid %s cannot say what a call costs", errLimit, role)
