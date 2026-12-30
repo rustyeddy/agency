@@ -441,6 +441,30 @@ before it takes up saved work.
   invalid pins or a failed save or `Refs`, or leave a started step whose outcome
   is uncertain. The steps in the returned status say what is settled.
 
+## Embedded durable admission
+
+[`develop start`](develop.md#runs) creates a run's worktree through a definition
+of its own, `sdlc-admission/1`, which never writes to GitHub. The states are
+`approved`, `creating`, `created` and `failed`. The host gives `OpenAdmission` a
+store, one instance ID for each run and an `AdmissionHost`, and passes `Request`
+the `AdmissionPins`: the run ID, repository, issue, plan digest, approver, exact
+base commit, canonical checkout, branch, worktree path and ownership token.
+
+```go
+w, err := sdlc.OpenAdmission(sdlc.AdmissionConfig{Store: store, Instance: id, Host: host})
+defer w.Close()
+status, err := w.Request(ctx, pins) // only after approval
+```
+
+- The pins are saved before the one action, and are never replaced: a `Request`
+  with any other pins is refused. `PeekAdmission` reads them without opening.
+- `Create` checks the pins again before it writes. A result with `Refused` means
+  that nothing was written, and `failed` is final. An error means that the
+  outcome is unknown.
+- A started creation is first reconciled by `Look`, which only reads: it is
+  fully created and owned, or nothing of it exists and it is safe to do, or else
+  the instance pauses.
+
 ## Not in this step
 
 Replacing a plan, starting work because a comment appeared, automatic merge,

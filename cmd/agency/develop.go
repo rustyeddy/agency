@@ -432,7 +432,11 @@ func preview(w io.Writer, start delivery.Start, shown *string) error {
 		fmt.Fprintf(&b, "Checks run: in Podman, image %q, no network\n", start.CheckOptions.Image)
 	}
 	fmt.Fprintf(&b, "Limits:     %d model calls, %s\n", start.MaxCalls, start.Timeout)
-	fmt.Fprintf(&b, "Paid:       %s\n\n----- plan -----\n", paidNote(start.MaxUSD))
+	fmt.Fprintf(&b, "Paid:       %s\n", paidNote(start.MaxUSD))
+	if r := start.Recover; r != nil {
+		fmt.Fprintf(&b, "Continues:  the unfinished run %s on branch %s in worktree %q; no new run is made\n", r.RunID, r.Branch, r.Worktree)
+	}
+	b.WriteString("\n----- plan -----\n")
 	for _, line := range strings.Split(strings.TrimSuffix(plan.Body, "\n"), "\n") {
 		fmt.Fprintf(&b, "| %s\n", line)
 	}

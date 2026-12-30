@@ -375,6 +375,28 @@ twice in one checkout. While that branch exists and the journal has a readable
 run of that plan, `start` names the run and what to do next, before any preview.
 A changed plan is a new run.
 
+**An interrupted creation.** Before `start` creates the worktree, it saves what
+the run is pinned to in `journal/sdlc-admit/`: the plan's digest, the
+repository, the exact base commit, the run ID, the branch and the worktree path.
+If the process dies or is interrupted before the first model call, run `start`
+again with the same plan and approve it (with `--approve`, or a yes at the
+preview). The preview says that it continues the unfinished run, and its ID,
+branch and path. No new run, branch or directory is made: a worktree that was
+never begun is created, and one that was fully created and has the run's
+ownership marker is used as it is. The run's recorded checks, check image and
+limits apply. Limits may be raised as for `resume`; a different `--worktree`,
+`--check-image` or `--host-checks` is refused. If the base or the plan changed,
+the old approval is refused and the unfinished run is left alone.
+
+**An uncertain state.** If there is something of the branch or worktree but it
+cannot be shown to be fully created and the run's (no or another marker, only
+the branch or only the directory, an incomplete checkout, changed files, a moved
+branch), `start` stops without a model call. The error names the branch and the
+path. Nothing is adopted, reset or removed: look at both and decide. A worktree
+that was created and later removed is not made again.
+
+`resume` is unchanged: it always makes a new worktree, on the `-r2` branch.
+
 ## Revise a published run
 
 After [`publish`](#publish), you can have selected feedback on the pull request

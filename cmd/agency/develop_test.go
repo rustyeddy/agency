@@ -5,12 +5,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +24,7 @@ import (
 	"github.com/rustyeddy/agency/internal/develop"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
+	"github.com/rustyeddy/agency/workflows/sdlc"
 )
 
 // devRig is a checkout of acme/tiny, a fake GitHub, a plan and fake models.
@@ -785,6 +791,143 @@ func TestHasRunTextWithAnUnknownCost(t *testing.T) {
 			t.Errorf("%+v: %s", tt.report, got)
 		}
 	}
+}
+
+// admission is the saved admission of the run, and whether there is one.
+func (r *devRig) admission(runID string) (sdlc.AdmissionStatus, bool) {
+	r.t.Helper()
+	h := sha256.New()
+	for _, f := range []string{"acme/tiny", runID} {
+		fmt.Fprintf(h, "%d:%s", len(f), f)
+	}
+	s, found, err := sdlc.PeekAdmission(filepath.Join(r.state, "agency", "journal", "sdlc-admit"),
+		"adm-"+hex.EncodeToString(h.Sum(nil))[:32])
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return s, found
+}
+
+// cutOff starts the plan with a "git worktree add" that fails, which leaves an
+// admitted run with nothing created.
+func (r *devRig) cutOff(digest string) devReport {
+	r.t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	bin := r.t.TempDir()
+	flag := filepath.Join(bin, "fail")
+	r.write(flag, "")
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\n"+
+		"if [ \"$1 $2\" = \"worktree add\" ] && [ -f '"+flag+"' ]; then exit 1; fi\n"+
+		"exec '"+real+"' \"$@\"\n"), 0o700); err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := r.start("--host-checks", "--approve", digest)
+	if err == nil {
+		r.t.Fatalf("approved: %s", out)
+	}
+	if err := os.Remove(flag); err != nil {
+		r.t.Fatal(err)
+	}
+	got := decodeReport(r.t, out)
+	if got.Outcome != "stopped" || len(got.Sessions) != 1 || got.Sessions[0].Exists {
+		r.t.Fatalf("%s", out)
+	}
+	return got
+}
+
+func TestDevelopStartSavesTheAdmission(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	if out, err := r.start("--host-checks", "--approve", strings.Repeat("0", 64)); err == nil || out != "" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	r.nothingWritten()
+
+	got := approvedRun(r)
+	s, found := r.admission(got.RunID)
+	root, err := filepath.EvalSymlinks(r.checkout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := s.Pins
+	if !found || s.State != "created" || p.RunID != got.RunID || p.Repo != "acme/tiny" || p.Issue != 7 || p.PlanDigest != digest ||
+		p.Approver == "" || p.Base != got.Plan.Base || string(p.Checkout) != root || p.Branch != got.Worktree.Branch ||
+		string(p.Path) != got.Worktree.Path || p.Token == "" {
+		t.Errorf("%v %+v", found, s)
+	}
+}
+
+func TestDevelopStartRecovers(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	first := r.cutOff(digest)
+	session := first.Sessions[0]
+
+	before, refs := fileBytes(t, r.state), r.git("for-each-ref", "refs/heads")
+	// Without --host-checks: the recorded choice holds.
+	out, err := r.start()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	want := "Continues:  the unfinished run " + first.RunID + " on branch " + session.Branch + " in worktree " + strconv.Quote(session.Path)
+	if !strings.Contains(out, want) || !strings.Contains(out, "on this host") || !strings.Contains(out, "--approve "+digest) {
+		t.Errorf("preview lacks %q:\n%s", want, out)
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--worktree", filepath.Join(t.TempDir(), "other")}, "--worktree names another directory"},
+		{[]string{"--check-image", "localhost/checks"}, "its checks run on the host"},
+		{[]string{"--max-calls", "1"}, "lower than the run's"},
+	} {
+		if out, err := r.start(append(c.args, "--approve", digest)...); err == nil || !strings.Contains(err.Error(), c.want) || out != "" {
+			t.Errorf("%v: %v\n%s", c.args, err, out)
+		}
+	}
+	if !maps.Equal(before, fileBytes(t, r.state)) || r.git("for-each-ref", "refs/heads") != refs {
+		t.Error("something was written")
+	}
+
+	out, err = r.start("--approve", digest)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	got := decodeReport(t, out)
+	if got.Outcome != "approved" || got.RunID != first.RunID || got.Worktree.Path != session.Path ||
+		got.Worktree.Branch != session.Branch || len(got.Sessions) != 1 {
+		t.Errorf("%s", out)
+	}
+}
+
+// A changed base changes the digest, and the pending run is left alone.
+func TestDevelopStartRecoveryWithAMovedBase(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	r.cutOff(digest)
+	r.commit("other.txt", "x")
+	before := fileBytes(t, r.state)
+	out, err := r.start("--host-checks", "--approve", digest)
+	if err == nil || !strings.Contains(err.Error(), "review it again without --approve") || out != "" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !maps.Equal(before, fileBytes(t, r.state)) {
+		t.Error("something was written")
+	}
+}
+
+func TestDevelopStartOfARunWithoutAnAdmission(t *testing.T) {
+	r := newDevRig(t)
+	first := r.cutOff(r.digest())
+	if err := os.RemoveAll(filepath.Join(r.state, "agency", "journal", "sdlc-admit")); err != nil {
+		t.Fatal(err)
+	}
+	r.git("branch", first.Sessions[0].Branch)
+	r.refused("run " + first.RunID + " ended as \"stopped\": go on with `agency develop resume " + first.RunID + "`")
 }
 
 // The options reach the run, and the worktree is announced before the coder
