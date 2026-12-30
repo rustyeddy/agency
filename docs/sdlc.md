@@ -316,7 +316,45 @@ out, err := w.Publish(ctx) // only after approval
   conflicting or unreadable branch pauses, and it is never pushed again.
 - `out.Pushed` is true only if this call's own push succeeded and was verified.
   Overlapping calls of `Publish` run one at a time, so one push is credited once.
-- It opens no pull request.
+- The topic workflow opens no pull request; that is `OpenPull`, below.
+
+## Embedded durable pull request
+
+The draft pull request of that branch is a separate definition. The host gives
+`OpenPull` the `PullPins` (the approved proposal's digest, the run, the
+repository, the base branch and commit, the branch and commit, the title, the
+body and the issue) and a `PullHost`. Opening saves the pins and calls no host;
+other pins for the same instance are refused.
+
+```go
+w, err := sdlc.OpenPull(sdlc.PullConfig{Store: store, Instance: id, Pins: pins, Host: host})
+defer w.Close()
+out, err := w.Publish(ctx) // only after approval, once the branch is published
+```
+
+The host's `Preflight` and `Find` only read, `Create` sends one request, and
+`Register` reads the pull request of a number back, checks and records it, and
+must be idempotent.
+
+- The states are `approved`, `creating`, `verifying`, `recorded` and `existing`.
+  An error from `Publish` means the outcome is not verified. Without one,
+  `out.State` is `recorded`, `existing`, or `approved` with `out.Refused` saying
+  why nothing was sent.
+- A failed `Preflight`, or a failed `Find` before `Create`, returns to
+  `approved`, and a later call may try again. A pull request that this `Find`
+  shows ends in `existing`; nothing is sent. A failed `Find` after `Create` or
+  in reconciliation does not return to `approved`: the create stays started and
+  the publication pauses, as below.
+- Otherwise `Create` is called once. Its number is saved (`verifying`) before
+  `Register` runs. A failed `Register` is retried from that number by a later
+  `Publish` of a reopened workflow.
+- If `Create` fails or its reply is unusable, one found by `Find` ends in
+  `existing`, never `recorded`. With none, `Publish` returns an error.
+- A started create is only reconciled with `Find`. It pauses until a pull request
+  is there, and is never sent again, even if nothing is found.
+- `out.Opened` is true if this call recorded the workflow's own pull request,
+  and `out.Found` if this call found one after the request may have been sent.
+  `recorded` and `existing` are final.
 
 ## Not in this step
 

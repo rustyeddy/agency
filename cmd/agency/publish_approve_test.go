@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
@@ -13,6 +14,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/rustyeddy/agency/internal/journal"
 )
 
 const (
@@ -469,7 +473,135 @@ func TestDevelopPublishPostFails(t *testing.T) {
 		if !strings.Contains(p.refs(), "refs/heads/"+p.branch+" "+p.head) {
 			t.Errorf("refs:\n%s", p.refs())
 		}
+
+		// The request is not sent again, though no pull request is there.
+		out, err = p.publish(digest)
+		if err == nil || !strings.Contains(err.Error(), "will not be sent again") || out != "" || len(p.posts()) != 1 {
+			t.Fatalf("again: %v, %d posts\n%s", err, len(p.posts()), out)
+		}
+		// The operator opens it by hand.
+		p.has(p.pull())
+		for _, how := range []string{"found after the request to open it failed", "reused"} {
+			out, err = p.publish(digest)
+			if err != nil || !strings.Contains(out, "("+how+"; a draft)") || len(p.posts()) != 1 {
+				t.Fatalf("%s: %v, %d posts\n%s", how, err, len(p.posts()), out)
+			}
+		}
+		p.noRecord()
 	})
+}
+
+// record reads the publication record of the run.
+func (p *publishRig) record() (journal.Record, error) {
+	p.t.Helper()
+	j, err := journal.OpenReadOnly(filepath.Join(p.state, "agency", "journal"))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	return j.Latest("publication", p.run.RunID)
+}
+
+func (p *publishRig) noRecord() {
+	p.t.Helper()
+	if rec, err := p.record(); !errors.Is(err, journal.ErrNotFound) {
+		p.t.Errorf("there is a record: %s, %v", rec.Payload, err)
+	}
+}
+
+// recorded fails unless the one record of the run is of pull request number, and
+// returns it.
+func (p *publishRig) recorded(number int) string {
+	p.t.Helper()
+	rec, err := p.record()
+	var got struct{ Pull int }
+	if err == nil {
+		err = json.Unmarshal(rec.Payload, &got)
+	}
+	if err != nil || rec.Revision != 1 || got.Pull != number {
+		p.t.Fatalf("revision %d, %s, %v", rec.Revision, rec.Payload, err)
+	}
+	return string(rec.Payload)
+}
+
+func TestDevelopPublishReuseIsNotRecorded(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	p.git("push", "-q", p.bare, p.head+":refs/heads/"+p.branch)
+	p.has(p.pull())
+	for range 2 {
+		out, err := p.publish(digest)
+		if err != nil || !strings.Contains(out, "(reused; a draft)") || len(p.posts()) != 0 {
+			t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+		}
+	}
+	p.noRecord()
+}
+
+func TestDevelopPublishReadBackAgain(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	p.makes(strings.Replace(p.pull(), `"draft":true`, `"draft":false`, 1))
+	for range 2 {
+		out, err := p.publish(digest)
+		if err == nil || !strings.Contains(err.Error(), "not a draft") || out != "" || len(p.posts()) != 1 {
+			t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+		}
+		p.noRecord()
+	}
+	p.has(p.pull())
+	out, err := p.publish(digest)
+	if err != nil || !strings.Contains(out, "(opened; a draft)") || len(p.posts()) != 1 {
+		t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+	}
+	p.recorded(3)
+}
+
+func TestDevelopPublishReplacedPullRequest(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	if out, err := p.publish(digest); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	record := p.recorded(3)
+	p.has(strings.NewReplacer(`"number":3`, `"number":4`, "/pull/3", "/pull/4").Replace(p.pull()))
+	out, err := p.publish(digest)
+	if err == nil || !strings.Contains(err.Error(), "is #3") || out != "" || len(p.posts()) != 1 {
+		t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+	}
+	if got := p.recorded(3); got != record {
+		t.Errorf("the record changed: %s", got)
+	}
+}
+
+func TestDevelopPublishConflictingRecord(t *testing.T) {
+	for name, there := range map[string]bool{"no pull request": false, "another pull request": true} {
+		t.Run(name, func(t *testing.T) {
+			p := newPublishRig(t)
+			_, digest, _ := p.preview()
+			j, err := journal.Open(filepath.Join(p.state, "agency", "journal"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = j.Append(journal.Record{ID: p.run.RunID, Kind: "publication", Revision: 1, RevisionID: p.run.RunID + "@1",
+				SchemaVersion: journal.SchemaVersion, CreatedAt: time.Now().UTC(),
+				Payload: []byte(`{"repo":"acme/tiny","pull":9,"branch":"` + p.branch + `","commit":"` + p.head + `"}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := p.recorded(9)
+			if there {
+				p.git("push", "-q", p.bare, p.head+":refs/heads/"+p.branch)
+				p.has(p.pull())
+			}
+			out, err := p.publish(digest)
+			if err == nil || !strings.Contains(err.Error(), "pull request #9") || out != "" || len(p.posts()) != 0 {
+				t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+			}
+			if got := p.recorded(9); got != record {
+				t.Errorf("the record changed: %s", got)
+			}
+		})
+	}
 }
 
 // A push whose effect cannot be seen opens no pull request and is not made

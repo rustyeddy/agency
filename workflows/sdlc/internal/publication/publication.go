@@ -1,7 +1,10 @@
-// Package publication is the durable first push of an approved run's topic
+// Package publication is the durable first publication of an approved run, in
+// two separate workflows. The topic workflow is the first push of the run's
 // branch: the branch is made on the remote, only if it is not there, and the
-// push counts only once the remote is read back at the approved commit. The host
-// does the git and GitHub work. Opening a pull request is no part of it.
+// push counts only once the remote is read back at the approved commit; it opens
+// no pull request. The pull workflow then opens the draft pull request of that
+// branch, sending the request at most once. The host does the git and GitHub
+// work.
 package publication
 
 import (
