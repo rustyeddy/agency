@@ -594,12 +594,17 @@ then read, whatever git answered.
   the command.
 - A push that may have begun is **never made again**. The next run only reads
   GitHub: if the branch is at the commit it goes on to the pull request. If the
-  branch is missing, at another commit or cannot be read, the command says that
-  the branch is not verified and opens no pull request. This is so even if the
-  push plainly failed, for example for lack of permission. To go on, push that
-  commit to that branch yourself and run the command again, or develop the issue
-  again.
-- A branch that was verified and later deleted is not pushed again either.
+  branch is missing, the command says that the branch is not verified and opens
+  no pull request. This is so even if the push plainly failed, for example for
+  lack of permission. To go on, push that commit to that branch yourself and run
+  the command again, or develop the issue again.
+- A branch that was verified and later deleted is not pushed again either: the
+  command says that it is not verified.
+- The command's first read of GitHub, which the preview makes too, refuses a
+  branch at another commit, one that cannot be read, and a pull request without
+  its branch, with that refusal's own message. Nothing is written then. The last
+  read before the pull request reports a branch that is missing, at another
+  commit or unreadable as not verified.
 
 ### The preview
 

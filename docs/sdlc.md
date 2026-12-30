@@ -315,6 +315,7 @@ out, err := w.Publish(ctx) // only after approval
   same checks. A started one is only reconciled from the remote; a missing,
   conflicting or unreadable branch pauses, and it is never pushed again.
 - `out.Pushed` is true only if this call's own push succeeded and was verified.
+  Overlapping calls of `Publish` run one at a time, so one push is credited once.
 - It opens no pull request.
 
 ## Not in this step

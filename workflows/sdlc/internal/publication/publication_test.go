@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
@@ -15,13 +16,17 @@ import (
 var request = Request{Digest: "d", RunID: "run", Repo: "acme/tiny", BaseBranch: "main", Base: "b", Branch: "agency/x", Commit: "c"}
 
 // host is a fake remote: ref is the commit its branch is at, empty if none.
+// head, base and baseBranch are what the local branch and the base have become;
+// empty means as approved.
 type host struct {
-	ref                   string
-	unreadable, preflight error
-	push                  error
-	lost                  bool // The push fails, but takes effect.
-	pushes                int
-	pushWritesNothing     bool
+	ref                    string
+	head, base, baseBranch string
+	unreadable, preflight  error
+	push                   error
+	lost                   bool // The push fails, but takes effect.
+	pushes                 int
+	pushWritesNothing      bool
+	entered, release       chan struct{} // If set, Push waits between them.
 }
 
 func (h *host) Topic(_ context.Context, r Request) (bool, error) {
@@ -34,10 +39,24 @@ func (h *host) Topic(_ context.Context, r Request) (bool, error) {
 	return h.ref != "", nil
 }
 
-func (h *host) Preflight(context.Context, Request) error { return h.preflight }
+func (h *host) Preflight(_ context.Context, r Request) error {
+	switch {
+	case h.head != "" && h.head != r.Commit:
+		return errors.New("the local branch moved")
+	case h.base != "" && h.base != r.Base:
+		return errors.New("the base moved")
+	case h.baseBranch != "" && h.baseBranch != r.BaseBranch:
+		return errors.New("the default branch changed")
+	}
+	return h.preflight
+}
 
 func (h *host) Push(_ context.Context, r Request) error {
 	h.pushes++
+	if h.entered != nil {
+		h.entered <- struct{}{}
+		<-h.release
+	}
 	if h.lost {
 		h.ref = r.Commit
 		return errors.New("connection lost")
@@ -81,6 +100,9 @@ func TestPublish(t *testing.T) {
 		"conflicting":      {host: host{ref: "z"}, state: Approved, refused: "another commit"},
 		"unreadable":       {host: host{unreadable: errors.New("no answer")}, state: Approved, refused: "no answer"},
 		"failed preflight": {host: host{preflight: errors.New("base moved")}, state: Approved, refused: "base moved"},
+		"local head moved": {host: host{head: "e"}, state: Approved, refused: "local branch moved"},
+		"base moved":       {host: host{base: "e"}, state: Approved, refused: "base moved"},
+		"other base ref":   {host: host{baseBranch: "trunk"}, state: Approved, refused: "default branch changed"},
 		"lost outcome":     {host: host{lost: true}, state: Published, pushes: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -113,10 +135,11 @@ func TestPublishAgain(t *testing.T) {
 	}
 }
 
-func TestReopenPending(t *testing.T) {
-	store, h := newStore(t), &host{}
+// pending saves a push that has not begun, and closes the publication.
+func pending(t *testing.T, store *durable.Store, h *host) {
+	t.Helper()
 	w := open(t, store, h)
-	err := w.runner.Submit(t.Context(), engine.Event{ID: "1", Type: eventPublish, Target: "pub-1", Data: []byte("{}")})
+	err := w.runner.Submit(t.Context(), engine.Event{ID: "1", Type: eventPublish, Source: "host", Target: "pub-1", Data: []byte("{}")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,12 +150,59 @@ func TestReopenPending(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 	w.Close()
-	w = open(t, store, h)
+}
+
+func TestReopenPending(t *testing.T) {
+	store, h := newStore(t), &host{}
+	pending(t, store, h)
+	w := open(t, store, h)
 	if h.pushes != 0 {
 		t.Fatal("opening pushed")
 	}
 	if out, err := w.Publish(t.Context()); err != nil || !out.Pushed || h.pushes != 1 {
 		t.Errorf("%+v, %v, %d pushes", out, err, h.pushes)
+	}
+}
+
+// A saved push is checked again before it is made.
+func TestReopenPendingMoved(t *testing.T) {
+	for name, moved := range map[string]host{
+		"local head": {head: "e"},
+		"base":       {base: "e"},
+		"base ref":   {baseBranch: "trunk"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, h := newStore(t), &host{}
+			pending(t, store, h)
+			*h = moved
+			out, err := open(t, store, h).Publish(t.Context())
+			if err != nil || out.State != Approved || out.Refused == "" || out.Pushed || h.pushes != 0 {
+				t.Errorf("%+v, %v, %d pushes", out, err, h.pushes)
+			}
+		})
+	}
+}
+
+// Of overlapping calls, only one is credited with the one push.
+func TestPublishOverlapping(t *testing.T) {
+	h := &host{entered: make(chan struct{}), release: make(chan struct{})}
+	w := open(t, newStore(t), h)
+	pushed := make(chan bool)
+	publish := func() {
+		out, err := w.Publish(t.Context())
+		if err != nil || out.State != Published {
+			t.Errorf("%+v, %v", out, err)
+		}
+		pushed <- out.Pushed
+	}
+	go publish()
+	<-h.entered
+	go publish()
+	// Time for the second call to get as far as it can.
+	time.Sleep(50 * time.Millisecond)
+	close(h.release)
+	if a, b := <-pushed, <-pushed; a == b || h.pushes != 1 {
+		t.Errorf("pushed %t and %t, %d pushes", a, b, h.pushes)
 	}
 }
 

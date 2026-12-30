@@ -300,11 +300,11 @@ const (
 func (s Service) openPull(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote,
 	opened func(number int) error) (*repo.PullRequest, string, error) {
 	there, err := local.ReadBranch(ctx, name, p.Branch, p.Commit)
-	if err != nil {
-		return nil, "", err
+	if err == nil && !there {
+		err = fmt.Errorf("GitHub does not show branch %s at %s", p.Branch, p.Commit)
 	}
-	if !there {
-		return nil, "", fmt.Errorf("GitHub does not show branch %s at %s", p.Branch, p.Commit)
+	if err != nil {
+		return nil, "", unverifiedTopic(p.Branch, p.Commit, err)
 	}
 
 	// Looked at again: one may have been opened since remote was read.

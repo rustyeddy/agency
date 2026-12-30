@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
@@ -198,6 +199,10 @@ type Workflow struct {
 	runner   *durable.Runner[data]
 	instance string
 	clock    engine.Clock
+
+	// mu serializes Publish, so that what a call reads before and after its
+	// steps says what that call did.
+	mu sync.Mutex
 }
 
 // Open opens the publication, saving the request if the store has none. It calls
@@ -242,8 +247,10 @@ func Open(cfg Config) (*Workflow, error) {
 // Publish takes the publication to Published, or back to Approved if the push
 // was refused before it began. A saved push that did not begin is carried out,
 // and one that did is only reconciled from the remote. An error means that the
-// outcome is not verified.
+// outcome is not verified. Overlapping calls run one at a time.
 func (w *Workflow) Publish(ctx context.Context) (Outcome, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	// Saved events first, up to an unfinished action.
 	for len(w.runner.Status().Actions) == 0 {
 		progressed, err := w.runner.Step(ctx)

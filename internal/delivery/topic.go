@@ -49,14 +49,19 @@ func (s Service) publishTopic(ctx context.Context, local *repo.Repo, name string
 	defer w.Close()
 	out, err := w.Publish(ctx)
 	if err != nil {
-		return false, &UnfinishedPublishError{Branch: p.Branch, Err: fmt.Errorf(
-			"branch %s at %s is not verified on GitHub, and no draft pull request was opened by this invocation: %w",
-			p.Branch, p.Commit, err)}
+		return false, &UnfinishedPublishError{Branch: p.Branch, Err: unverifiedTopic(p.Branch, p.Commit, err)}
 	}
 	if out.State != sdlc.TopicPublished {
 		return false, errors.New(out.Refused)
 	}
 	return out.Pushed, nil
+}
+
+// unverifiedTopic says that the branch was not seen at the commit, so that no
+// pull request was opened for it.
+func unverifiedTopic(branch, commit string, err error) error {
+	return fmt.Errorf("branch %s at %s is not verified on GitHub, and no draft pull request was opened by this invocation: %w",
+		branch, commit, err)
 }
 
 // topicHost does the work of publishing a topic branch of the repository name.

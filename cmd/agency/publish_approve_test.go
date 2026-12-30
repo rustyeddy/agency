@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -278,7 +280,9 @@ func TestDevelopPublishWrongDigest(t *testing.T) {
 	_, earlier, _ := p.preview()
 	p.write(p.plan, "Add another summary.\n")
 	p.run = approvedRun(p.devRig)
-	before := p.refs()
+	journalDir := filepath.Join(p.state, "agency", "journal")
+	before, records := p.refs(), fileBytes(t, journalDir)
+	p.preview()
 	for _, digest := range []string{strings.Repeat("0", 64), "", earlier} {
 		out, err := p.publish(digest)
 		if err == nil || !strings.Contains(err.Error(), "not what was approved") || out != "" {
@@ -287,6 +291,36 @@ func TestDevelopPublishWrongDigest(t *testing.T) {
 	}
 	if got := p.refs(); got != before || len(p.posts()) != 0 {
 		t.Errorf("written: %d posts, refs:\n%s", len(p.posts()), got)
+	}
+	if !maps.Equal(fileBytes(t, journalDir), records) {
+		t.Error("the preview or a wrong digest changed the journal")
+	}
+	if _, err := os.Lstat(filepath.Join(journalDir, "sdlc-publish")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("there is a publication store: %v", err)
+	}
+}
+
+// A branch deleted after it was verified is reported, not pushed again.
+func TestDevelopPublishVerifiedTopicDeleted(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	p.write(filepath.Join(p.gh, "fail-before"), "")
+	if out, err := p.publish(digest); err == nil {
+		t.Fatalf("no error:\n%s", out)
+	}
+	cmd := exec.Command("git", "--git-dir="+p.bare, "update-ref", "-d", "refs/heads/"+p.branch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	before := p.refs()
+	out, err := p.publish(digest)
+	if err == nil || out != "" || len(p.posts()) != 1 || p.refs() != before {
+		t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+	}
+	for _, want := range []string{p.branch, p.head, "no draft pull request was opened", "not verified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error lacks %q: %v", want, err)
+		}
 	}
 }
 
