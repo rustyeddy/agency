@@ -201,7 +201,8 @@ func (r *Repo) PostComment(ctx context.Context, name string, number int, body st
 // file. It asks the operator's git, with their environment, so that what they
 // ignore is ignored, as it is for the pull. It writes nothing.
 func (r *Repo) Clean(ctx context.Context) (bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain", "--untracked-files=normal")
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain", "--untracked-files=normal",
+		"--ignore-submodules=none") // Whatever the settings say of a submodule.
 	var out, errb bytes.Buffer
 	cmd.Dir, cmd.Stdout, cmd.Stderr = r.Root, &out, &errb
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")

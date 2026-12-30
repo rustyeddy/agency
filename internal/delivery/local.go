@@ -43,7 +43,7 @@ func localPins(c develop.Cleanup, digest, url, branch string) sdlc.LocalPins {
 	p := sdlc.LocalPins{Digest: digest, RunID: c.RunID, Repo: c.Repo, Checkout: []byte(c.Checkout()),
 		Pull: c.Pull, URL: url, Head: c.Head, Branch: branch, Cleanup: c.Digest()}
 	for _, i := range c.Items {
-		item := sdlc.LocalItem{Path: []byte(i.Path), Branch: i.Branch, Worktree: []byte(i.Worktree), Commit: i.Commit}
+		item := sdlc.LocalItem{Path: []byte(i.Path), Branch: i.Branch, Worktree: []byte(i.Worktree), Commit: i.Commit, ID: i.ID}
 		for _, name := range i.Ignored {
 			item.Ignored = append(item.Ignored, []byte(name))
 		}
@@ -53,7 +53,7 @@ func localPins(c develop.Cleanup, digest, url, branch string) sdlc.LocalPins {
 }
 
 func cleanupItem(i sdlc.LocalItem) develop.CleanupItem {
-	item := develop.CleanupItem{Path: string(i.Path), Branch: i.Branch, Worktree: string(i.Worktree), Commit: i.Commit}
+	item := develop.CleanupItem{Path: string(i.Path), Branch: i.Branch, Worktree: string(i.Worktree), Commit: i.Commit, ID: i.ID}
 	for _, name := range i.Ignored {
 		item.Ignored = append(item.Ignored, string(name))
 	}
@@ -121,6 +121,18 @@ func admitLocal(local *repo.Repo, l loadedRun, p sdlc.LocalPins) error {
 	return nil
 }
 
+// boundTo fails unless the saved local work p is of the verified merge pins, and
+// holds the cleanup that was approved with it, or nothing to remove.
+func boundTo(p sdlc.LocalPins, pins sdlc.MergePins) error {
+	if !p.Update || p.Digest != pins.Digest || p.RunID != pins.RunID || !strings.EqualFold(p.Repo, pins.Repo) ||
+		p.Pull != pins.Pull || p.URL != pins.URL || p.Head != pins.Commit || p.Branch != pins.BaseBranch ||
+		p.Cleanup != pins.Cleanup && !cleanupOf(p).Empty() {
+		return fmt.Errorf("the saved local work of run %s is not that of the verified merge of pull request %s, so it is not carried out",
+			pins.RunID, pins.URL)
+	}
+	return nil
+}
+
 // runLocal saves p, unless it was saved, and does what is left of it.
 func (s Service) runLocal(ctx context.Context, l loadedRun, local *repo.Repo, name string, p sdlc.LocalPins) (sdlc.LocalStatus, error) {
 	var none sdlc.LocalStatus
@@ -153,6 +165,9 @@ type localReport struct {
 // p is the plan of the call, and runErr the error of running it.
 func reportLocal(p sdlc.LocalPins, before, after sdlc.LocalStatus, runErr error) localReport {
 	var r localReport
+	if len(after.Steps) == 0 {
+		after = before // The saved work could not be opened.
+	}
 	r.removed = cleanupOf(p)
 	done := make([]develop.CleanupItem, len(r.removed.Items))
 	for i, item := range r.removed.Items {
@@ -173,11 +188,18 @@ func reportLocal(p sdlc.LocalPins, before, after sdlc.LocalStatus, runErr error)
 			return b.Kind == step.Kind && b.Item == step.Item && b.Settled()
 		})
 	}
-	var removed, remaining []string
+	var removed, unknown, remaining []string
 	var cause error
-	for _, step := range after.Steps {
+	// The step under way, if the call ended in an error: it may have been done.
+	flying := -1
+	if after.Active && runErr != nil {
+		flying = slices.IndexFunc(after.Steps, func(s sdlc.LocalStep) bool { return s.Outcome == "" })
+	}
+	for n, step := range after.Steps {
 		if step.Kind == sdlc.LocalUpdate {
 			switch {
+			case n == flying:
+				r.pullErr = fmt.Errorf("%w: %w", ErrUpdateUnknown, runErr)
 			case step.Outcome == sdlc.LocalDone:
 				r.updated = true
 			case step.Outcome == sdlc.LocalFailed:
@@ -195,6 +217,8 @@ func reportLocal(p sdlc.LocalPins, before, after sdlc.LocalStatus, runErr error)
 			what = fmt.Sprintf("worktree %q", item.Worktree)
 		}
 		switch {
+		case n == flying:
+			unknown = append(unknown, what)
 		case step.Outcome == sdlc.LocalDone:
 			removed = append(removed, what)
 			if earlier(step) {
@@ -213,7 +237,7 @@ func reportLocal(p sdlc.LocalPins, before, after sdlc.LocalStatus, runErr error)
 		}
 	}
 	r.removed.Items = done
-	if len(remaining) == 0 {
+	if len(remaining) == 0 && len(unknown) == 0 {
 		return r
 	}
 	if cause == nil {
@@ -222,14 +246,28 @@ func reportLocal(p sdlc.LocalPins, before, after sdlc.LocalStatus, runErr error)
 	if cause == nil {
 		cause = errors.New("it was not tried")
 	}
-	was := "nothing was removed"
-	if len(removed) > 0 {
-		was = "already removed: " + strings.Join(removed, ", ")
+	var parts []string
+	switch {
+	case len(removed) > 0:
+		parts = append(parts, "already removed: "+strings.Join(removed, ", "))
+	case len(unknown) == 0:
+		parts = append(parts, "nothing was removed")
 	}
-	r.left = fmt.Errorf("%w; %s; not removed: %s. Look at what is left; approving the same digest again takes up only that, "+
-		"and the command can be previewed again", cause, was, strings.Join(remaining, ", "))
+	if len(unknown) > 0 {
+		parts = append(parts, fmt.Sprintf("not known whether removed, wholly or in part: %s (look at it in %q)",
+			strings.Join(unknown, ", "), p.Checkout))
+	}
+	if len(remaining) > 0 {
+		parts = append(parts, "not removed: "+strings.Join(remaining, ", "))
+	}
+	r.left = fmt.Errorf("%w; %s. Look at what is left; approving the same digest again takes up only that, "+
+		"and the command can be previewed again", cause, strings.Join(parts, "; "))
 	return r
 }
+
+// ErrUpdateUnknown is that of an update of the checkout that was under way when
+// the call ended, so that it may or may not have been done.
+var ErrUpdateUnknown = errors.New("it is not known whether the checkout was updated")
 
 // localHost does the steps of the local work in the checkout.
 type localHost struct {
@@ -255,8 +293,9 @@ func (h *localHost) Do(ctx context.Context, p sdlc.LocalPins, kind sdlc.LocalKin
 	default:
 		err = c.DeleteBranch(ctx, item)
 	}
+	var unknown *develop.UnknownOutcomeError
 	switch {
-	case err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()):
+	case errors.As(err, &unknown), err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()):
 		return sdlc.LocalResult{}, err
 	case err != nil:
 		return sdlc.LocalResult{Outcome: sdlc.LocalFailed, Detail: err.Error()}, nil
@@ -273,8 +312,20 @@ func (h *localHost) gone(ctx context.Context, c develop.Cleanup, kind sdlc.Local
 	return c.BranchGone(rctx, item)
 }
 
+// Refs implements sdlc.LocalHost.
+func (h *localHost) Refs(ctx context.Context, p sdlc.LocalPins) (string, string, error) {
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	before, err := h.local.LocalBranch(rctx, p.Branch)
+	if err != nil {
+		return "", "", err
+	}
+	tip, err := h.local.BranchSHA(rctx, h.name, p.Branch)
+	return before, tip, err
+}
+
 // update fast-forwards a clean checkout that is on the default branch. An error
-// means that it was cut short.
+// means that what became of it is not known.
 func (h *localHost) update(ctx context.Context, p sdlc.LocalPins) (sdlc.LocalResult, error) {
 	wctx, cancel := context.WithTimeout(ctx, mergeTimeout)
 	defer cancel()
@@ -289,11 +340,28 @@ func (h *localHost) update(ctx context.Context, p sdlc.LocalPins) (sdlc.LocalRes
 		}
 	}
 	if err == nil {
+		var now string
+		if now, err = h.local.LocalBranch(wctx, p.Branch); err == nil && now != p.Before {
+			err = fmt.Errorf("branch %q of the checkout %q moved from %q to %q since this try was saved, so it was not pulled",
+				p.Branch, h.local.Root, p.Before, now)
+		}
+	}
+	pulled := false
+	if err == nil {
+		pulled = true
 		err = h.local.PullFastForward(wctx, p.Branch)
 	}
+	unknown := err != nil && ctx.Err() != nil
+	if err != nil && pulled && !unknown {
+		// A pull that ran out of time, or that moved the branch, may be partial.
+		rctx, rcancel := context.WithTimeout(ctx, readTimeout)
+		defer rcancel()
+		now, rerr := h.local.LocalBranch(rctx, p.Branch)
+		unknown = wctx.Err() != nil || rerr != nil || now != p.Before
+	}
 	switch {
-	case err != nil && ctx.Err() != nil:
-		return sdlc.LocalResult{}, fmt.Errorf("the update of the checkout %q was cut short: %w", h.local.Root, err)
+	case unknown:
+		return sdlc.LocalResult{}, fmt.Errorf("the update of the checkout %q was cut short, or its outcome is not known: %w", h.local.Root, err)
 	case err != nil:
 		return sdlc.LocalResult{Outcome: sdlc.LocalFailed, Detail: err.Error()}, nil
 	}
@@ -333,18 +401,26 @@ func (h *localHost) Look(ctx context.Context, p sdlc.LocalPins, kind sdlc.LocalK
 	return nil, nil
 }
 
-// updated reports whether a started update of the checkout is seen to be done.
-// False with no error means that the branch is where it was, so that the update
-// may be tried.
+// updated reports whether a started update of the checkout is seen to be done:
+// the checkout is on the branch, which moved forward from where it was to the
+// tip read after the merge, or past it along GitHub's. False with no error means
+// that the branch is where it was, so that the update may be tried.
 func (h *localHost) updated(ctx context.Context, p sdlc.LocalPins) (bool, error) {
 	tip, err := h.local.LocalBranch(ctx, p.Branch)
 	if err != nil || tip == p.Before {
 		return false, err
 	}
-	remote, err := h.local.BranchSHA(ctx, h.name, p.Branch)
+	on, err := h.local.CurrentBranch(ctx)
+	var remote string
+	if err == nil {
+		remote, err = h.local.BranchSHA(ctx, h.name, p.Branch)
+	}
 	forward := false
-	if err == nil && tip != "" && p.Before != "" {
+	if err == nil && on == p.Branch && tip != "" && p.Before != "" && p.Tip != "" {
 		forward, err = h.local.IsAncestor(ctx, p.Before, tip)
+		if err == nil && forward && tip != p.Tip {
+			forward, err = h.local.IsAncestor(ctx, p.Tip, tip)
+		}
 		if err == nil && forward && tip != remote {
 			forward, err = h.local.IsAncestor(ctx, tip, remote)
 		}
@@ -352,9 +428,9 @@ func (h *localHost) updated(ctx context.Context, p sdlc.LocalPins) (bool, error)
 	if err == nil && forward {
 		return true, nil
 	}
-	why := fmt.Errorf("the update of %q in %q was started, and the branch is now at %q: not where it was (%q), "+
-		"nor seen to be a fast-forward from there to GitHub's (%q). Nothing is overwritten: look at the checkout",
-		p.Branch, p.Checkout, tip, p.Before, remote)
+	why := fmt.Errorf("the update of %q in %q was started; the checkout is now on %q and the branch at %q: not where it was (%q), "+
+		"nor seen to be a fast-forward from there to GitHub's after the merge (%q, now %q). Nothing is overwritten: look at the checkout",
+		p.Branch, p.Checkout, on, tip, p.Before, p.Tip, remote)
 	if err != nil {
 		why = fmt.Errorf("%w: %w", why, err)
 	}

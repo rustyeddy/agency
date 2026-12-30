@@ -80,25 +80,33 @@ func (s Service) PlanCleanup(ctx context.Context, runID string) (Cleanup, error)
 	if err != nil {
 		return Cleanup{}, err
 	}
+	plan, _, _, err := planCleanup(ctx, l)
+	return plan, err
+}
+
+// planCleanup is PlanCleanup of the loaded run, which also returns the opened
+// checkout and the repository as the map has it.
+func planCleanup(ctx context.Context, l loadedRun) (Cleanup, *repo.Repo, string, error) {
+	var none Cleanup
 	dir, run := l.dir, l.run
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	r, local, err := runCheckout(rctx, run)
 	if err != nil {
-		return Cleanup{}, err
+		return none, nil, "", err
 	}
 	defaultBranch, pr, err := mergedPull(rctx, local, r.GitHub, run.Worktree.Branch)
 	if err != nil {
-		return Cleanup{}, err
+		return none, nil, "", err
 	}
 	if err := publishedAs(l, pr.Number, pr.Head.SHA); err != nil {
-		return Cleanup{}, err
+		return none, nil, "", err
 	}
 	plan, err := cleanupFor(ctx, local.Root, dir, run, defaultBranch, pr.Head.SHA, pr.Number)
 	if err != nil {
-		return Cleanup{}, err
+		return none, nil, "", err
 	}
-	return Cleanup{Cleanup: plan, PullURL: pr.URL, defaultBranch: defaultBranch}, nil
+	return Cleanup{Cleanup: plan, PullURL: pr.URL, defaultBranch: defaultBranch}, local, r.GitHub, nil
 }
 
 // ApplyCleanup plans the cleanup again and, if digest is that of the plan,
@@ -136,14 +144,23 @@ func (s Service) ApplyCleanup(ctx context.Context, runID, digest string) (Cleanu
 		return plan, err
 	}
 	defer release()
-	rctx, cancel := context.WithTimeout(ctx, readTimeout)
-	defer cancel()
-	r, local, err := runCheckout(rctx, l.run)
+	// Again, under the lock: what was read before it may have changed.
+	if l, err = s.loadCleanup(runID); err != nil {
+		return plan, err
+	}
+	fresh, local, name, err := planCleanup(ctx, l)
 	if err != nil {
 		return plan, err
 	}
-	pins := localPins(plan.Cleanup, digest, plan.PullURL, plan.defaultBranch)
-	return s.cleanupTail(ctx, l, local, r.GitHub, pins, sdlc.LocalStatus{})
+	if fresh.Empty() {
+		return fresh, nil
+	}
+	// The digest covers the checkout, the pull request, its head and the items.
+	if digest != fresh.Digest() {
+		return fresh, ErrNotApproved
+	}
+	pins := localPins(fresh.Cleanup, digest, fresh.PullURL, fresh.defaultBranch)
+	return s.cleanupTail(ctx, l, local, name, pins, sdlc.LocalStatus{})
 }
 
 // resumeCleanup takes up a saved cleanup.
@@ -154,10 +171,20 @@ func (s Service) resumeCleanup(ctx context.Context, l loadedRun, saved sdlc.Loca
 		return Cleanup{}, err
 	}
 	defer release()
+	if l, err = s.loadCleanup(l.run.RunID); err != nil {
+		return Cleanup{}, err
+	}
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	r, local, err := runCheckout(rctx, l.run)
 	if err != nil {
+		return Cleanup{}, err
+	}
+	if pins.Update || pins.Digest != pins.Cleanup {
+		return Cleanup{}, fmt.Errorf("the saved local work of run %s is not what was approved", l.run.RunID)
+	}
+	// The publication recorded now, which may be later than the approval.
+	if err := publishedAs(l, pins.Pull, pins.Head); err != nil {
 		return Cleanup{}, err
 	}
 	if err := admitLocal(local, l, pins); err != nil {

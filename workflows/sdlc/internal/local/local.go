@@ -47,6 +47,7 @@ type Item struct {
 	Worktree []byte   `json:"worktree"` // Empty if there is none to remove.
 	Ignored  [][]byte `json:"ignored"`
 	Commit   string   `json:"commit"` // Empty if there is no branch to delete.
+	ID       string   `json:"id"`     // Tells the worktree from a replacement.
 }
 
 // Pins is the local work as it was approved.
@@ -61,10 +62,12 @@ type Pins struct {
 	Branch   string `json:"branch"`  // The default branch.
 	Cleanup  string `json:"cleanup"` // The digest of the items.
 	Items    []Item `json:"items"`
-	// Update says that the checkout is to be fast-forwarded, and Before is the
-	// commit its default branch was at, or empty if it had none.
+	// Update says that the checkout is to be fast-forwarded. Before is the commit
+	// its default branch was at, or empty if it had none, and Tip that of GitHub's
+	// default branch after the merge. Both are of the latest try.
 	Update bool   `json:"update"`
 	Before string `json:"before"`
+	Tip    string `json:"tip"`
 }
 
 func (p Pins) validate() error {
@@ -128,6 +131,8 @@ type Host interface {
 	// result means that it is finished; nil, that what was approved is untouched
 	// and safe to do; an error, that neither can be told.
 	Look(context.Context, Pins, Kind, Item) (*Result, error)
+	// Refs reads Pins.Before and Pins.Tip anew, before the update is tried again.
+	Refs(context.Context, Pins) (before, tip string, err error)
 }
 
 // work is the data of an action.
@@ -142,6 +147,12 @@ type work struct {
 type stepped struct {
 	Index  int    `json:"index"`
 	Result Result `json:"result"`
+}
+
+// retry is the data of eventRetry. It is zero unless the update is tried again.
+type retry struct {
+	Before string `json:"before"`
+	Tip    string `json:"tip"`
 }
 
 // request is the data of eventRequested.
@@ -281,7 +292,14 @@ func definition() (*engine.Definition[data], error) {
 			}
 			return next(d)
 		}},
-		{From: Running, Event: eventRetry, To: Running, Callback: func(d *data, _ engine.Event) ([]engine.Action, error) {
+		{From: Running, Event: eventRetry, To: Running, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
+			v, err := result.Decode[retry](e)
+			if err != nil {
+				return nil, err
+			}
+			if v != (retry{}) {
+				d.Pins.Before, d.Pins.Tip = v.Before, v.Tip
+			}
 			for i := range d.Steps {
 				if !d.Steps[i].Settled() {
 					d.Steps[i].Result = Result{}
@@ -341,6 +359,7 @@ type Workflow struct {
 	runner   *durable.Runner[data]
 	instance string
 	clock    engine.Clock
+	host     Host
 
 	// mu serializes Run and Request.
 	mu sync.Mutex
@@ -374,7 +393,7 @@ func Open(cfg Config) (*Workflow, error) {
 	if err := runner.Status().Err; err != nil {
 		return nil, errors.Join(err, runner.Close())
 	}
-	return &Workflow{runner: runner, instance: cfg.Instance, clock: cfg.Clock}, nil
+	return &Workflow{runner: runner, instance: cfg.Instance, clock: cfg.Clock, host: cfg.Host}, nil
 }
 
 // Request saves p, if nothing was saved, and does the steps. What is saved
@@ -402,7 +421,7 @@ func (w *Workflow) Request(ctx context.Context, p Pins) (Status, error) {
 
 // Run takes up the saved work of digest: a step that was started is reconciled,
 // and once none is under way, those that failed or were not tried are tried
-// again. What is settled is never done again.
+// again, unless a step failed in this call. What is settled is never done again.
 func (w *Workflow) Run(ctx context.Context, digest string) (Status, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -414,12 +433,36 @@ func (w *Workflow) run(ctx context.Context, digest string) (Status, error) {
 	if s.Pins.Digest != digest {
 		return s, errors.New("sdlc: the saved local work is not the approved one, so it is not taken up")
 	}
-	if !s.Active && !s.Settled() {
-		if err := w.submit(ctx, eventRetry, nil); err != nil {
+	if s.Active {
+		if err := w.drain(ctx); err != nil {
 			return w.status(), err
 		}
+		now := w.status()
+		for i, step := range now.Steps {
+			if step.Outcome == Failed && s.Steps[i].Outcome != Failed {
+				return now, nil
+			}
+		}
+		s = now
 	}
-	err := w.drain(ctx)
+	if s.Active || s.Settled() {
+		return s, nil
+	}
+	var v retry
+	if slices.ContainsFunc(s.Steps, func(step Step) bool { return step.Kind == Update && !step.Settled() }) {
+		var err error
+		if v.Before, v.Tip, err = w.host.Refs(ctx, s.Pins); err != nil {
+			return s, err
+		}
+	}
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return s, err
+	}
+	if err := w.submit(ctx, eventRetry, encoded); err != nil {
+		return w.status(), err
+	}
+	err = w.drain(ctx)
 	return w.status(), err
 }
 

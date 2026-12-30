@@ -123,7 +123,11 @@ func (f *developFlags) printMerged(stdout io.Writer, done delivery.Merged, unfin
 	var problems []error
 	switch {
 	case pullErr != nil:
-		b.WriteString("Checkout:     NOT updated\n")
+		state, was := "NOT updated", "was not updated"
+		if errors.Is(pullErr, delivery.ErrUpdateUnknown) {
+			state, was = "NOT KNOWN whether updated", "may not have been updated"
+		}
+		fmt.Fprintf(&b, "Checkout:     %s\n", state)
 		// The remote and branch are named: the branch may have no upstream, or
 		// another one. The branch is a ValidBranch, so it needs no quoting.
 		where := "the checkout"
@@ -131,7 +135,7 @@ func (f *developFlags) printMerged(stdout io.Writer, done delivery.Merged, unfin
 			where = strconv.Quote(unfinished.Checkout)
 		}
 		pull := "`git pull --ff-only origin " + unfinished.Branch + "` in " + where
-		problems = append(problems, fmt.Errorf("the checkout was not updated: %w; finish with %s", pullErr, pull))
+		problems = append(problems, fmt.Errorf("the checkout %s: %w; finish with %s", was, pullErr, pull))
 	case done.Updated:
 		b.WriteString("Checkout:     updated with git pull --ff-only\n")
 	default:

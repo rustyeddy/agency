@@ -795,7 +795,10 @@ changed, it:
 6. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
    ignored files included.
 
-A checkout that could not be updated does not stop the cleanup. Any error after
+An update of the checkout that is known to have failed, leaving the branch where
+it was, does not stop the cleanup. One whose outcome is not known, for example
+because it was interrupted or ran out of time, pauses the local work: nothing is
+removed until the update has been [looked at](#the-saved-local-work). Any error after
 the merge says that the pull request **is merged**, and names the command that
 finishes the work. A new preview is refused then. If GitHub confirms the merge but gives another head
 than the approved commit, the command stops, and pulls and removes nothing.
@@ -892,7 +895,9 @@ Parent directories and the journal's record stay.
 - its branch checked out in another worktree;
 - a worktree that holds the journal directory in use.
 
-If it stops halfway, it says what was removed and what was not. Approve the same
+If it stops halfway, it says what was removed, what was not, and which removal
+has an outcome that is not known: that one may be done, partly done or not done,
+so look at its path or branch. Approve the same
 digest again to take up [what is left](#the-saved-local-work), or preview again:
 the new preview shows only what still exists, under a new digest.
 
@@ -912,20 +917,28 @@ while a run or a revision of the issue is active.
 Approving the **same digest** again takes up only what is left of that plan:
 
 - The pull request must still be read as merged with the same head into the same
-  default branch, and the checkout must be the same.
+  default branch, and the checkout must be the same. A saved merge's local work
+  must be that of the verified merge, and a saved cleanup must still agree with
+  the publication the journal records.
 - A step that is finished is never done again. If what was removed is there
   again, it is left for you.
 - A step that failed, or was not tried, is tried again after the same checks as
   before: a new file, another list of ignored files, a changed or checked-out
-  branch or another worktree stops it.
-- A removal that was started and not saved as finished counts as done only if git
-  no longer lists the worktree **and** nothing is at its path, or the branch is
-  gone. It is done again only if it is exactly as approved. Otherwise, for
-  example if a worktree is partly removed, the command stops and changes nothing:
-  look at it, and remove it by hand.
-- An update of the checkout that was started counts as done only if the default
-  branch there moved forward from where it was, to GitHub's tip or a commit
-  before it. If it did not move, it is tried again. Anything else stops the
+  branch, another worktree of the branch, or a worktree made anew at the same
+  path stops it. A new worktree is told by its `.git` file and when that was
+  written, which are saved with the plan.
+- A removal that was started and not saved as finished, or that failed after git
+  may have changed something, counts as done only if git no longer lists the
+  worktree **and** nothing is at its path, or the branch is gone. It is done again
+  only if it is exactly as approved. Otherwise, for example if a worktree is
+  partly removed, the command stops and changes nothing: look at it, and remove
+  it by hand.
+- Each try of the update first saves where the default branch is in the checkout
+  and on GitHub, and pulls only if the checkout's is still there. A try that was
+  started counts as done only if the checkout is on the default branch, and that
+  moved forward from where it was to the saved GitHub tip, or past it along
+  GitHub's branch. If it did not move, it is tried again. Anything else, such as
+  another branch checked out or a commit short of the saved tip, stops the
   command, and nothing is overwritten.
 
 A new preview of `cleanup` shows what still exists, and is approved by its own

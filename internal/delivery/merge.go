@@ -110,7 +110,11 @@ type UnfinishedMergeError struct {
 func (e *UnfinishedMergeError) Error() string {
 	var problems []error
 	if e.Pull != nil {
-		problems = append(problems, fmt.Errorf("the checkout was not updated: %w", e.Pull))
+		what := "the checkout was not updated"
+		if errors.Is(e.Pull, ErrUpdateUnknown) {
+			what = "the checkout may not have been updated"
+		}
+		problems = append(problems, fmt.Errorf("%s: %w", what, e.Pull))
 	}
 	if e.Cleanup != nil {
 		problems = append(problems, fmt.Errorf("the cleanup was not finished: %w", e.Cleanup))
@@ -319,6 +323,9 @@ func (s Service) finishSaved(ctx context.Context, l loadedRun, pins sdlc.MergePi
 		return left(local.Root, err)
 	}
 	if found {
+		if err := boundTo(saved.Pins, pins); err != nil {
+			return left(local.Root, err)
+		}
 		if err := admitLocal(local, l, saved.Pins); err != nil {
 			return left(local.Root, err)
 		}
@@ -337,13 +344,14 @@ func (s Service) finishSaved(ctx context.Context, l loadedRun, pins sdlc.MergePi
 func (s Service) finishMerge(ctx context.Context, l loadedRun, local *repo.Repo, name string, m Merge, digest string) (Merged, error) {
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	before, err := local.LocalBranch(rctx, m.Branch)
+	pins := localPins(m.Cleanup, digest, m.Pull.URL, m.Branch)
+	pins.Update = true
+	var err error
+	pins.Before, pins.Tip, err = (&localHost{local: local, name: name}).Refs(rctx, pins)
 	if err != nil {
 		return Merged{Merge: m}, &UnfinishedMergeError{URL: m.Pull.URL, Branch: m.Branch, Checkout: local.Root,
 			Pull: err, Cleanup: errors.New("nothing was removed")}
 	}
-	pins := localPins(m.Cleanup, digest, m.Pull.URL, m.Branch)
-	pins.Update, pins.Before = true, before
 	return s.mergeTail(ctx, l, local, name, m, pins, sdlc.LocalStatus{})
 }
 

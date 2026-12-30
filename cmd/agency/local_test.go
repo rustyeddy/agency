@@ -54,8 +54,16 @@ func TestDevelopCleanupInterrupted(t *testing.T) {
 	p := newCleanupRig(t)
 	_, digest := p.cleanupDigest()
 	resume := p.interrupt(`"$git" "$@" || exit 1`)
-	if out, err := p.cleanup("--approve", digest); err == nil || out != "" {
+	out, err := p.cleanup("--approve", digest)
+	if err == nil || out != "" {
 		t.Fatalf("%v\n%s", err, out)
+	}
+	// What became of the worktree is not known; the branch is still to be done.
+	text := err.Error()
+	if strings.Contains(text, "nothing was removed") ||
+		!strings.Contains(text, "not known whether removed, wholly or in part: worktree ") ||
+		!strings.Contains(text, "not removed: branch "+p.branch) {
+		t.Errorf("%v", err)
 	}
 	resume()
 	if _, err := os.Lstat(p.run.Worktree.Path); !errors.Is(err, os.ErrNotExist) {
@@ -68,7 +76,7 @@ func TestDevelopCleanupInterrupted(t *testing.T) {
 	if other == digest || !strings.Contains(out, "Gone already:") {
 		t.Errorf("%s", out)
 	}
-	out, err := p.cleanup("--approve", digest)
+	out, err = p.cleanup("--approve", digest)
 	if err != nil || !strings.Contains(out, "Removed:") || !strings.Contains(out, "branch "+p.branch) {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -114,6 +122,28 @@ func TestDevelopCleanupInterruptedUntouched(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	p.cleanedUp()
+}
+
+// A clean worktree made anew at the approved path, branch and commit is not the
+// approved one.
+func TestDevelopCleanupInterruptedReplaced(t *testing.T) {
+	p := newCleanupRig(t)
+	_, digest := p.cleanupDigest()
+	resume := p.interrupt(":")
+	if out, err := p.cleanup("--approve", digest); err == nil {
+		t.Fatalf("no error\n%s", out)
+	}
+	resume()
+	p.git("worktree", "remove", p.run.Worktree.Path)
+	time.Sleep(50 * time.Millisecond) // File times are coarse.
+	p.git("worktree", "add", "-q", p.run.Worktree.Path, p.branch)
+	for range 2 {
+		out, err := p.cleanup("--approve", digest)
+		if err == nil || out != "" || !strings.Contains(err.Error(), "changed since the plan") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		p.stillThere()
+	}
 }
 
 // After the worktree is gone, a branch that was taken or that advanced is kept.
@@ -174,10 +204,11 @@ func TestDevelopCleanupNotAsPublished(t *testing.T) {
 	r.removeAll()
 }
 
-// The checkout was fast-forwarded, but the process ended before that was saved.
-func TestDevelopMergeInterruptedUpdate(t *testing.T) {
-	p := newMergeRig(t)
-	_, digest := p.mergeDigest()
+// interruptedPull approves the merge of digest, and cancels it once the checkout
+// is fast-forwarded, before that is saved.
+func (p *publishRig) interruptedPull(digest string) {
+	t := p.t
+	t.Helper()
 	marker := filepath.Join(t.TempDir(), "pulled")
 	hook := filepath.Join(p.checkout, ".git", "hooks", "post-merge")
 	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho x > '"+marker+"'\nsleep 2\n"), 0o700); err != nil {
@@ -195,16 +226,24 @@ func TestDevelopMergeInterruptedUpdate(t *testing.T) {
 	}()
 	var out, errOut strings.Builder
 	err := execute(ctx, []string{"develop", "merge", p.run.RunID, "--approve", digest}, &out, &errOut)
-	if err == nil || !strings.Contains(err.Error(), "is merged") {
+	if err == nil || !strings.Contains(err.Error(), "is merged") ||
+		!strings.Contains(out.String(), "NOT KNOWN whether updated") {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
-	p.stillThere()
 	if p.git("rev-parse", "HEAD") != p.remoteMain() {
 		t.Fatal("the checkout was not fast-forwarded")
 	}
 	if err := os.Remove(hook); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The checkout was fast-forwarded, but the process ended before that was saved.
+func TestDevelopMergeInterruptedUpdate(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	p.interruptedPull(digest)
+	p.stillThere()
 
 	done, err := p.merge("--approve", digest)
 	if err != nil || !strings.Contains(done, "Checkout:     updated") || !strings.Contains(done, "Removed:") {
@@ -214,6 +253,67 @@ func TestDevelopMergeInterruptedUpdate(t *testing.T) {
 		t.Error("sent again")
 	}
 	p.cleanedUp()
+}
+
+// After an interrupted pull, a branch that was changed, or a checkout that was
+// switched, stops the command: nothing is removed or overwritten.
+func TestDevelopMergeInterruptedUpdateChanged(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	p.interruptedPull(digest)
+	tip := p.git("rev-parse", "HEAD")
+
+	refused := func() {
+		t.Helper()
+		head, main := p.git("symbolic-ref", "HEAD"), p.git("rev-parse", "refs/heads/main")
+		out, err := p.merge("--approve", digest)
+		if err == nil || !strings.Contains(err.Error(), "Nothing is overwritten") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if p.git("symbolic-ref", "HEAD") != head || p.git("rev-parse", "refs/heads/main") != main {
+			t.Error("the checkout was changed")
+		}
+		p.stillThere()
+	}
+	p.git("switch", "-q", "-c", "elsewhere")
+	refused()
+	p.git("switch", "-q", "main")
+
+	other := p.git("-c", "user.name=t", "-c", "user.email=t@example.com",
+		"commit-tree", p.head+"^{tree}", "-p", p.run.Plan.Base, "-m", "other")
+	p.git("update-ref", "refs/heads/main", other)
+	refused()
+
+	p.git("update-ref", "refs/heads/main", tip)
+	if out, err := p.merge("--approve", digest); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	p.cleanedUp()
+}
+
+// A try after the operator changed the branch starts from where it is then, so
+// that its interruption is reconciled against that.
+func TestDevelopMergeInterruptedRetry(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	dirty := filepath.Join(p.checkout, "dirty.txt")
+	p.write(dirty, "x")
+	if out, err := p.merge("--approve", digest); err == nil || !strings.Contains(out, "NOT updated") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	p.cleanedUp()
+	if err := os.Remove(dirty); err != nil {
+		t.Fatal(err)
+	}
+	p.git("reset", "-q", "--hard", p.head)
+	p.interruptedPull(digest)
+	// Back where this try started, which is past where the first one did: the
+	// update is not done, and is tried again.
+	p.git("reset", "-q", "--hard", p.head)
+	out, err := p.merge("--approve", digest)
+	if err != nil || !strings.Contains(out, "Checkout:     updated") || p.git("rev-parse", "HEAD") != p.remoteMain() {
+		t.Fatalf("%v\n%s", err, out)
+	}
 }
 
 func TestDevelopMergeDivergentCheckout(t *testing.T) {

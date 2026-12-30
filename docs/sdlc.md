@@ -404,8 +404,9 @@ own, `sdlc-local/1`, which never writes to GitHub. The host has the operator
 approve the plan, gives `OpenLocal` a store, one instance ID for each run and
 approval and a `LocalHost`, and passes `Request` the `LocalPins`: the approval's
 digest, the run, repository, canonical checkout, merged pull request, head and
-default branch, the items to remove and their digest, and, for an update, the
-commit the branch was at.
+default branch, the items to remove, each worktree with what tells it from a
+replacement, and their digest, and, for an update, the commit the branch was at
+and GitHub's after the merge.
 
 ```go
 w, err := sdlc.OpenLocal(sdlc.LocalConfig{Store: store, Instance: id, Host: host})
@@ -420,12 +421,15 @@ before it takes up saved work.
 
 - The plan is saved before any step. The update and each worktree and branch are
   one action each. `PeekLocal` reads saved work without opening it.
-- `Do` checks and carries out one step; a known failure is its result. A failed
-  update does not keep the removals back, a failed removal stops them.
+- `Do` checks and carries out one step; a known failure is its result, and an
+  error means that the outcome is not known, which leaves the step started. A
+  failed update does not keep the removals back, a failed removal stops them.
 - A started step is first reconciled by `Look`, which only reads: it is
   finished, or untouched and safe to do, or else the instance pauses.
-- `Run` tries the steps that failed or were not tried again. A step that is
-  `done`, `gone` or `skipped` is never done again.
+- `Run` first finishes a step that is under way, then tries the steps that failed
+  or were not tried again, unless a step failed in that same call. Before the
+  update is tried again, `Refs` reads and `Run` saves the two commits anew. A
+  step that is `done`, `gone` or `skipped` is never done again.
 - An error from `Request` or `Run` means that the outcome of a step is not known.
   The steps in the returned status say what is settled.
 

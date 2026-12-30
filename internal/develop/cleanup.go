@@ -41,7 +41,18 @@ type CleanupItem struct {
 	Worktree string   // The worktree to remove, as git lists it; empty if gone.
 	Ignored  []string // Its ignored paths, which are deleted with it.
 	Commit   string   // The branch's commit; empty if the branch is gone.
+	// ID tells the worktree from another made later at the same path; empty
+	// without a worktree. It is not part of the digest.
+	ID string
 }
+
+// UnknownOutcomeError is that of a removal whose write was started and may or may
+// not have taken effect, wholly or in part.
+type UnknownOutcomeError struct{ Err error }
+
+func (e *UnknownOutcomeError) Error() string { return e.Err.Error() }
+
+func (e *UnknownOutcomeError) Unwrap() error { return e.Err }
 
 // Empty reports whether nothing is left to remove.
 func (c Cleanup) Empty() bool {
@@ -158,7 +169,7 @@ func (c Cleanup) Checkout() string { return c.checkout }
 
 // WithoutWorktree is the item as it is to be once its worktree is removed.
 func (i CleanupItem) WithoutWorktree() CleanupItem {
-	i.Worktree, i.Ignored = "", nil
+	i.Worktree, i.Ignored, i.ID = "", nil, ""
 	return i
 }
 
@@ -166,7 +177,7 @@ func (i CleanupItem) WithoutWorktree() CleanupItem {
 // only reads.
 func (c Cleanup) Untouched(ctx context.Context, item CleanupItem) error {
 	now, err := c.look(ctx, item.Path, item.Branch)
-	if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || !slices.Equal(now.Ignored, item.Ignored)) {
+	if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || now.ID != item.ID || !slices.Equal(now.Ignored, item.Ignored)) {
 		err = fmt.Errorf("worktree %q or branch %s changed since the plan", item.Path, item.Branch)
 	}
 	return err
@@ -203,7 +214,11 @@ func (c Cleanup) RemoveWorktree(ctx context.Context, item CleanupItem) error {
 			return err
 		}
 		var removed []string
-		return c.removeWorktree(ctx, item, &removed)
+		err := c.removeWorktree(ctx, item, &removed)
+		if err != nil && (len(removed) > 0 || errors.Is(err, errPartly)) {
+			return &UnknownOutcomeError{Err: err}
+		}
+		return err
 	})
 }
 
@@ -215,7 +230,17 @@ func (c Cleanup) DeleteBranch(ctx context.Context, item CleanupItem) error {
 			return err
 		}
 		var removed []string
-		return c.deleteBranch(ctx, item, &removed)
+		err := c.deleteBranch(ctx, item, &removed)
+		if err == nil {
+			return nil
+		}
+		// A failure that left the ref where it was is known.
+		if len(removed) == 0 {
+			if now, rerr := branchAt(ctx, c.checkout, item.Branch); rerr == nil && now == item.Commit {
+				return err
+			}
+		}
+		return &UnknownOutcomeError{Err: err}
 	})
 }
 
@@ -351,8 +376,30 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 		return item, fmt.Errorf("worktree %q holds the current directory: leave it first", path)
 	}
 	item.Worktree = real
+	if item.ID, err = identity(real); err != nil {
+		return item, fmt.Errorf("worktree %q: %w", path, err)
+	}
 	item.Ignored, err = unchanged(ctx, real)
 	return item, err
+}
+
+// identity is made of the ".git" file of the linked worktree at dir, which git
+// writes when it adds the worktree: its content and when it was written.
+func identity(dir string) (string, error) {
+	name := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(name)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", name)
+	}
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d:%s", fi.ModTime().UnixNano(), data))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // merged fails unless commit is an ancestor of the merged head.
