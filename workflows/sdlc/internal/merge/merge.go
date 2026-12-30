@@ -86,8 +86,9 @@ type Pull struct {
 // Host does the work of a merge.
 type Host interface {
 	// Check fails unless the pull request, its head, the base and the checks are
-	// still such that the pinned merge may be asked for. It only reads.
-	Check(context.Context, Pins) error
+	// still such that the pinned merge may be asked for. It returns the pull
+	// request as it judged it, which may still be a draft. It only reads.
+	Check(context.Context, Pins) (Pull, error)
 	// Read reads the pinned pull request by its number.
 	Read(context.Context, Pins) (Pull, error)
 	// MarkReady sends one request to mark the pull request ready.
@@ -173,40 +174,95 @@ func judge(p Pins, seen Pull, requestErr error) (durable.Completion, error) {
 	return completion(eventDiverged, d)
 }
 
-// isReady reports whether the pull request needs no marking ready. One that is
-// merged needs none either: the merge action says what became of it.
-func isReady(p Pins, seen Pull) bool { return seen.Merged || !seen.Draft && seen.Head == p.Commit }
+// isReady reports whether the pull request is open, no draft and at the approved
+// head.
+func isReady(p Pins, seen Pull) bool { return !seen.Merged && !seen.Draft && seen.Head == p.Commit }
+
+// check is Host.Check, which must also find the pull request ready.
+func check(ctx context.Context, host Host, p Pins) error {
+	seen, err := host.Check(ctx, p)
+	if err == nil && !isReady(p, seen) {
+		err = fmt.Errorf("pull request %s is not ready at the approved commit: look at the preview again", p.URL)
+	}
+	return err
+}
+
+// unsent is the completion of an action that asks for no merge, for cause. One
+// that is seen to be merged all the same is judged as such.
+func unsent(ctx context.Context, host Host, p Pins, cause error) (durable.Completion, error) {
+	if seen, err := readBack(ctx, host, p); err == nil && seen.Merged {
+		return judge(p, seen, nil)
+	}
+	return completion(eventRefused, refused{Reason: cause.Error()})
+}
+
+// byHand says what to look at before anything is done by hand with a pull request
+// that was read as seen and is not merged.
+func byHand(p Pins, seen Pull, what string) string {
+	if seen.Head != p.Commit || seen.Base != p.BaseBranch {
+		return fmt.Sprintf("it now has head %q into %q, not the approved %s into %q: do not %s by hand",
+			seen.Head, seen.Base, p.Commit, p.BaseBranch, what)
+	}
+	return fmt.Sprintf("before you %s by hand, verify on GitHub that pull request #%d is still open, with head %s into %q at %s",
+		what, p.Pull, p.Commit, p.BaseBranch, p.Base)
+}
+
+// unknownReady is the error of a readiness that could not be read back.
+func unknownReady(p Pins, err error) error {
+	return fmt.Errorf("it is not known whether pull request %s was marked ready, or what became of it: %w; "+
+		"look at it on GitHub before anything else. The request is not sent again: approve the same digest again to look again", p.URL, err)
+}
+
+// notReady is the error of a pull request read back as not ready as approved.
+func notReady(p Pins, seen Pull) error {
+	return fmt.Errorf("pull request %s is not read back as ready at the approved commit. The request to mark it ready is not sent again: "+
+		"%s; then approve the same digest again", p.URL, byHand(p, seen, "mark it ready"))
+}
 
 type readier struct{ host Host }
 
 var _ durable.Adapter = readier{}
 
-// Execute marks a draft ready, once, and believes only what it reads back.
+// Execute marks a draft ready, once, and believes only what it reads back. The
+// merge is scheduled only if the checks still pass after that.
 func (a readier) Execute(ctx context.Context, scheduled engine.ScheduledAction) (durable.Completion, error) {
 	p, err := decodePins(scheduled)
 	if err != nil {
 		return durable.Completion{}, err
 	}
 	seen, err := read(ctx, a.host, p)
-	if err == nil && !seen.Merged {
-		err = a.host.Check(ctx, p)
+	if err == nil && seen.Merged {
+		return judge(p, seen, nil)
+	}
+	var checked Pull
+	if err == nil {
+		checked, err = a.host.Check(ctx, p)
 	}
 	if err != nil {
-		return completion(eventRefused, refused{Reason: err.Error()})
+		return unsent(ctx, a.host, p, err)
 	}
-	if isReady(p, seen) {
+	if isReady(p, checked) {
 		return completion(eventReady, ready{})
 	}
 	markErr := a.host.MarkReady(ctx, p)
 	seen, err = readBack(ctx, a.host, p)
-	if err == nil && isReady(p, seen) {
-		return completion(eventReady, ready{})
+	switch {
+	case err != nil:
+		return durable.Completion{}, unknownReady(p, errors.Join(markErr, err))
+	case seen.Merged:
+		return judge(p, seen, nil)
+	case !isReady(p, seen):
+		return durable.Completion{}, errors.Join(notReady(p, seen), markErr)
 	}
-	if err == nil {
-		err = errors.New("it is not read back as ready at the approved commit")
+	return a.verified(ctx, p)
+}
+
+// verified is the completion for a pull request read as ready.
+func (a readier) verified(ctx context.Context, p Pins) (durable.Completion, error) {
+	if err := check(ctx, a.host, p); err != nil {
+		return unsent(ctx, a.host, p, err)
 	}
-	return durable.Completion{}, fmt.Errorf("mark pull request %s ready: %w; it is not merged, and may now be marked ready. "+
-		"The request is not sent again: mark it ready by hand, and approve the same digest again", p.URL, errors.Join(markErr, err))
+	return completion(eventReady, ready{})
 }
 
 // Reconcile reads the pull request. It never marks it ready.
@@ -217,14 +273,17 @@ func (a readier) Reconcile(ctx context.Context, scheduled engine.ScheduledAction
 		return ambiguous, err
 	}
 	seen, err := read(ctx, a.host, p)
-	if err == nil && !isReady(p, seen) {
-		err = fmt.Errorf("pull request %s is not ready at the approved commit, and an earlier request to mark it ready is not repeated: "+
-			"mark it ready by hand, and approve the same digest again", p.URL)
+	var c durable.Completion
+	switch {
+	case err != nil:
+		return ambiguous, unknownReady(p, err)
+	case seen.Merged:
+		c, err = judge(p, seen, nil)
+	case !isReady(p, seen):
+		return ambiguous, notReady(p, seen)
+	default:
+		c, err = a.verified(ctx, p)
 	}
-	if err != nil {
-		return ambiguous, err
-	}
-	c, err := completion(eventReady, ready{})
 	if err != nil {
 		return ambiguous, err
 	}
@@ -251,10 +310,10 @@ func (a merger) Execute(ctx context.Context, scheduled engine.ScheduledAction) (
 		err = fmt.Errorf("pull request %s is a draft again: look at the preview again", p.URL)
 	}
 	if err == nil {
-		err = a.host.Check(ctx, p)
+		err = check(ctx, a.host, p)
 	}
 	if err != nil {
-		return completion(eventRefused, refused{Reason: err.Error()})
+		return unsent(ctx, a.host, p, err)
 	}
 	// A failed answer can follow a successful merge: look.
 	mergeErr := a.host.Merge(ctx, p)
@@ -266,8 +325,9 @@ func (a merger) Execute(ctx context.Context, scheduled engine.ScheduledAction) (
 	case seen.Merged:
 		return judge(p, seen, mergeErr)
 	}
-	err = fmt.Errorf("pull request %s is not merged, and may now be marked ready. The merge request is not sent again: "+
-		"approve the same digest again to look again, or merge it by hand", p.URL)
+	err = fmt.Errorf("pull request %s is not merged as far as GitHub shows, so the merge is not verified: the request may still take effect, "+
+		"and it may now be marked ready. The merge request is not sent again: approve the same digest again to look again; %s",
+		p.URL, byHand(p, seen, "merge it"))
 	if mergeErr != nil {
 		err = fmt.Errorf("%w: %w", err, mergeErr)
 	}
@@ -283,9 +343,12 @@ func (a merger) Reconcile(ctx context.Context, scheduled engine.ScheduledAction)
 		return ambiguous, err
 	}
 	seen, err := read(ctx, a.host, p)
-	if err == nil && !seen.Merged {
-		err = fmt.Errorf("pull request %s is not seen as merged, and an earlier merge request is not repeated: "+
-			"if it is not merged on GitHub, merge it by hand", p.URL)
+	switch {
+	case err != nil:
+		err = fmt.Errorf("it is not known whether pull request %s was merged: %w; look at it on GitHub before anything else", p.URL, err)
+	case !seen.Merged:
+		err = fmt.Errorf("pull request %s is not seen as merged, though an earlier request may still take effect, and it is not repeated: "+
+			"approve the same digest again to look again; %s", p.URL, byHand(p, seen, "merge it"))
 	}
 	if err != nil {
 		return ambiguous, err
@@ -320,6 +383,16 @@ func definition() (*engine.Definition[data], error) {
 		d.Failure = f.Reason
 		return nil, err
 	}
+	merged := func(d *data, e engine.Event) ([]engine.Action, error) {
+		v, err := result.Decode[Evidence](e)
+		d.Evidence = &v
+		return nil, err
+	}
+	diverged := func(d *data, e engine.Event) ([]engine.Action, error) {
+		v, err := result.Decode[Divergence](e)
+		d.Divergence = &v
+		return nil, err
+	}
 	return engine.NewDefinition(func(d data) data { return d }, []engine.Transition[data]{
 		{From: Approved, Event: eventRequestedDraft, To: Readying, Callback: requested(actionReady)},
 		{From: Approved, Event: eventRequested, To: Merging, Callback: requested(actionMerge)},
@@ -327,17 +400,11 @@ func definition() (*engine.Definition[data], error) {
 			return schedule(d, actionMerge)
 		}},
 		{From: Readying, Event: eventRefused, To: Approved, Callback: refuse},
+		{From: Readying, Event: eventMerged, To: Merged, Callback: merged},
+		{From: Readying, Event: eventDiverged, To: Diverged, Callback: diverged},
 		{From: Merging, Event: eventRefused, To: Approved, Callback: refuse},
-		{From: Merging, Event: eventMerged, To: Merged, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
-			v, err := result.Decode[Evidence](e)
-			d.Evidence = &v
-			return nil, err
-		}},
-		{From: Merging, Event: eventDiverged, To: Diverged, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
-			v, err := result.Decode[Divergence](e)
-			d.Divergence = &v
-			return nil, err
-		}},
+		{From: Merging, Event: eventMerged, To: Merged, Callback: merged},
+		{From: Merging, Event: eventDiverged, To: Diverged, Callback: diverged},
 	})
 }
 
@@ -358,15 +425,31 @@ type Config struct {
 type Status struct {
 	State engine.State
 	// Pins is that of the last request; zero if there was none.
-	Pins    Pins
+	Pins Pins
+	// Active reports that the last request is saved and has not come to an end:
+	// it may still be waiting to be taken up, with State still Approved.
+	Active  bool
 	Refused string // Why the last request was not sent; only if Approved.
 	// Evidence is set if Merged, and Divergence if Diverged.
 	Evidence   *Evidence
 	Divergence *Divergence
 }
 
-func statusOf(state engine.State, d data) Status {
-	return Status{State: state, Pins: d.Pins, Refused: d.Failure, Evidence: d.Evidence, Divergence: d.Divergence}
+func statusOf(state engine.State, d data, events []engine.Event) (Status, error) {
+	s := Status{State: state, Pins: d.Pins, Active: state == Readying || state == Merging,
+		Refused: d.Failure, Evidence: d.Evidence, Divergence: d.Divergence}
+	for _, e := range events {
+		if state != Approved || e.Type != eventRequested && e.Type != eventRequestedDraft {
+			continue
+		}
+		v, err := result.Decode[request](e)
+		if err != nil {
+			return s, err
+		}
+		s.Pins, s.Active, s.Refused = v.Pins, true, ""
+		break
+	}
+	return s, nil
 }
 
 // Workflow is the open merge of a run. While it is open, no other can open it.
@@ -412,30 +495,39 @@ func Open(cfg Config) (*Workflow, error) {
 	return &Workflow{runner: runner, instance: cfg.Instance, clock: cfg.Clock}, nil
 }
 
-// Run takes up what is saved: an action that did not begin is carried out, and
-// one that did is only reconciled. An error means that the outcome is not
-// verified.
-func (w *Workflow) Run(ctx context.Context) (Status, error) {
+// Run takes up the saved request, if it is the one of digest: an action that did
+// not begin is carried out, and one that did is only reconciled. An error means
+// that the outcome is not verified.
+func (w *Workflow) Run(ctx context.Context, digest string) (Status, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if s := w.status(); s.Pins.Digest != digest {
+		return s, errors.New("sdlc: the saved merge is not the approved one, so it is not taken up")
+	}
 	err := w.drain(ctx)
 	return w.status(), err
 }
 
 // Request merges as p approves; draft says that the pull request was a draft
-// when that was approved. An earlier request is taken up first, as by Run, and p
-// is saved only if nothing of that one was, or can still be, sent. An error means
-// that the outcome is not verified.
+// when that was approved. A saved request that has not come to an end is taken
+// up, as by Run, only if it is p, and else nothing is done. p is saved only if
+// nothing of an earlier one was, or can still be, sent. An error means that the
+// outcome is not verified.
 func (w *Workflow) Request(ctx context.Context, p Pins, draft bool) (Status, error) {
 	if err := p.validate(); err != nil {
 		return Status{}, err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if err := w.drain(ctx); err != nil {
+	switch s := w.status(); {
+	case s.Active && s.Pins == p:
+		err := w.drain(ctx)
 		return w.status(), err
-	}
-	if s := w.status(); s.State != Approved {
+	case s.Active:
+		return s, fmt.Errorf("sdlc: an earlier merge of pull request %s is not finished, so no other is asked for", s.Pins.URL)
+	case s.State != Approved && s.Pins == p:
+		return s, nil
+	case s.State != Approved:
 		return s, fmt.Errorf("sdlc: an earlier merge of pull request %s is %s, so no other is asked for", s.Pins.URL, s.State)
 	}
 	encoded, err := json.Marshal(request{Pins: p})
@@ -483,7 +575,9 @@ func (w *Workflow) drain(ctx context.Context) error {
 
 func (w *Workflow) status() Status {
 	s := w.runner.Status()
-	return statusOf(s.State, s.Data)
+	// A request event that cannot be read is not Active; taking it up pauses.
+	status, _ := statusOf(s.State, s.Data, s.Events)
+	return status
 }
 
 // Close waits for a step in progress and releases the instance.
@@ -498,5 +592,9 @@ func Peek(dir, instance string) (Status, bool, error) {
 	if saved.Version != version {
 		return Status{}, false, fmt.Errorf("sdlc: instance %q was saved as %q, and this build reads %q", instance, saved.Version, version)
 	}
-	return statusOf(saved.State, saved.Data), true, nil
+	status, err := statusOf(saved.State, saved.Data, saved.Events)
+	if err != nil {
+		return Status{}, false, err
+	}
+	return status, true, nil
 }

@@ -162,6 +162,24 @@ func TestDevelopMergeRecovers(t *testing.T) {
 	}
 }
 
+// A verified merge is reported as such even if nothing local can be looked at.
+func TestDevelopMergeRecoversWithoutCheckout(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	if out, err := p.merge("--approve", digest); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	p.git("remote", "set-url", "origin", "https://github.com/acme/other.git")
+	out, err := p.merge("--approve", digest)
+	if err == nil || !strings.HasPrefix(err.Error(), "pull request "+pullURL+" is merged") ||
+		!strings.Contains(err.Error(), "agency develop cleanup "+p.run.RunID) || !strings.Contains(out, "Merged:       #3") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if len(p.calls("put")) != 1 {
+		t.Error("sent again")
+	}
+}
+
 // Local work that changed after the merge was approved is left alone.
 func TestDevelopMergeRecoversOtherLocalWork(t *testing.T) {
 	p := newMergeRig(t)

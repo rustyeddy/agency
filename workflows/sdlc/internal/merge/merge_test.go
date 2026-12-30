@@ -4,6 +4,7 @@ package merge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -29,15 +30,25 @@ func newFake(draft bool) *fake {
 		merge: func(f *fake) error { f.pull.Merged = true; return nil }}
 }
 
-func (f *fake) Check(context.Context, Pins) error { return f.check }
+// exact fails unless p is the approved tuple, whole.
+func exact(p Pins) error {
+	if p != pins {
+		return errors.New("not the approved pins")
+	}
+	return nil
+}
+
+func (f *fake) Check(_ context.Context, p Pins) (Pull, error) {
+	return f.pull, errors.Join(exact(p), f.check)
+}
 func (f *fake) Read(context.Context, Pins) (Pull, error) {
 	return f.pull, f.read
 }
 func (f *fake) MarkReady(context.Context, Pins) error { f.readies++; return f.ready(f) }
 func (f *fake) Merge(_ context.Context, p Pins) error {
 	f.puts++
-	if p.Commit != "candidate" {
-		return errors.New("another commit")
+	if err := exact(p); err != nil {
+		return err
 	}
 	return f.merge(f)
 }
@@ -79,7 +90,19 @@ func (r rig) again() (Status, error) {
 	r.t.Helper()
 	w := r.open()
 	defer w.Close()
-	return w.Run(context.Background())
+	return w.Run(context.Background(), pins.Digest)
+}
+
+// queue saves the request as Request does, and stops before it is taken up.
+func (r rig) queue(w *Workflow, event engine.EventType) {
+	r.t.Helper()
+	encoded, err := json.Marshal(request{Pins: pins})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := w.runner.Submit(r.t.Context(), engine.Event{ID: "e", Type: event, Target: "merge-1", Data: encoded}); err != nil {
+		r.t.Fatal(err)
+	}
 }
 
 func (r rig) writes(readies, puts int) {
@@ -104,9 +127,19 @@ func TestMerge(t *testing.T) {
 		if s, err := r.again(); err != nil || s.State != Merged {
 			t.Errorf("again: %+v, %v", s, err)
 		}
-		if _, err := r.request(); err == nil {
+		if s, err := r.request(); err != nil || s.State != Merged {
+			t.Errorf("the same request: %+v, %v", s, err)
+		}
+		other := pins
+		other.Digest = "other"
+		w := r.open()
+		if _, err := w.Request(t.Context(), other, false); err == nil {
 			t.Error("another request was taken")
 		}
+		if _, err := w.Run(t.Context(), other.Digest); err == nil {
+			t.Error("taken up by another digest")
+		}
+		w.Close()
 		r.writes(readies, 1)
 	}
 }
@@ -118,10 +151,7 @@ func TestReopenBeforeDispatch(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, false)
 			w := r.open()
-			if err := w.runner.Submit(t.Context(), engine.Event{ID: "e", Type: eventRequested, Target: "merge-1",
-				Data: []byte(`{"pins":{"digest":"d","pull":3,"commit":"candidate","base_branch":"main","url":"u"}}`)}); err != nil {
-				t.Fatal(err)
-			}
+			r.queue(w, eventRequested)
 			if _, err := w.runner.Step(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -144,6 +174,111 @@ func TestReopenBeforeDispatch(t *testing.T) {
 			}
 			r.writes(0, 0)
 		})
+	}
+}
+
+// A request that was saved and not yet taken up is seen as active, and only its
+// own approval takes it up.
+func TestReopenQueued(t *testing.T) {
+	for name, takeUp := range map[string]func(rig) (Status, error){"run": rig.again, "request": rig.request} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, true)
+			dir := t.TempDir()
+			store, err := durable.OpenStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.store = store
+			w := r.open()
+			r.queue(w, eventRequestedDraft)
+			w.Close()
+			if s, found, err := Peek(dir, "merge-1"); err != nil || !found || !s.Active || s.State != Approved || s.Pins != pins {
+				t.Fatalf("%+v, %t, %v", s, found, err)
+			}
+			other := pins
+			other.Digest = "other"
+			w = r.open()
+			if _, err := w.Request(t.Context(), other, true); err == nil {
+				t.Error("another request was taken")
+			}
+			if _, err := w.Run(t.Context(), other.Digest); err == nil {
+				t.Error("taken up by another digest")
+			}
+			w.Close()
+			r.writes(0, 0)
+			if s, err := takeUp(r); err != nil || s.State != Merged || s.Active {
+				t.Fatalf("%+v, %v", s, err)
+			}
+			r.writes(1, 1)
+		})
+	}
+}
+
+// Another request does not advance one that is not finished.
+func TestAnotherRequestWhileActive(t *testing.T) {
+	r := newRig(t, true)
+	r.host.ready = func(f *fake) error { f.read = errors.New("lost"); f.pull.Draft = false; return f.read }
+	if _, err := r.request(); err == nil {
+		t.Fatal("no error")
+	}
+	r.host.read = nil
+	other := pins
+	other.Digest = "other"
+	w := r.open()
+	if s, err := w.Request(t.Context(), other, false); err == nil || s.State != Readying {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	r.writes(1, 0)
+}
+
+// A pull request seen as merged while it is made ready is judged at once.
+func TestMergedWhileReadying(t *testing.T) {
+	for head, want := range map[string]engine.State{"candidate": Merged, "other": Diverged} {
+		t.Run(head, func(t *testing.T) {
+			r := newRig(t, true)
+			r.host.ready = func(f *fake) error { f.pull.Draft, f.pull.Merged, f.pull.Head = false, true, head; return nil }
+			if s, err := r.request(); err != nil || s.State != want {
+				t.Fatalf("%+v, %v", s, err)
+			}
+			r.writes(1, 0)
+		})
+	}
+}
+
+// draftHost reads the pull request as ready, but the check finds a draft.
+type draftHost struct{ *fake }
+
+func (h draftHost) Check(ctx context.Context, p Pins) (Pull, error) {
+	seen, err := h.fake.Check(ctx, p)
+	seen.Draft = true
+	return seen, err
+}
+
+func TestDraftAtTheLastCheck(t *testing.T) {
+	r := newRig(t, false)
+	w, err := Open(Config{Store: r.store, Instance: "merge-1", Host: draftHost{r.host}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if s, err := w.Request(t.Context(), pins, false); err != nil || s.State != Approved || s.Refused == "" {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	r.writes(0, 0)
+}
+
+// The error of a pull request whose head is no longer the approved one does not
+// invite a merge by hand.
+func TestAdviceForAnotherHead(t *testing.T) {
+	for _, draft := range []bool{false, true} {
+		r := newRig(t, draft)
+		r.host.ready = func(f *fake) error { f.pull.Head = "other"; return nil }
+		r.host.merge = func(f *fake) error { f.pull.Head = "other"; return nil }
+		for _, try := range []func() (Status, error){r.request, r.again} {
+			if _, err := try(); err == nil || !strings.Contains(err.Error(), "do not") {
+				t.Errorf("draft %t: %v", draft, err)
+			}
+		}
 	}
 }
 
@@ -190,6 +325,37 @@ func TestChecksAfterReadiness(t *testing.T) {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	r.writes(1, 1)
+}
+
+// A check that fails only right after readiness keeps the merge from being
+// scheduled.
+func TestNoMergeScheduledAfterFailedCheck(t *testing.T) {
+	r := newRig(t, true)
+	host := &onceHost{fake: r.host}
+	r.host.ready = func(f *fake) error { f.pull.Draft, host.fail = false, true; return nil }
+	w, err := Open(Config{Store: r.store, Instance: "merge-1", Host: host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if s, err := w.Request(t.Context(), pins, true); err != nil || s.State != Approved || s.Refused != "once" {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	r.writes(1, 0)
+}
+
+// onceHost fails one check.
+type onceHost struct {
+	*fake
+	fail bool
+}
+
+func (h *onceHost) Check(ctx context.Context, p Pins) (Pull, error) {
+	if h.fail {
+		h.fail = false
+		return Pull{}, errors.New("once")
+	}
+	return h.fake.Check(ctx, p)
 }
 
 func TestMergeThatReturnedAnError(t *testing.T) {

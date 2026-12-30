@@ -802,22 +802,37 @@ protection.
 
 **If it stops halfway**, or GitHub's answer is lost, run
 `merge ... --approve` with the **same digest**. It takes up the saved request,
-even though the default branch has moved or the pull request is merged by now:
+even though the default branch has moved or the pull request is merged by now.
+While that request is not finished, no other digest does anything:
 
-- A step that was saved and never started is carried out, after the same checks
-  as before. If they no longer give the approved digest, nothing is sent.
+- A request or a step that was saved and never started is carried out, after the
+  same checks as before. If they no longer give the approved digest, nothing is
+  sent.
 - A request to mark the pull request ready that may have been sent is never sent
-  again. If the pull request is seen ready, the merge goes on; else it stops.
-  Mark it ready on GitHub yourself, then approve the same digest.
+  again. If the pull request is seen ready and the checks still pass, the merge
+  goes on; else it stops.
 - A merge request that may have been sent is **never sent again**, even if GitHub
   plainly refused it, for example by branch protection, and no other preview of
   this run can send one either. If the pull request is seen merged as approved,
-  the command finishes. Else it stops: merge it on GitHub yourself, then approve
-  the same digest, or use [`cleanup`](#clean-up).
+  the command finishes. Else it stops.
 - After the merge, the checkout is pulled and the work removed only if what there
-  is to remove is what was approved, or nothing is left. Else the command says
-  that the pull request is merged, leaves your local work, and names the commands
-  to run; `cleanup` shows its own preview.
+  is to remove is what was approved, or nothing is left. Else, and also if the
+  checkout or the journal cannot be read, the command says that the pull request
+  is merged, leaves your local work, and names the commands to run; `cleanup`
+  shows its own preview.
+
+**If it stops**, look at the pull request before you do anything by hand:
+
+- If GitHub could not be read, the outcome is unknown. Approve the same digest
+  again once it can be.
+- If its head or base is no longer the approved one, do not mark it ready or
+  merge it: that work was not approved.
+- A merge request may still take effect after the pull request was read as open.
+  Approve the same digest again to look again.
+- Only after you have verified on GitHub that the same pull request is still open,
+  with the approved commit as its head, into the approved branch and base, mark it
+  ready or merge it yourself. Then approve the same digest, or, once it is merged,
+  use [`cleanup`](#clean-up).
 
 ## Clean up
 
