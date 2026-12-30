@@ -340,8 +340,11 @@ must be idempotent.
   An error from `Publish` means the outcome is not verified. Without one,
   `out.State` is `recorded`, `existing`, or `approved` with `out.Refused` saying
   why nothing was sent.
-- A failed `Preflight` or `Find` returns to `approved`, and a later call may try
-  again. A pull request that `Find` shows ends in `existing`; nothing is sent.
+- A failed `Preflight`, or a failed `Find` before `Create`, returns to
+  `approved`, and a later call may try again. A pull request that this `Find`
+  shows ends in `existing`; nothing is sent. A failed `Find` after `Create` or
+  in reconciliation does not return to `approved`: the create stays started and
+  the publication pauses, as below.
 - Otherwise `Create` is called once. Its number is saved (`verifying`) before
   `Register` runs. A failed `Register` is retried from that number by a later
   `Publish` of a reopened workflow.

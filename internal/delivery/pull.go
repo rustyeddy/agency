@@ -170,7 +170,10 @@ func (h pullHost) Find(ctx context.Context, pins sdlc.PullPins) (int, error) {
 	}
 	number := 0
 	if seen != nil {
-		number = seen.Number
+		// Without a number it cannot be read back, and is no leave to open one.
+		if number = seen.Number; number <= 0 {
+			return 0, fmt.Errorf("GitHub's pull request for branch %s has no usable number", pins.Branch)
+		}
 	}
 	if err := h.service.checkRecorded(h.proposal, number); err != nil {
 		return 0, err
@@ -266,7 +269,7 @@ func matchPublication(j journal.Journal, p publish.Proposal, number int) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("read the publication of run %s: %w", p.RunID, err)
 	}
-	if !strings.EqualFold(r.Repo, p.Repo) || r.Branch != p.Branch || r.Commit != p.Commit || r.Pull != number {
+	if !strings.EqualFold(r.Repo, p.Repo) || r.Branch != p.Branch || r.Commit != p.Commit || number <= 0 || r.Pull != number {
 		found := "GitHub shows none"
 		if number != 0 {
 			found = fmt.Sprintf("the one here is #%d", number)

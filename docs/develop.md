@@ -592,13 +592,16 @@ GitHub is yours to remove.
   other.
 - If the request may have been sent and no reply was saved, it is **never sent
   again**, even if GitHub plainly refused it, for example for lack of
-  permission. The next run only looks for the pull request. If there is none,
+  permission. This includes a command that crashed after it saved that it was
+  starting the request, though nothing may have been sent. The next run only
+  looks for the pull request. If there is none,
   the command says so. You may then open the draft pull request by hand, from
   the run's branch, with the previewed base, title and body, and run the command
   again: it is reused, but not recorded, so the run cannot be revised. No
   command or flag resets this.
-- If nothing was sent, for example because a read before the request failed, the
-  next run tries again.
+- The next run tries again only if the request was saved and never started, or
+  was refused before it was sent, for example because a read before it failed,
+  and that refusal was saved.
 
 ### The branch checkpoint
 
