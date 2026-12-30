@@ -74,8 +74,8 @@ func (p Pins) validate() error {
 	if slices.Contains(texts, "") || len(p.Path) == 0 {
 		return errors.New("sdlc: the validation is not pinned: a field is empty")
 	}
-	if p.Round <= 0 || len(p.Checks) == 0 {
-		return errors.New("sdlc: the validation is not pinned: there is no round or no check")
+	if p.Round <= 0 {
+		return errors.New("sdlc: the validation is not pinned: there is no round")
 	}
 	for _, c := range p.Checks {
 		texts = append(texts, c.Argv...)
@@ -183,7 +183,7 @@ func (adapter) Reconcile(context.Context, engine.ScheduledAction) (durable.Recon
 // ran reports whether the results are those of the first pinned checks, on the
 // candidate.
 func ran(p Pins, r CheckResult) bool {
-	if len(r.Checks) == 0 || len(r.Checks) > len(p.Checks) {
+	if len(r.Checks) > len(p.Checks) {
 		return false
 	}
 	for i, c := range r.Checks {
@@ -202,7 +202,7 @@ func allPassed(d data, e engine.Event) bool {
 
 func lastFailed(d data, e engine.Event) bool {
 	r, err := result.Decode[CheckResult](e)
-	return err == nil && ran(d.Pins, r) &&
+	return err == nil && len(r.Checks) > 0 && ran(d.Pins, r) &&
 		slices.IndexFunc(r.Checks, func(c CheckRun) bool { return c.Error != "" }) == len(r.Checks)-1
 }
 

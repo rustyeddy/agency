@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
@@ -59,9 +60,10 @@ func (r *validateRig) deliver(ctx context.Context, opts develop.DeliverOptions) 
 	return develop.Deliver(ctx, r.checkout, r.plan, r.approval, r.coder, r.reviewer, opts)
 }
 
-func (r *validateRig) resume(runID string) (develop.Report, error) {
+// resume takes up the run. A maxCalls of zero keeps the run's limit.
+func (r *validateRig) resume(runID string, maxCalls int) (develop.Report, error) {
 	return develop.Resume(context.Background(), r.checkout, runID, r.coder, r.reviewer, develop.ResumeOptions{
-		Dir: filepath.Join(filepath.Dir(r.path), "resumed"), Journal: r.j, Validate: r.validate,
+		Dir: filepath.Join(filepath.Dir(r.path), "resumed"), Journal: r.j, Validate: r.validate, MaxCalls: maxCalls,
 	})
 }
 
@@ -124,7 +126,7 @@ func TestResumeAfterCommit(t *testing.T) {
 	if err == nil || first.Outcome != develop.OutcomeStopped || r.checkRuns() != 0 || r.reviews != 0 {
 		t.Fatalf("%s: %v", first.Outcome, err)
 	}
-	got, err := r.resume(first.RunID)
+	got, err := r.resume(first.RunID, 0)
 	if err != nil || got.Outcome != develop.OutcomeApproved {
 		t.Fatalf("%s: %v", got.Outcome, err)
 	}
@@ -137,24 +139,30 @@ func TestResumeAfterInterruptedCheck(t *testing.T) {
 	r := newValidateRig(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// The first run of the check says that it started and then waits to be
+	// stopped; a later one passes.
+	started := filepath.Join(t.TempDir(), "started")
 	opts := r.options()
-	opts.Validate = func(ctx context.Context, v develop.Validation) (develop.ValidationState, error) {
-		check := v.Check
-		v.Check = func(ctx context.Context) ([]develop.CheckResult, error) {
-			cancel()
-			return check(ctx)
+	opts.Checks = []develop.Check{{Argv: []string{"sh", "-c",
+		`echo x >>"$0"; [ -e "$1" ] && exit 0; : >"$1"; exec sleep 60`, r.checkLog, started}}}
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(started); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		return r.validate(ctx, v)
-	}
+	}()
 	first, err := r.deliver(ctx, opts)
-	if !errors.Is(err, context.Canceled) || first.Outcome != develop.OutcomeInterrupted {
-		t.Fatalf("%s: %v", first.Outcome, err)
+	if !errors.Is(err, context.Canceled) || first.Outcome != develop.OutcomeInterrupted || r.checkRuns() != 1 || r.reviews != 0 {
+		t.Fatalf("%s, %d check runs, %d reviews: %v", first.Outcome, r.checkRuns(), r.reviews, err)
 	}
-	got, err := r.resume(first.RunID)
+	got, err := r.resume(first.RunID, 0)
 	if err != nil || got.Outcome != develop.OutcomeApproved {
 		t.Fatalf("%s: %v", got.Outcome, err)
 	}
-	if r.calls != 1 || r.checkRuns() != 1 || len(r.seen) != 2 || r.seen[0].Attempt == r.seen[1].Attempt {
+	if r.calls != 1 || r.checkRuns() != 2 || len(r.seen) != 2 || r.seen[0].Attempt == r.seen[1].Attempt {
 		t.Fatalf("%d coder calls, %d check runs, %d validations", r.calls, r.checkRuns(), len(r.seen))
 	}
 	r.notReplayed(r.seen[0], "checking")
@@ -173,15 +181,24 @@ func TestResumeAfterInterruptedReview(t *testing.T) {
 		}
 		return approving.Review(ctx, in)
 	}}
-	first, err := r.deliver(ctx, r.options())
+	// The coder's call and the lost review use up the limit.
+	opts := r.options()
+	opts.MaxCalls = 2
+	first, err := r.deliver(ctx, opts)
 	if !errors.Is(err, context.Canceled) || first.Outcome != develop.OutcomeInterrupted {
 		t.Fatalf("%s: %v", first.Outcome, err)
 	}
-	got, err := r.resume(first.RunID)
+	// The lost call counts, so there is no room for another review.
+	if _, err := r.resume(first.RunID, 0); err == nil || !strings.Contains(err.Error(), "raise MaxCalls") {
+		t.Fatal(err)
+	}
+	if r.reviews != 1 || r.checkRuns() != 1 || len(r.seen) != 1 {
+		t.Fatalf("%d reviews, %d check runs, %d validations", r.reviews, r.checkRuns(), len(r.seen))
+	}
+	got, err := r.resume(first.RunID, 3)
 	if err != nil || got.Outcome != develop.OutcomeApproved {
 		t.Fatalf("%s: %v", got.Outcome, err)
 	}
-	// The lost call counts.
 	if r.calls != 1 || r.checkRuns() != 2 || r.reviews != 2 || len(got.Calls) != 3 {
 		t.Fatalf("%d coder calls, %d check runs, %d reviews, %d calls", r.calls, r.checkRuns(), r.reviews, len(got.Calls))
 	}
@@ -265,7 +282,7 @@ func TestInterruptedPaidReviewIsNotResumed(t *testing.T) {
 	if err == nil || first.Outcome != develop.OutcomeStopped || paid != 1 {
 		t.Fatalf("%s, %d paid calls: %v", first.Outcome, paid, err)
 	}
-	if _, err := r.resume(first.RunID); err == nil || !strings.Contains(err.Error(), "unknown cost") {
+	if _, err := r.resume(first.RunID, 0); err == nil || !strings.Contains(err.Error(), "unknown cost") {
 		t.Fatal(err)
 	}
 	if r.calls != 1 || paid != 1 || len(r.seen) != 1 {

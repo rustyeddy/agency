@@ -77,6 +77,17 @@ func TestApproved(t *testing.T) {
 	}
 }
 
+func TestNoPinnedChecks(t *testing.T) {
+	h := passing()
+	h.check.Checks = nil
+	p := pins()
+	p.Checks = nil
+	s, err := open(t, t.TempDir(), h).Request(t.Context(), p)
+	if err != nil || s.State != Approved || h.checks != 1 || h.reviews != 1 {
+		t.Fatalf("%s, %d checks, %d reviews: %v", s.State, h.checks, h.reviews, err)
+	}
+}
+
 func TestFailedCheck(t *testing.T) {
 	h := passing()
 	h.check.Checks = []CheckRun{{Argv: []string{"a"}, ExitCode: 1, Commit: "candidate", Error: "exit status 1"}}
