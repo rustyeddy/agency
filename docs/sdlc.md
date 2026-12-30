@@ -393,8 +393,53 @@ the branch, and `Check` returns the pull request as it judged it. `MarkReady` an
 - A started step is only reconciled by reading. A pull request seen ready
   advances to the merge; one seen merged ends the merge. Anything else, an open
   pull request after a merge request included, pauses, and nothing is sent again.
-- The workflow does nothing locally. What the host does after `merged` is its
-  own task.
+- The workflow does nothing locally. What the host does after `merged` is the
+  [local work](#embedded-durable-local-work).
+
+## Embedded durable local work
+
+The update of the checkout and the removals of [`merge` and
+`cleanup`](develop.md#the-saved-local-work) run through a definition of their
+own, `sdlc-local/1`, which never writes to GitHub. The host has the operator
+approve the plan, gives `OpenLocal` a store, one instance ID for each run and
+approval and a `LocalHost`, and passes `Request` the `LocalPins`: the approval's
+digest, the run, repository, canonical checkout, merged pull request, head and
+default branch, the items to remove, each worktree with what tells it from a
+replacement (its filesystem identity and the ownership marker left in git's
+directory of it when it was made, before any approval; the digest covers both),
+and their digest, and, for an update, what the checkout was on, the commit the
+default branch was at and GitHub's after the merge.
+
+```go
+w, err := sdlc.OpenLocal(sdlc.LocalConfig{Store: store, Instance: id, Host: host})
+defer w.Close()
+status, err := w.Request(ctx, pins) // only after approval
+// After a restart, or to try again, with the same approval:
+status, err = w.Run(ctx, pins.Digest)
+```
+
+The host checks that the approval still holds, the merge evidence included,
+before it takes up saved work.
+
+- The plan is saved before any step. The update and each worktree and branch are
+  one action each. `PeekLocal` reads saved work without opening it.
+- `Do` checks and carries out one step. A check that fails before the action, or
+  an action that is seen to have changed nothing, is a known failure and is the
+  step's result. An error means that the action was started and its outcome is
+  uncertain, which leaves the step started. An update is `done` if the branch is
+  seen to have moved as expected, `unchanged` if there was nothing to move and
+  `skipped` on another branch. A failed update does not keep the removals back, a
+  failed removal stops them.
+- A started step is first reconciled by `Look`, which only reads: it is
+  finished, or untouched and safe to do, or else the instance pauses.
+- `Run` first finishes a step that is under way, then tries the steps that failed
+  or were not tried again, unless a step failed in that same call. Before the
+  update is tried again, `Refs` reads and `Run` saves what the checkout is on and
+  the two commits anew. A step that is `done`, `gone`, `skipped` or `unchanged` is
+  never done again.
+- An error from `Request` or `Run` can come before any action, such as from
+  invalid pins or a failed save or `Refs`, or leave a started step whose outcome
+  is uncertain. The steps in the returned status say what is settled.
 
 ## Not in this step
 

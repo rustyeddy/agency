@@ -41,7 +41,48 @@ type CleanupItem struct {
 	Worktree string   // The worktree to remove, as git lists it; empty if gone.
 	Ignored  []string // Its ignored paths, which are deleted with it.
 	Commit   string   // The branch's commit; empty if the branch is gone.
+	// ID tells the worktree from another made later at the same path, as far as
+	// the filesystem can; empty without a worktree. It is part of the digest.
+	ID string
+	// Mark is the ownership marker in git's directory of the worktree, left there
+	// when the session's worktree was made, which a worktree made later does not
+	// have; empty without a worktree. It is part of the digest.
+	Mark string
 }
+
+// UnownedError is that of a plan whose only fault is that worktrees have no
+// ownership marker: an older agency made them, or they were made anew. Nothing
+// shows that they are the run's, so they are not removed.
+type UnownedError struct {
+	Checkout  string
+	Worktrees []string
+}
+
+func (e *UnownedError) Error() string {
+	var how []string
+	for _, w := range e.Worktrees {
+		how = append(how, fmt.Sprintf("`git -C %q worktree remove %q`", e.Checkout, w))
+	}
+	return fmt.Sprintf("no ownership marker on worktree %s: an older agency made it, or it was made anew, so agency will not remove it. "+
+		"Look at it, and if it is yours to delete run %s; then preview the cleanup again to delete the branch",
+		quoted(e.Worktrees), strings.Join(how, " and "))
+}
+
+func quoted(paths []string) string {
+	q := make([]string, len(paths))
+	for i, p := range paths {
+		q[i] = strconv.Quote(p)
+	}
+	return strings.Join(q, ", ")
+}
+
+// UnknownOutcomeError is that of a removal whose write was started and may or may
+// not have taken effect, wholly or in part.
+type UnknownOutcomeError struct{ Err error }
+
+func (e *UnknownOutcomeError) Error() string { return e.Err.Error() }
+
+func (e *UnknownOutcomeError) Unwrap() error { return e.Err }
 
 // Empty reports whether nothing is left to remove.
 func (c Cleanup) Empty() bool {
@@ -51,9 +92,9 @@ func (c Cleanup) Empty() bool {
 // Digest is the lowercase hex SHA-256 of what would be removed, made as that of
 // a publish proposal is.
 func (c Cleanup) Digest() string {
-	fields := []string{"agency/develop/cleanup/v1", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, c.checkout, strconv.Itoa(len(c.Items))}
+	fields := []string{"agency/develop/cleanup/v3", c.Repo, c.RunID, strconv.Itoa(c.Pull), c.Head, c.checkout, strconv.Itoa(len(c.Items))}
 	for _, i := range c.Items {
-		fields = append(fields, i.Worktree, strconv.Itoa(len(i.Ignored)))
+		fields = append(fields, i.Worktree, i.ID, i.Mark, strconv.Itoa(len(i.Ignored)))
 		fields = append(fields, i.Ignored...)
 		fields = append(fields, i.Branch, i.Commit)
 	}
@@ -69,6 +110,10 @@ func (c Cleanup) Digest() string {
 // request was merged with the head commit mergedHead. It only reads, and fails
 // if any session has something that cannot be removed without loss. It does not
 // ask whether the pull request was merged: that is the caller's to confirm.
+//
+// A worktree is removed only if its ownership marker is that of its session. One
+// with another marker fails the plan. If the only fault is that markers are
+// missing, the error is an *UnownedError.
 func PlanCleanup(ctx context.Context, checkout string, r Report, defaultBranch, mergedHead string) (Cleanup, error) {
 	root, err := filepath.EvalSymlinks(checkout)
 	if err != nil {
@@ -78,12 +123,23 @@ func PlanCleanup(ctx context.Context, checkout string, r Report, defaultBranch, 
 		return Cleanup{}, fmt.Errorf("the merged head %q is not a full commit SHA", mergedHead)
 	}
 	c := Cleanup{Repo: r.Plan.Repo, RunID: r.RunID, Head: mergedHead, checkout: root, defaultBranch: defaultBranch}
+	var unowned []string
 	for _, s := range r.Sessions {
 		item, err := c.look(ctx, s.Path, s.Branch)
 		if err != nil {
 			return Cleanup{}, err
 		}
+		switch {
+		case item.Worktree == "":
+		case item.Mark == "":
+			unowned = append(unowned, item.Worktree)
+		case item.Mark != s.token:
+			return Cleanup{}, fmt.Errorf("worktree %q has the ownership marker of another session, so it is not the run's: look at it and remove it by hand", item.Worktree)
+		}
 		c.Items = append(c.Items, item)
+	}
+	if unowned != nil {
+		return Cleanup{}, &UnownedError{Checkout: root, Worktrees: unowned}
 	}
 	return c, nil
 }
@@ -119,49 +175,12 @@ func (c Cleanup) Remove(ctx context.Context) error {
 }
 
 func (c Cleanup) remove(ctx context.Context, item CleanupItem, removed *[]string) error {
-	step := func(do func(context.Context) error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
-		defer cancel()
-		return do(sctx)
-	}
-	err := step(func(ctx context.Context) error {
-		now, err := c.look(ctx, item.Path, item.Branch)
-		if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || !slices.Equal(now.Ignored, item.Ignored)) {
-			err = fmt.Errorf("worktree %q or branch %s changed since the plan", item.Path, item.Branch)
-		}
-		return err
-	})
+	err := bounded(ctx, func(ctx context.Context) error { return c.Untouched(ctx, item) })
 	if err != nil {
 		return err
 	}
-	ref := "refs/heads/" + item.Branch
 	if item.Worktree != "" {
-		err := step(func(ctx context.Context) error {
-			// git checks the worktree again itself, with these settings.
-			off, err := overrides(ctx, item.Worktree)
-			if err != nil {
-				return err
-			}
-			off = append(off, [2]string{"status.showUntrackedFiles", "all"}, [2]string{"core.ignoreCase", "false"})
-			if _, err := runGit(ctx, c.checkout, off, "worktree", "remove", item.Worktree); err != nil {
-				return fmt.Errorf("remove worktree %q: %w; %w", item.Worktree, err, errPartly)
-			}
-			*removed = append(*removed, fmt.Sprintf("worktree %q", item.Worktree))
-			list, err := listWorktrees(ctx, c.checkout)
-			if err != nil {
-				return err
-			}
-			if _, err := os.Lstat(item.Worktree); !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("worktree %q is still there after its removal", item.Worktree)
-			}
-			if slices.ContainsFunc(list, func(w linked) bool { return w.path == item.Worktree }) {
-				return fmt.Errorf("git still lists worktree %q after its removal", item.Worktree)
-			}
-			return nil
-		})
+		err := bounded(ctx, func(ctx context.Context) error { return c.removeWorktree(ctx, item, removed) })
 		if err != nil {
 			return err
 		}
@@ -169,32 +188,158 @@ func (c Cleanup) remove(ctx context.Context, item CleanupItem, removed *[]string
 	if item.Commit == "" {
 		return nil
 	}
-	return step(func(ctx context.Context) error {
-		off, err := hookOverrides(ctx, c.checkout)
-		if err != nil {
+	return bounded(ctx, func(ctx context.Context) error { return c.deleteBranch(ctx, item, removed) })
+}
+
+// bounded runs one step, which a ctx cancelled before it prevents and one
+// cancelled during it does not cut short.
+func bounded(ctx context.Context, do func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+	defer cancel()
+	return do(sctx)
+}
+
+// RestoreCleanup is c, whose exported fields were saved, with the checkout and
+// default branch that it was planned in.
+func RestoreCleanup(c Cleanup, checkout, defaultBranch string) Cleanup {
+	c.checkout, c.defaultBranch = checkout, defaultBranch
+	return c
+}
+
+// Checkout is the canonical root of the checkout that c was planned in.
+func (c Cleanup) Checkout() string { return c.checkout }
+
+// WithoutWorktree is the item as it is to be once its worktree is removed.
+func (i CleanupItem) WithoutWorktree() CleanupItem {
+	i.Worktree, i.Ignored, i.ID, i.Mark = "", nil, "", ""
+	return i
+}
+
+// Untouched fails unless the session of item is still exactly as item says. It
+// only reads.
+func (c Cleanup) Untouched(ctx context.Context, item CleanupItem) error {
+	now, err := c.look(ctx, item.Path, item.Branch)
+	if err == nil && (now.Worktree != item.Worktree || now.Commit != item.Commit || now.ID != item.ID ||
+		now.Mark != item.Mark || item.Worktree != "" && item.Mark == "" || !slices.Equal(now.Ignored, item.Ignored)) {
+		err = fmt.Errorf("worktree %q or branch %s changed since the plan", item.Path, item.Branch)
+	}
+	return err
+}
+
+// WorktreeGone reports whether git no longer lists the worktree of item and
+// nothing is at its path.
+func (c Cleanup) WorktreeGone(ctx context.Context, item CleanupItem) (bool, error) {
+	list, err := listWorktrees(ctx, c.checkout)
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(list, func(w linked) bool { return w.path == item.Worktree }) {
+		return false, nil
+	}
+	_, err = os.Lstat(item.Worktree)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return true, nil
+	}
+	return false, err
+}
+
+// BranchGone reports whether the branch of item is gone.
+func (c Cleanup) BranchGone(ctx context.Context, item CleanupItem) (bool, error) {
+	now, err := branchAt(ctx, c.checkout, item.Branch)
+	return err == nil && now == "", err
+}
+
+// RemoveWorktree removes the worktree of item, without --force, if the session is
+// still exactly as item says.
+func (c Cleanup) RemoveWorktree(ctx context.Context, item CleanupItem) error {
+	return bounded(ctx, func(ctx context.Context) error {
+		if err := c.Untouched(ctx, item); err != nil {
 			return err
 		}
-		// update-ref deletes a checked-out branch too, and the removal of the
-		// worktree has freed it for another to take: look again.
-		list, err := listWorktrees(ctx, c.checkout)
-		if err != nil {
-			return err
-		}
-		for _, w := range list {
-			if w.branch == ref {
-				return fmt.Errorf("branch %s is checked out in another worktree, %q", item.Branch, w.path)
-			}
-		}
-		if _, err := runGit(ctx, c.checkout, off, "update-ref", "--no-deref", "-d", ref, item.Commit); err != nil {
-			return fmt.Errorf("delete branch %s: %w", item.Branch, err)
-		}
-		*removed = append(*removed, "branch "+item.Branch)
-		now, err := branchAt(ctx, c.checkout, item.Branch)
-		if err == nil && now != "" {
-			err = fmt.Errorf("branch %s is still there after its deletion", item.Branch)
+		var removed []string
+		err := c.removeWorktree(ctx, item, &removed)
+		if err != nil && (len(removed) > 0 || errors.Is(err, errPartly)) {
+			return &UnknownOutcomeError{Err: err}
 		}
 		return err
 	})
+}
+
+// DeleteBranch deletes the branch of item, whose worktree is gone, if it is still
+// at the same commit and checked out nowhere.
+func (c Cleanup) DeleteBranch(ctx context.Context, item CleanupItem) error {
+	return bounded(ctx, func(ctx context.Context) error {
+		if err := c.Untouched(ctx, item.WithoutWorktree()); err != nil {
+			return err
+		}
+		var removed []string
+		err := c.deleteBranch(ctx, item, &removed)
+		if err == nil {
+			return nil
+		}
+		// A failure that left the ref where it was is known.
+		if len(removed) == 0 {
+			if now, rerr := branchAt(ctx, c.checkout, item.Branch); rerr == nil && now == item.Commit {
+				return err
+			}
+		}
+		return &UnknownOutcomeError{Err: err}
+	})
+}
+
+func (c Cleanup) removeWorktree(ctx context.Context, item CleanupItem, removed *[]string) error {
+	// git checks the worktree again itself, with these settings.
+	off, err := overrides(ctx, item.Worktree)
+	if err != nil {
+		return err
+	}
+	off = append(off, [2]string{"status.showUntrackedFiles", "all"}, [2]string{"core.ignoreCase", "false"})
+	if _, err := runGit(ctx, c.checkout, off, "worktree", "remove", item.Worktree); err != nil {
+		return fmt.Errorf("remove worktree %q: %w; %w", item.Worktree, err, errPartly)
+	}
+	*removed = append(*removed, fmt.Sprintf("worktree %q", item.Worktree))
+	list, err := listWorktrees(ctx, c.checkout)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(item.Worktree); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("worktree %q is still there after its removal", item.Worktree)
+	}
+	if slices.ContainsFunc(list, func(w linked) bool { return w.path == item.Worktree }) {
+		return fmt.Errorf("git still lists worktree %q after its removal", item.Worktree)
+	}
+	return nil
+}
+
+func (c Cleanup) deleteBranch(ctx context.Context, item CleanupItem, removed *[]string) error {
+	ref := "refs/heads/" + item.Branch
+	off, err := hookOverrides(ctx, c.checkout)
+	if err != nil {
+		return err
+	}
+	// update-ref deletes a checked-out branch too, and the removal of the
+	// worktree has freed it for another to take: look again.
+	list, err := listWorktrees(ctx, c.checkout)
+	if err != nil {
+		return err
+	}
+	for _, w := range list {
+		if w.branch == ref {
+			return fmt.Errorf("branch %s is checked out in another worktree, %q", item.Branch, w.path)
+		}
+	}
+	if _, err := runGit(ctx, c.checkout, off, "update-ref", "--no-deref", "-d", ref, item.Commit); err != nil {
+		return fmt.Errorf("delete branch %s: %w", item.Branch, err)
+	}
+	*removed = append(*removed, "branch "+item.Branch)
+	now, err := branchAt(ctx, c.checkout, item.Branch)
+	if err == nil && now != "" {
+		err = fmt.Errorf("branch %s is still there after its deletion", item.Branch)
+	}
+	return err
 }
 
 // look is what the session with path and branch has left, or why it cannot be
@@ -277,8 +422,87 @@ func (c Cleanup) look(ctx context.Context, path, branch string) (CleanupItem, er
 		return item, fmt.Errorf("worktree %q holds the current directory: leave it first", path)
 	}
 	item.Worktree = real
+	var admin string
+	if item.ID, admin, err = identity(real); err != nil {
+		return item, fmt.Errorf("worktree %q: %w", path, err)
+	}
+	if item.Mark, err = readMark(admin); err != nil {
+		return item, fmt.Errorf("worktree %q: %w", path, err)
+	}
 	item.Ignored, err = unchanged(ctx, real)
 	return item, err
+}
+
+// identity is made of the ".git" file of the linked worktree at dir, which git
+// writes when it adds the worktree: its content, when it was written and its
+// inode, with that of dir. It also returns git's directory of the worktree,
+// which that file names. It only reads.
+func identity(dir string) (id, admin string, err error) {
+	name := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(name)
+	if err != nil {
+		return "", "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%q is not a regular file", name)
+	}
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return "", "", err
+	}
+	admin, ok := strings.CutPrefix(strings.TrimRight(string(data), "\r\n"), "gitdir: ")
+	if !ok {
+		return "", "", fmt.Errorf("%q does not name a git directory", name)
+	}
+	if !filepath.IsAbs(admin) {
+		admin = filepath.Join(dir, admin)
+	}
+	di, err := os.Lstat(dir)
+	if err != nil {
+		return "", "", err
+	}
+	dev, ino := fileID(fi)
+	_, dirIno := fileID(di)
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d:%d:%d:%d:%s", fi.ModTime().UnixNano(), dev, ino, dirIno, data))
+	return hex.EncodeToString(sum[:]), admin, nil
+}
+
+// markFile is the ownership marker, in git's directory of a worktree. git
+// deletes it with the worktree.
+const markFile = "agency-owner"
+
+func readMark(admin string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(admin, markFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+// own marks the linked worktree at dir, which was just added, as that of the
+// session with token. It is only for a worktree this process made: one that has
+// a marker already is refused, and none is marked later.
+func own(dir, token string) error {
+	_, admin, err := identity(dir)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(admin, markFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(token)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(f.Name()))
+	}
+	have, err := readMark(admin)
+	if err == nil && have != token {
+		err = errors.New("the ownership marker does not read back")
+	}
+	return err
 }
 
 // merged fails unless commit is an ancestor of the merged head.
