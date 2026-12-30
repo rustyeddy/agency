@@ -163,6 +163,39 @@ func TestRefusalIsFinal(t *testing.T) {
 	}
 }
 
+func TestUnusableSavedRequestIsNotReplaced(t *testing.T) {
+	for name, data := range map[string]string{"unreadable": `{"pins":1}`, "no run": `{"pins":{}}`} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			h := &host{}
+			w := open(t, newStore(t, dir), h)
+			if err := w.runner.Submit(t.Context(), engine.Event{ID: "admission:test", Type: eventRequested, Source: "host",
+				Target: instance, Timestamp: time.Now(), Data: json.RawMessage(data)}); err != nil {
+				t.Fatal(err)
+			}
+			before := files(t, dir)
+			if _, err := w.Request(t.Context(), pins()); err == nil {
+				t.Fatal("no error")
+			}
+			if !maps.Equal(before, files(t, dir)) || h.creates != 0 || h.looks != 0 {
+				t.Errorf("something was done: %d creates, %d looks", h.creates, h.looks)
+			}
+		})
+	}
+}
+
+func TestPinsThatCannotBeSavedAreRefused(t *testing.T) {
+	dir := t.TempDir()
+	h := &host{}
+	w := open(t, newStore(t, dir), h)
+	p := pins()
+	p.Approver = "\xff"
+	before := files(t, dir)
+	if _, err := w.Request(t.Context(), p); err == nil || !maps.Equal(before, files(t, dir)) || h.creates != 0 {
+		t.Errorf("%d creates: %v", h.creates, err)
+	}
+}
+
 // files is every file under dir with its content.
 func files(t *testing.T, dir string) map[string]string {
 	t.Helper()

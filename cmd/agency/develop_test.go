@@ -874,7 +874,7 @@ func TestDevelopStartRecovers(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	want := "Continues:  the unfinished run " + first.RunID + " on branch " + session.Branch + " in worktree " + strconv.Quote(session.Path)
-	if !strings.Contains(out, want) || !strings.Contains(out, "on this host") || !strings.Contains(out, "--approve "+digest) {
+	if !strings.Contains(out, want) || !strings.Contains(out, "on this host") || !strings.Contains(out, "Checks (as recorded by the run)") || !strings.Contains(out, "--approve "+digest) {
 		t.Errorf("preview lacks %q:\n%s", want, out)
 	}
 	for _, c := range []struct {
@@ -884,6 +884,7 @@ func TestDevelopStartRecovers(t *testing.T) {
 		{[]string{"--worktree", filepath.Join(t.TempDir(), "other")}, "--worktree names another directory"},
 		{[]string{"--check-image", "localhost/checks"}, "its checks run on the host"},
 		{[]string{"--max-calls", "1"}, "lower than the run's"},
+		{[]string{"--host-checks=false"}, "as --host-checks=false asks"},
 	} {
 		if out, err := r.start(append(c.args, "--approve", digest)...); err == nil || !strings.Contains(err.Error(), c.want) || out != "" {
 			t.Errorf("%v: %v\n%s", c.args, err, out)

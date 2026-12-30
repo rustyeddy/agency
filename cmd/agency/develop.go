@@ -47,6 +47,7 @@ type developFlags struct {
 	keyEnv                                        string
 	// Whether the flags of the same names were given.
 	planSet, maxUSDSet, keyEnvSet bool
+	hostChecksSet                 bool
 	// Set while a preview is followed by a question: see approveOrAsk.
 	shown *string
 }
@@ -180,6 +181,7 @@ func (f *developFlags) checkLimits() error {
 // given notes which of the flags whose presence matters were given.
 func (f *developFlags) given(cmd *cobra.Command) {
 	f.planSet = cmd.Flags().Changed("plan")
+	f.hostChecksSet = cmd.Flags().Changed("host-checks")
 	f.maxUSDSet, f.keyEnvSet = cmd.Flags().Changed("max-usd"), cmd.Flags().Changed("openrouter-key-env")
 }
 
@@ -295,7 +297,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 		return err
 	}
 	req := delivery.StartRequest{Target: text, PlanFile: f.planFile, CheckImage: f.checkImage, HostChecks: f.hostChecks,
-		RunOptions: f.runOptions(paid, stderr)}
+		HostChecksSet: f.hostChecksSet, RunOptions: f.runOptions(paid, stderr)}
 
 	if !approved {
 		start, err := f.service().PlanStart(ctx, req)
@@ -416,12 +418,16 @@ func preview(w io.Writer, start delivery.Start, shown *string) error {
 	if c := start.Comment; c != nil {
 		fmt.Fprintf(&b, "Plan:       comment by %q, last changed %s\n            %s\n", c.Author, c.Updated.UTC().Format("2006-01-02 15:04 UTC"), c.URL)
 	}
-	fmt.Fprintf(&b, "Checks (from %s at the base):\n", start.ChecksFrom)
+	checksFrom, formatFrom := "from "+start.ChecksFrom+" at the base", "from "+repo.SettingsFile+" at the base"
+	if start.Recover != nil {
+		checksFrom, formatFrom = "as recorded by the run", "as recorded by the run"
+	}
+	fmt.Fprintf(&b, "Checks (%s):\n", checksFrom)
 	for _, argv := range start.Checks {
 		fmt.Fprintf(&b, "  %q\n", strings.Join(argv, " "))
 	}
 	if len(start.Format) > 0 {
-		fmt.Fprintf(&b, "Format (from %s at the base, before each commit):\n", repo.SettingsFile)
+		fmt.Fprintf(&b, "Format (%s, before each commit):\n", formatFrom)
 		for _, argv := range start.Format {
 			fmt.Fprintf(&b, "  %q\n", strings.Join(argv, " "))
 		}
@@ -432,7 +438,11 @@ func preview(w io.Writer, start delivery.Start, shown *string) error {
 		fmt.Fprintf(&b, "Checks run: in Podman, image %q, no network\n", start.CheckOptions.Image)
 	}
 	fmt.Fprintf(&b, "Limits:     %d model calls, %s\n", start.MaxCalls, start.Timeout)
-	fmt.Fprintf(&b, "Paid:       %s\n", paidNote(start.MaxUSD))
+	paid := paidNote(start.MaxUSD)
+	if r := start.Recover; r != nil && !r.Paid && start.MaxUSD != 0 {
+		paid = fmt.Sprintf("%s; the run keeps its cap of $%g of metered calls", paidNote(0), start.MaxUSD)
+	}
+	fmt.Fprintf(&b, "Paid:       %s\n", paid)
 	if r := start.Recover; r != nil {
 		fmt.Fprintf(&b, "Continues:  the unfinished run %s on branch %s in worktree %q; no new run is made\n", r.RunID, r.Branch, r.Worktree)
 	}

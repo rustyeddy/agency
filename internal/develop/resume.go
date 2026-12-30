@@ -175,6 +175,22 @@ func Unstarted(j journal.Journal, runID string) (Report, bool, error) {
 	return loaded(runID, s), s.unstarted(), nil
 }
 
+// Commands returns the check and format commands that the run recorded. It
+// writes nothing.
+func Commands(j journal.Journal, runID string) (checks, format [][]string, err error) {
+	s, _, err := loadState(j, runID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, c := range s.Checks {
+		checks = append(checks, c.Argv)
+	}
+	for _, c := range s.Format {
+		format = append(format, c.Argv)
+	}
+	return checks, format, nil
+}
+
 // Limits returns the limits that the run would have if it were taken up with
 // those of opts, or why it could not be. It writes nothing.
 func Limits(j journal.Journal, runID string, opts ResumeOptions) (maxCalls int, timeout time.Duration, maxUSD float64, err error) {
@@ -251,10 +267,12 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 	if err := repo.RefusePartialClone(ctx, checkout); err != nil {
 		return nil, err
 	}
-	if d.root, err = filepath.EvalSymlinks(checkout); err == nil {
-		d.root, err = filepath.Abs(d.root)
-	}
+	// The admission is pinned to the root, whatever directory of it was given.
+	top, err := git(ctx, checkout, "rev-parse", "--show-toplevel")
 	if err != nil {
+		return nil, fmt.Errorf("checkout %s: not a git checkout: %w", checkout, err)
+	}
+	if d.root, err = filepath.EvalSymlinks(top); err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", checkout, err)
 	}
 	if err := ctx.Err(); err != nil {

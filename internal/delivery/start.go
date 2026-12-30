@@ -49,6 +49,9 @@ type StartRequest struct {
 	PlanFile   string // Empty means the plan in a comment of the issue.
 	CheckImage string // Empty means the map's container.
 	HostChecks bool
+	// HostChecksSet is whether HostChecks was given, false included. A run that
+	// a start goes on with is refused if it recorded otherwise.
+	HostChecksSet bool
 	RunOptions
 }
 
@@ -58,7 +61,7 @@ type Start struct {
 	Plan         develop.Plan
 	BaseBranch   string
 	Checks       [][]string
-	ChecksFrom   string // The file that names the checks.
+	ChecksFrom   string // The file that names the checks; empty with Recover.
 	Format       [][]string
 	CheckOptions develop.CheckOptions
 	MaxCalls     int // The defaults filled in, as Timeout.
@@ -66,8 +69,9 @@ type Start struct {
 	MaxUSD       float64      // The cap of the paid fallback; zero without one.
 	Comment      *PlanComment // Where the plan is; nil for a file.
 	// Recover is set if starting goes on with an unfinished run of the plan
-	// instead of making a new one. CheckOptions and the limits are then those
-	// that it will have.
+	// instead of making a new one. Checks, Format, CheckOptions and the limits
+	// are then those that it will have; MaxUSD is its cap, which it keeps even
+	// without the paid fallback.
 	Recover *Recovery
 }
 
@@ -75,6 +79,7 @@ type Start struct {
 // and got no further than its worktree.
 type Recovery struct {
 	RunID, Branch, Worktree string
+	Paid                    bool // Whether the paid fallback was asked for.
 }
 
 // PlanComment is the comment of the issue that holds the plan.
@@ -239,12 +244,14 @@ func (s Service) recovery(start *Start, req StartRequest, trusted bool, run Run)
 		return refuse(fmt.Sprintf("its checks run in image %q, not that of --check-image", r.CheckImage))
 	case req.HostChecks && !r.HostChecks:
 		return refuse(fmt.Sprintf("its checks run in image %q, not on the host as --host-checks asks", r.CheckImage))
+	case req.HostChecksSet && !req.HostChecks && r.HostChecks:
+		return refuse("its checks run on the host, not in an image as --host-checks=false asks")
 	}
 	if r.HostChecks && !trusted {
 		return &NoTrustError{Repo: start.Target.GitHub}
 	}
-	limit, err := paidCap(req.Paid, r.MaxUSD)
-	if err != nil {
+	// Only the request is checked here; the cap shown is the run's, below.
+	if _, err := paidCap(req.Paid, r.MaxUSD); err != nil {
 		return err
 	}
 	_, j, err := s.ExistingJournal()
@@ -255,13 +262,18 @@ func (s Service) recovery(start *Start, req StartRequest, trusted bool, run Run)
 	if req.Paid != nil {
 		opts.MaxUSD = req.Paid.MaxUSD
 	}
-	calls, timeout, _, err := develop.Limits(j, run.ID, opts)
+	calls, timeout, usd, err := develop.Limits(j, run.ID, opts)
 	if err != nil {
 		return refuse(err.Error())
 	}
+	checks, format, err := develop.Commands(j, run.ID)
+	if err != nil {
+		return err
+	}
+	start.Checks, start.ChecksFrom, start.Format = checks, "", format
 	start.CheckOptions = develop.CheckOptions{Host: r.HostChecks, Image: r.CheckImage}
-	start.MaxCalls, start.Timeout, start.MaxUSD = calls, timeout, limit
-	start.Recover = &Recovery{RunID: run.ID, Branch: first.Branch, Worktree: first.Path}
+	start.MaxCalls, start.Timeout, start.MaxUSD = calls, timeout, usd
+	start.Recover = &Recovery{RunID: run.ID, Branch: first.Branch, Worktree: first.Path, Paid: req.Paid != nil}
 	return nil
 }
 
@@ -342,7 +354,11 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	}
 	admit := func(ctx context.Context, a develop.Admission) error { return Admit(ctx, dir, a) }
 	if req.Begun != nil {
-		req.Begun(Begun{Worktree: worktree, Journal: dir, MaxUSD: start.MaxUSD})
+		limit := start.MaxUSD
+		if req.Paid == nil {
+			limit = 0 // A recovered run's cap, without the paid fallback.
+		}
+		req.Begun(Begun{Worktree: worktree, Journal: dir, MaxUSD: limit})
 	}
 	if start.Recover != nil {
 		opts := develop.ResumeOptions{Journal: j, MaxCalls: req.MaxCalls, Timeout: req.Timeout,

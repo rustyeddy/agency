@@ -139,6 +139,18 @@ func TestRecoverBeforeCreation(t *testing.T) {
 	r.completes(first)
 }
 
+// A directory inside the checkout recovers a run that is pinned to its root.
+func TestRecoverFromSubdirectory(t *testing.T) {
+	r := newAdmitRig(t)
+	first := r.interrupted(func(context.Context, develop.Admission) error { return nil })
+	sub := filepath.Join(r.checkout, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.checkout = sub
+	r.completes(first)
+}
+
 func TestRecoverAfterCreation(t *testing.T) {
 	r := newAdmitRig(t)
 	first := r.interrupted(func(ctx context.Context, a develop.Admission) error {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/durable"
@@ -56,6 +57,12 @@ func (p Pins) validate() error {
 	for _, v := range []string{p.RunID, p.Repo, p.PlanDigest, p.Approver, p.Base, string(p.Checkout), p.Branch, string(p.Path), p.Token} {
 		if v == "" {
 			return errors.New("sdlc: the admission is not pinned: a field is empty")
+		}
+	}
+	// Saving as JSON changes such text. The paths are bytes, saved as they are.
+	for _, v := range []string{p.RunID, p.Repo, p.PlanDigest, p.Approver, p.Base, p.Branch, p.Token} {
+		if !utf8.ValidString(v) {
+			return errors.New("sdlc: the admission cannot be pinned: a field is not UTF-8")
 		}
 	}
 	if p.Issue <= 0 {
@@ -206,8 +213,11 @@ type Status struct {
 	Refused string // Why creating was refused, in state Failed.
 }
 
+// statusOf is the status of what was saved. An error means that a request was
+// saved and cannot be read, which is not the same as none.
 func statusOf(state engine.State, d data, events []engine.Event) (Status, error) {
 	s := Status{State: state, Pins: d.Pins, Refused: d.Refused}
+	saved := state != Approved
 	for _, e := range events {
 		if state != Approved || e.Type != eventRequested {
 			continue
@@ -216,8 +226,11 @@ func statusOf(state engine.State, d data, events []engine.Event) (Status, error)
 		if err != nil {
 			return s, err
 		}
-		s.Pins = v.Pins
+		s.Pins, saved = v.Pins, true
 		break
+	}
+	if saved && s.Pins.RunID == "" {
+		return s, errors.New("sdlc: the saved request names no run")
 	}
 	return s, nil
 }
@@ -272,7 +285,11 @@ func (w *Workflow) Request(ctx context.Context, p Pins) (Status, error) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if s := w.status(); s.Pins.RunID != "" {
+	s, err := w.status()
+	if err != nil {
+		return s, fmt.Errorf("sdlc: the saved admission cannot be used, so nothing is done: %w", err)
+	}
+	if s.Pins.RunID != "" {
 		if !s.Pins.Equal(p) {
 			return s, errors.New("sdlc: the saved admission is not the requested one, so it is not taken up")
 		}
@@ -283,11 +300,13 @@ func (w *Workflow) Request(ctx context.Context, p Pins) (Status, error) {
 		}
 		if err := w.runner.Submit(ctx, engine.Event{ID: "admission:" + rand.Text(), Type: eventRequested, Source: "host",
 			Target: w.instance, Timestamp: w.clock.Now(), Data: encoded}); err != nil {
-			return w.status(), err
+			s, _ = w.status()
+			return s, err
 		}
 	}
-	err := w.drain(ctx)
-	return w.status(), err
+	err = w.drain(ctx)
+	s, serr := w.status()
+	return s, errors.Join(err, serr)
 }
 
 func (w *Workflow) drain(ctx context.Context) error {
@@ -310,11 +329,9 @@ func (w *Workflow) drain(ctx context.Context) error {
 	}
 }
 
-func (w *Workflow) status() Status {
+func (w *Workflow) status() (Status, error) {
 	s := w.runner.Status()
-	// A request event that cannot be read is not taken up; handling it pauses.
-	status, _ := statusOf(s.State, s.Data, s.Events)
-	return status
+	return statusOf(s.State, s.Data, s.Events)
 }
 
 // Close waits for a step in progress and releases the instance.
