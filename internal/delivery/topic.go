@@ -15,6 +15,10 @@ import (
 	"github.com/rustyeddy/agency/workflows/sdlc"
 )
 
+// topicStore is where first publications are kept, below the journal. It is not
+// revisionStore, which exists only once a revision was recorded.
+const topicStore = "sdlc-publish"
+
 // topicName is the ID, in the store, of the first publication of the run.
 func topicName(repoName, runID string) string {
 	return "pub-" + hashed(strings.ToLower(repoName), runID)
@@ -31,7 +35,7 @@ func (s Service) publishTopic(ctx context.Context, local *repo.Repo, name string
 	if _, dir, err = s.openJournal(dir); err != nil {
 		return false, err
 	}
-	store, err := durable.OpenStore(filepath.Join(dir, revisionStore))
+	store, err := durable.OpenStore(filepath.Join(dir, topicStore))
 	if err != nil {
 		return false, err
 	}

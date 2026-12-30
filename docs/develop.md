@@ -578,7 +578,7 @@ the pull request, its number.
 
 ### The branch checkpoint
 
-The push of the new branch is saved in `journal/sdlc/`, one record per run.
+The push of the new branch is saved in `journal/sdlc-publish/`, for each run.
 Before the push it holds the approved digest, the run and repository, the base
 branch and commit, and the branch and commit to push. A later publish of the run
 with any of these different is refused. The preview writes no record, and you
@@ -809,7 +809,7 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 `~/.local/state/agency`:
 
 - `journal/`: the record of every run and revision; `journal/sdlc/` holds each
-  revision's approval and state, and the [branch
+  revision's approval and state, and `journal/sdlc-publish/` the [branch
   checkpoint](#the-branch-checkpoint) of each first publication.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
