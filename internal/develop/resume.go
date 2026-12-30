@@ -39,6 +39,10 @@ type ResumeOptions struct {
 
 	// Validate is as in DeliverOptions.
 	Validate func(context.Context, Validation) (ValidationState, error)
+
+	// Rounds is as in DeliverOptions. It is required for a run that was recorded
+	// as driven by the round workflow, and not used for any other.
+	Rounds RoundRunner
 }
 
 // Resume goes on with a run of Deliver that did not finish: one with no
@@ -71,6 +75,15 @@ type ResumeOptions struct {
 // record is unusable or final, a limit is used up (the time may run out while
 // the run is being checked), or the plan, approval, origin, commits or opts.Dir
 // do not pass. Otherwise it is as Deliver.
+//
+// A run that records the round workflow is different in this: once the run and
+// checkout are verified, its unfinished step is reconciled. A commit that is
+// proven to be the intended one is taken up, and one proven never to have been
+// made is made, in the old worktree. No model call or run of the checks that was
+// started and has no recorded result is repeated, and neither is a commit of
+// which nothing proves what became: Resume is then refused and the worktree
+// left. A recorded approval stands. While another process works on the rounds,
+// Resume is refused too.
 //
 // Resuming a run whose first process is still alive is safe for the result:
 // only one of them can record the next revision, and the other stops without an
@@ -120,17 +133,14 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Validate = opts.Dir, opts.Journal, opts.Validate
+	d.opts.Rounds = opts.Rounds
 	if err := recordable(d.plan, d.approval, d.opts); err != nil {
 		return nil, err
 	}
-
-	head, commits := d.plan.Base, []string{}
-	for i, r := range d.report.Rounds {
-		if d.stages[i] != stageOpen {
-			head = r.Commit
-			commits = append(commits, r.Commit)
-		}
+	if d.roundWorkflow != "" && d.opts.Rounds == nil {
+		return nil, fmt.Errorf("the run is driven by the round workflow %s, which was not given", d.roundWorkflow)
 	}
+
 	// First: below it, reading a missing object could fetch it.
 	if checkout != "" {
 		if err := repo.RefusePartialClone(ctx, checkout); err != nil {
@@ -138,24 +148,49 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 		}
 	}
 	branch := sessionBranch(d.plan, len(d.sessions)+1)
-	root, err := precheck(ctx, checkout, d.plan, d.approval, head, branch, opts.Dir)
+	// verify checks the checkout, the approval and the recorded commits, and
+	// returns the commit to go on from and the checkout's root.
+	verify := func() (string, string, error) {
+		head, commits := d.plan.Base, []string{}
+		for i, r := range d.report.Rounds {
+			if d.stages[i] != stageOpen {
+				head = r.Commit
+				commits = append(commits, r.Commit)
+			}
+		}
+		root, err := precheck(ctx, checkout, d.plan, d.approval, head, branch, opts.Dir)
+		if err != nil {
+			return "", "", err
+		}
+		prev := d.plan.Base
+		for _, sha := range commits {
+			if err := onlyParent(ctx, root, sha, prev); err != nil {
+				return "", "", fmt.Errorf("the recorded commits are not the run's chain: %w", err)
+			}
+			prev = sha
+		}
+		return head, root, ctx.Err()
+	}
+	head, root, err := verify()
 	if err != nil {
 		return nil, err
 	}
-	prev := d.plan.Base
-	for _, sha := range commits {
-		if err := onlyParent(ctx, root, sha, prev); err != nil {
-			return nil, fmt.Errorf("the recorded commits are not the run's chain: %w", err)
-		}
-		prev = sha
-	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	token := random(16)
-	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
 	d.log = runLog{journal: opts.Journal, id: runID, writer: token, created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
+	// Only now, verified, may recovery change Git. It records a commit that it
+	// makes.
+	if d.roundWorkflow != "" {
+		d.root = root
+		if err := d.recoverRounds(ctx); err != nil {
+			return nil, err
+		}
+		// It may have taken up a commit.
+		if head, _, err = verify(); err != nil {
+			return nil, err
+		}
+	}
+	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
 	d.report.RunID = runID
 	return d, nil
 }
@@ -258,7 +293,10 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Admit = d.sessions[0].Path, opts.Journal, opts.Admit
-	d.opts.Validate = opts.Validate
+	d.opts.Validate, d.opts.Rounds = opts.Validate, opts.Rounds
+	if d.roundWorkflow != "" && d.opts.Rounds == nil {
+		return nil, fmt.Errorf("the run is driven by the round workflow %s, which was not given", d.roundWorkflow)
+	}
 	if err := Verify(d.plan, d.approval); err != nil {
 		return nil, err
 	}

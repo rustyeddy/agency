@@ -1,0 +1,516 @@
+// Package round is the durable loop of a run: coding, committing, validating the
+// candidate and the bounded fix rounds. Every step is saved before it is
+// dispatched. The host does the work; this package runs no command, calls no
+// model and uses no Git.
+package round
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"sync"
+
+	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/engine/durable"
+	"github.com/rustyeddy/agency/internal/reviewverdict"
+	"github.com/rustyeddy/agency/internal/rounds"
+	"github.com/rustyeddy/agency/workflows/sdlc/internal/result"
+)
+
+const (
+	eventSession   engine.EventType = "round.session"
+	eventCoded     engine.EventType = "round.coded"
+	eventCommitted engine.EventType = "round.committed"
+	eventValidated engine.EventType = "round.validated"
+
+	actionCode     = "sdlc.code-round"
+	actionCommit   = "sdlc.commit-round"
+	actionValidate = "sdlc.validate-round"
+)
+
+var kinds = map[string]string{actionCode: rounds.StepCode, actionCommit: rounds.StepCommit, actionValidate: rounds.StepValidate}
+
+// session is the data of eventSession: a host takes up the run.
+type session struct {
+	Pins      rounds.Pins    `json:"pins"`
+	Session   rounds.Session `json:"session"`
+	Calls     int            `json:"calls"`
+	CheckRuns int            `json:"check_runs,omitempty"`
+}
+
+// data is what is saved of the current round.
+type data struct {
+	Pins    rounds.Pins    `json:"pins"`
+	Session rounds.Session `json:"session"`
+	Round   int            `json:"round"`
+	Parent  string         `json:"parent"`
+	// Prior is the parent of the round before.
+	Prior     string                  `json:"prior,omitempty"`
+	Commit    string                  `json:"candidate"`
+	Calls     int                     `json:"calls"`
+	CheckRuns int                     `json:"check_runs,omitempty"`
+	Feedback  *rounds.Feedback        `json:"feedback,omitempty"`
+	Previous  []reviewverdict.Finding `json:"previous,omitempty"`
+	Intent    *rounds.Intent          `json:"intent,omitempty"`
+	Rerun     bool                    `json:"rerun,omitempty"` // Of the candidate's checks.
+	// RerunUsed is set once checks were run again: that is done once in a run.
+	RerunUsed   bool `json:"rerun_used,omitempty"`
+	CheckFailed bool `json:"check_failed,omitempty"` // The round before ended so.
+}
+
+func (d data) step() rounds.Step {
+	return rounds.Step{Pins: d.Pins, Session: d.Session, Round: d.Round, Parent: d.Parent, Calls: d.Calls, CheckRuns: d.CheckRuns,
+		Feedback: d.Feedback, Previous: d.Previous, Intent: d.Intent, Commit: d.Commit, Rerun: d.Rerun}
+}
+
+func schedule(actionType string, d data) ([]engine.Action, error) {
+	encoded, err := json.Marshal(d.step())
+	if err != nil {
+		return nil, err
+	}
+	return []engine.Action{{Type: actionType, Data: encoded}}, nil
+}
+
+type adapter struct{ host rounds.Host }
+
+var _ durable.Adapter = adapter{}
+
+// Execute has the host do the step.
+func (a adapter) Execute(ctx context.Context, scheduled engine.ScheduledAction) (durable.Completion, error) {
+	var step rounds.Step
+	if err := json.Unmarshal(scheduled.Action.Data, &step); err != nil {
+		return durable.Completion{}, fmt.Errorf("decode %s action: %w", scheduled.Action.Type, err)
+	}
+	switch scheduled.Action.Type {
+	case actionCode:
+		r, err := a.host.Code(ctx, step)
+		if err != nil {
+			return durable.Completion{}, err
+		}
+		return completion(eventCoded, r)
+	case actionCommit:
+		r, err := a.host.Commit(ctx, step)
+		if err != nil {
+			return durable.Completion{}, err
+		}
+		// Without a commit nothing is known: the intent is kept, to be reconciled.
+		if r.Commit == "" {
+			return durable.Completion{}, errors.New("the commit step came to no commit")
+		}
+		return completion(eventCommitted, r)
+	case actionValidate:
+		r, err := a.host.Validate(ctx, step)
+		if err != nil {
+			return durable.Completion{}, err
+		}
+		return completion(eventValidated, r)
+	}
+	return durable.Completion{}, fmt.Errorf("unknown action %q", scheduled.Action.Type)
+}
+
+func completion(event engine.EventType, payload any) (durable.Completion, error) {
+	return result.Completion(event, string(event), payload)
+}
+
+// Reconcile asks the host what became of a started step.
+func (a adapter) Reconcile(ctx context.Context, scheduled engine.ScheduledAction) (durable.Reconciliation, error) {
+	var none durable.Reconciliation // Ambiguous.
+	var step rounds.Step
+	if err := json.Unmarshal(scheduled.Action.Data, &step); err != nil {
+		return none, fmt.Errorf("decode %s action: %w", scheduled.Action.Type, err)
+	}
+	var found any
+	var event engine.EventType
+	switch scheduled.Action.Type {
+	case actionCode:
+		r, err := a.host.ReconcileCode(ctx, step)
+		if err != nil || r == nil {
+			return none, err
+		}
+		found, event = *r, eventCoded
+	case actionCommit:
+		r, again, err := a.host.ReconcileCommit(ctx, step)
+		switch {
+		case err != nil:
+			return none, err
+		case r != nil:
+			found, event = *r, eventCommitted
+		case again:
+			return durable.Reconciliation{Outcome: durable.NotDone}, nil
+		default:
+			return none, nil
+		}
+	case actionValidate:
+		r, err := a.host.ReconcileValidate(ctx, step)
+		if err != nil || r == nil {
+			return none, err
+		}
+		found, event = *r, eventValidated
+	default:
+		return none, fmt.Errorf("unknown action %q", scheduled.Action.Type)
+	}
+	c, err := completion(event, found)
+	if err != nil {
+		return none, err
+	}
+	return durable.Reconciliation{Outcome: durable.Done, Completion: c}, nil
+}
+
+// What a result of a step comes to.
+const (
+	toHalt = iota
+	toCommit
+	toRerun
+	toApprove
+	toFix
+	toBlock
+)
+
+func coded(d data, e engine.Event) (rounds.Coded, int) {
+	r, err := result.Decode[rounds.Coded](e)
+	switch {
+	case err != nil || r.Round != d.Round:
+		return r, -1
+	case r.Status == rounds.Changed && r.Intent != nil && r.Intent.Parent == d.Parent && r.Intent.Tree != "":
+		return r, toCommit
+	case r.Status == rounds.Unchanged && r.Rerunnable && d.Round > 1 && d.CheckFailed && !d.RerunUsed:
+		return r, toRerun
+	}
+	return r, toHalt
+}
+
+// validated classifies a validation. A candidate is approved only if every
+// pinned check passed on it and the verdict on it approves.
+func validated(d data, e engine.Event) (rounds.Validated, int) {
+	r, err := result.Decode[rounds.Validated](e)
+	if err != nil || r.Round != d.Round {
+		return r, -1
+	}
+	if r.Status != rounds.Done || r.Commit != d.Commit || len(r.Checks) > len(d.Pins.Checks) {
+		return r, toHalt
+	}
+	for i, c := range r.Checks {
+		// A check without an error passed only with exit code 0.
+		if c.Commit != d.Commit || !slices.Equal(c.Argv, d.Pins.Checks[i]) || c.Error != "" && i != len(r.Checks)-1 ||
+			c.Error == "" && c.ExitCode != 0 {
+			return r, toHalt
+		}
+	}
+	fix := toFix
+	if d.Round > d.Pins.MaxFixes {
+		fix = toBlock
+	}
+	v := r.Verdict
+	switch {
+	case len(r.Checks) > 0 && r.Checks[len(r.Checks)-1].Error != "":
+		return r, fix
+	case len(r.Checks) != len(d.Pins.Checks) || v == nil || v.Commit != d.Commit:
+		return r, toHalt
+	case slices.ContainsFunc(v.Findings, func(f reviewverdict.Finding) bool { return f.Blocking }):
+		return r, fix
+	case v.Verdict == reviewverdict.Approve:
+		return r, toApprove
+	}
+	return r, toHalt
+}
+
+// next starts the fix round that follows r.
+func next(d *data, r rounds.Validated) {
+	d.Feedback = &rounds.Feedback{}
+	d.CheckFailed = len(r.Checks) > 0 && r.Checks[len(r.Checks)-1].Error != ""
+	if d.CheckFailed {
+		last := r.Checks[len(r.Checks)-1]
+		d.Feedback.Check = &last
+	} else {
+		for _, f := range r.Verdict.Findings {
+			if f.Blocking {
+				d.Feedback.Findings = append(d.Feedback.Findings, f)
+			}
+		}
+		d.Previous = r.Verdict.Findings
+	}
+	d.Round, d.Prior, d.Parent, d.Commit, d.Rerun, d.Intent = d.Round+1, d.Parent, d.Commit, "", false, nil
+}
+
+func definition() (*engine.Definition[data], error) {
+	// A status gives out the data, so it must not share anything with what is
+	// saved.
+	clone := func(d data) data {
+		var c data
+		encoded, err := json.Marshal(d)
+		if err == nil {
+			err = json.Unmarshal(encoded, &c)
+		}
+		if err != nil {
+			panic(err) // The data is plain.
+		}
+		return c
+	}
+	take := func(d *data, e engine.Event) (session, error) {
+		s, err := result.Decode[session](e)
+		d.Session, d.Calls, d.CheckRuns = s.Session, s.Calls, s.CheckRuns
+		return s, err
+	}
+	// again takes up the step that did not finish.
+	again := func(actionType string) engine.Callback[data] {
+		return func(d *data, e engine.Event) ([]engine.Action, error) {
+			if _, err := take(d, e); err != nil {
+				return nil, err
+			}
+			return schedule(actionType, *d)
+		}
+	}
+	has := func(want bool) engine.Guard[data] {
+		return func(d data, _ engine.Event) bool { return (d.Commit != "") == want }
+	}
+	isCoded := func(class int) engine.Guard[data] {
+		return func(d data, e engine.Event) bool { _, c := coded(d, e); return c == class }
+	}
+	isValidated := func(class int) engine.Guard[data] {
+		return func(d data, e engine.Event) bool { _, c := validated(d, e); return c == class }
+	}
+	committed := func(d data, e engine.Event) (rounds.Committed, bool) {
+		r, err := result.Decode[rounds.Committed](e)
+		return r, err == nil && r.Round == d.Round
+	}
+	isCommitted := func(failed bool) engine.Guard[data] {
+		return func(d data, e engine.Event) bool {
+			r, ok := committed(d, e)
+			return ok && r.Commit != "" && r.Failed == failed
+		}
+	}
+	keepCommit := func(d *data, e engine.Event) {
+		r, _ := committed(*d, e)
+		d.Commit, d.Intent = r.Commit, nil
+	}
+	halt := func(d *data, e engine.Event) ([]engine.Action, error) {
+		switch e.Type {
+		case eventCoded:
+			r, _ := coded(*d, e)
+			d.Calls = r.Calls
+		case eventValidated:
+			r, _ := validated(*d, e)
+			d.Calls, d.CheckRuns = r.Calls, r.CheckRuns
+		case eventCommitted:
+			keepCommit(d, e)
+		}
+		return nil, nil
+	}
+	return engine.NewDefinition(clone, []engine.Transition[data]{
+		{From: rounds.Idle, Event: eventSession, To: rounds.Coding, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
+			s, err := take(d, e)
+			if err != nil {
+				return nil, err
+			}
+			d.Pins, d.Round, d.Parent = s.Pins, 1, s.Pins.Base
+			return schedule(actionCode, *d)
+		}},
+		{From: rounds.Halted, Event: eventSession, Guard: has(false), To: rounds.Coding, Callback: again(actionCode)},
+		{From: rounds.Halted, Event: eventSession, Guard: has(true), To: rounds.Validating, Callback: again(actionValidate)},
+
+		{From: rounds.Coding, Event: eventCoded, Guard: isCoded(toCommit), To: rounds.Committing, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
+			r, _ := coded(*d, e)
+			d.Calls, d.Intent = r.Calls, r.Intent
+			return schedule(actionCommit, *d)
+		}},
+		// The round that changed nothing is dropped, and the candidate of the one
+		// before it is validated again.
+		{From: rounds.Coding, Event: eventCoded, Guard: isCoded(toRerun), To: rounds.Validating, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
+			r, _ := coded(*d, e)
+			d.Calls, d.Round, d.Commit, d.Parent, d.Rerun, d.RerunUsed = r.Calls, d.Round-1, d.Parent, d.Prior, true, true
+			return schedule(actionValidate, *d)
+		}},
+		{From: rounds.Coding, Event: eventCoded, Guard: isCoded(toHalt), To: rounds.Halted, Callback: halt},
+
+		{From: rounds.Committing, Event: eventCommitted, Guard: isCommitted(false), To: rounds.Validating, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
+			keepCommit(d, e)
+			return schedule(actionValidate, *d)
+		}},
+		{From: rounds.Committing, Event: eventCommitted, Guard: isCommitted(true), To: rounds.Halted, Callback: halt},
+
+		{From: rounds.Validating, Event: eventValidated, Guard: isValidated(toApprove), To: rounds.Approved, Callback: halt},
+		{From: rounds.Validating, Event: eventValidated, Guard: isValidated(toFix), To: rounds.Coding, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
+			r, _ := validated(*d, e)
+			d.Calls, d.CheckRuns = r.Calls, r.CheckRuns
+			next(d, r)
+			return schedule(actionCode, *d)
+		}},
+		{From: rounds.Validating, Event: eventValidated, Guard: isValidated(toBlock), To: rounds.Blocked, Callback: halt},
+		{From: rounds.Validating, Event: eventValidated, Guard: isValidated(toHalt), To: rounds.Halted, Callback: halt},
+	})
+}
+
+// Config describes the rounds of one run.
+type Config struct {
+	Store *durable.Store
+
+	// Instance identifies the run in the store.
+	Instance string
+
+	Host rounds.Host
+
+	// Clock stamps events. Nil means [engine.SystemClock].
+	Clock engine.Clock
+}
+
+// Workflow is the open rounds of a run. While it is open, no other can open
+// them.
+type Workflow struct {
+	runner   *durable.Runner[data]
+	instance string
+	clock    engine.Clock
+
+	mu sync.Mutex // Serializes Settle and Run.
+}
+
+// Open opens the rounds. It calls no host.
+func Open(cfg Config) (*Workflow, error) {
+	if cfg.Host == nil {
+		return nil, errors.New("sdlc: nil host")
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = engine.SystemClock{}
+	}
+	def, err := definition()
+	if err != nil {
+		return nil, err
+	}
+	a := adapter{host: cfg.Host}
+	runner, err := durable.Open(durable.Config[data]{
+		Store:      cfg.Store,
+		Instance:   cfg.Instance,
+		Version:    rounds.Version,
+		Definition: def,
+		Initial:    rounds.Idle,
+		Adapters:   map[string]durable.Adapter{actionCode: a, actionCommit: a, actionValidate: a},
+		Clock:      cfg.Clock,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := runner.Status().Err; err != nil {
+		return nil, errors.Join(err, runner.Close())
+	}
+	return &Workflow{runner: runner, instance: cfg.Instance, clock: cfg.Clock}, nil
+}
+
+// Settle finishes what was saved: a started step is first reconciled, and no
+// session is taken up. Nothing is dispatched unless what is saved is pinned to
+// p.
+func (w *Workflow) Settle(ctx context.Context, p rounds.Pins) (rounds.Position, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.pinned(p); err != nil {
+		return w.position(), err
+	}
+	err := w.drain(ctx)
+	return w.position(), err
+}
+
+// pinned fails if what is saved, processed or not, is pinned to other than p.
+func (w *Workflow) pinned(p rounds.Pins) error {
+	status := w.runner.Status()
+	saved := status.Data.Pins
+	for _, e := range status.Events {
+		if saved.RunID != "" || e.Type != eventSession {
+			continue
+		}
+		s, err := result.Decode[session](e)
+		if err != nil {
+			return err
+		}
+		saved = s.Pins
+	}
+	if saved.RunID != "" && !reflect.DeepEqual(saved, p) {
+		return errors.New("sdlc: the saved rounds are not those of this run, so they are not taken up")
+	}
+	return nil
+}
+
+// Run finishes what was saved and then has the rounds go on in the session s,
+// with calls model calls and checks runs of the checks recorded so far, until
+// they are approved, blocked or halted. What is saved is taken up only if it is
+// pinned to p. Rounds that are approved or blocked stay so: no session is taken
+// up. An error means that the outcome of a step is not known.
+func (w *Workflow) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls, checks int) (rounds.Position, error) {
+	if p.RunID == "" || p.Repo == "" || p.PlanDigest == "" || p.Base == "" || len(p.Checks) == 0 || p.MaxFixes < 0 ||
+		len(s.Path) == 0 || s.Branch == "" || s.Token == "" {
+		return rounds.Position{}, errors.New("sdlc: the rounds are not pinned: a field is empty")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.pinned(p); err != nil {
+		return w.position(), err
+	}
+	if err := w.drain(ctx); err != nil {
+		return w.position(), err
+	}
+	if state := w.runner.Status().State; state == rounds.Approved || state == rounds.Blocked {
+		return w.position(), nil
+	}
+	encoded, err := json.Marshal(session{Pins: p, Session: s, Calls: calls, CheckRuns: checks})
+	if err != nil {
+		return w.position(), err
+	}
+	if err := w.runner.Submit(ctx, engine.Event{ID: "session:" + rand.Text(), Type: eventSession, Source: "host",
+		Target: w.instance, Timestamp: w.clock.Now(), Data: encoded}); err != nil {
+		return w.position(), err
+	}
+	err = w.drain(ctx)
+	return w.position(), err
+}
+
+func (w *Workflow) drain(ctx context.Context) error {
+	for {
+		progressed, err := w.runner.Step(ctx)
+		if err == nil && progressed {
+			continue
+		}
+		if err == nil || ctx.Err() == nil {
+			return err
+		}
+		// The result of an action that finished is handled all the same, which
+		// calls no host.
+		for s := w.runner.Status(); len(s.Actions) == 0 && len(s.Events) > 0; s = w.runner.Status() {
+			if _, serr := w.runner.Step(context.WithoutCancel(ctx)); serr != nil {
+				return serr
+			}
+		}
+		return err
+	}
+}
+
+func (w *Workflow) position() rounds.Position {
+	s := w.runner.Status()
+	return position(s.State, s.Data, s.Events, s.Actions)
+}
+
+func position(state engine.State, d data, events []engine.Event, actions []durable.PendingAction) rounds.Position {
+	p := rounds.Position{Found: state != rounds.Idle || len(events) > 0, State: string(state), Round: d.Round, Commit: d.Commit}
+	if len(actions) > 0 && actions[0].Started {
+		var step rounds.Step
+		if json.Unmarshal(actions[0].Action.Data, &step) == nil {
+			p.Uncertain, p.Kind = &step, kinds[actions[0].Action.Type]
+		}
+	}
+	return p
+}
+
+// Close waits for a step in progress and releases the instance.
+func (w *Workflow) Close() error { return w.runner.Close() }
+
+// Peek reads the saved rounds of a run without opening them. It writes nothing.
+func Peek(dir, instance string) (rounds.Position, error) {
+	saved, found, err := durable.Peek[data](dir, instance)
+	if err != nil || !found {
+		return rounds.Position{}, err
+	}
+	if saved.Version != rounds.Version {
+		return rounds.Position{}, fmt.Errorf("sdlc: instance %q was saved as %q, and this build reads %q", instance, saved.Version, rounds.Version)
+	}
+	return position(saved.State, saved.Data, saved.Events, saved.Actions), nil
+}

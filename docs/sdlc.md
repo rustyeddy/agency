@@ -497,6 +497,52 @@ status, err := w.Request(ctx, pins) // only for a committed candidate
   call, so a started action is always ambiguous and the instance pauses; it is
   never run again. A saved completion is handled from the record.
 
+## Embedded durable rounds
+
+[`develop start`](develop.md#runs) runs its main loop through `sdlc-round/1`, one
+instance for each run, kept across its sessions. The states are `idle`,
+`coding`, `committing`, `validating`, `approved`, `blocked` and `halted`. The
+workflow runs no command, calls no model and uses no Git: the host gives
+`OpenRounds` a store, an instance ID and a host of the three steps, and calls
+`Settle` or `Run`.
+
+```go
+w, err := sdlc.OpenRounds(sdlc.RoundsConfig{Store: store, Instance: id, Host: host})
+defer w.Close()
+pos, err := w.Run(ctx, pins, session, calls) // only after approval
+```
+
+The types of the host are in the module's `internal/rounds`, so it is for hosts
+in this module only.
+
+- **Pins:** the run ID, repository, plan digest, approver, exact base, check
+  commands and the fix limit (2). Each step also carries its round, the round's
+  parent, and the session it is bound to: worktree path, branch and ownership
+  token.
+- **Saved:** the current round, candidate, feedback, previous findings, the
+  intended commit, and whether the one rerun was used.
+- **Actions:** `sdlc.code-round`, `sdlc.commit-round`, `sdlc.validate-round`.
+  The last goes through [candidate validation](#embedded-durable-candidate-validation).
+- **Guards:** a failed check or blocking finding starts the next round, with that
+  check or those findings as feedback, until the fix limit, then `blocked`.
+  `approved` needs every pinned check to have passed on the candidate and an
+  approving verdict on the same commit, each check with exit code 0. A coder that
+  changed nothing after a failed check has the previous candidate validated
+  again, once in a run. Any other failure is `halted`, which the next session
+  takes up. `approved` and `blocked` take up no session.
+- **Before any step:** `Settle` and `Run` compare the pins with the saved ones,
+  and dispatch nothing if they differ. The host of `develop` verifies the run,
+  approval and checkout before it calls `Settle`.
+- **Sessions:** a code or validate step of an earlier session that was not
+  dispatched by it does nothing. A commit of an earlier session that was not
+  dispatched is made by `Settle`, in that session's worktree, which must be of a
+  recorded session and of the verified repository, and hold exactly what was
+  staged. A commit step that comes to no commit stays unfinished.
+- **Reconcile:** see the [table of `resume`](develop.md#runs). It writes nothing.
+  `Settle` reconciles and finishes what was saved.
+
+`revise`, publication, merge and cleanup do not use it.
+
 ## Not in this step
 
 Replacing a plan, starting work because a comment appeared, automatic merge,
