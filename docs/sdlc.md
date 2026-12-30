@@ -289,6 +289,35 @@ err = w.Publish(ctx, sdlc.Publication{Digest: update.Digest(), Update: update})
 
 The review of a published head (`Open` and `RequestReview`) is unchanged.
 
+## Embedded durable branch publication
+
+The first push of an approved run's branch, which
+[`agency develop publish`](develop.md#the-branch-checkpoint) uses, is also in
+this package. The host gives `OpenTopic` a `TopicRequest` (the approved
+proposal's digest, the run, the repository, the base branch and commit, and the
+branch and commit to push) and a `TopicHost` that reads the remote branch, checks
+the local branch and the base, and pushes. Opening saves the request and calls no
+host; another request for the same instance is refused.
+
+```go
+w, err := sdlc.OpenTopic(sdlc.TopicConfig{Store: store, Instance: id, Request: request, Host: host})
+defer w.Close()
+out, err := w.Publish(ctx) // only after approval
+```
+
+- The states are `approved`, `pushing` and `published`. An error from `Publish`
+  means the outcome is not verified. Without one, `out.State` is `published`, or
+  `approved` with `out.Refused` saying why nothing was written.
+- A branch already at the commit completes without a push. One at another commit,
+  or a failed read or check before the push, refuses it. After the one push the
+  remote is read, and only the branch at the commit completes it.
+- A saved push that did not begin is carried out by the next `Publish`, with the
+  same checks. A started one is only reconciled from the remote; a missing,
+  conflicting or unreadable branch pauses, and it is never pushed again.
+- `out.Pushed` is true only if this call's own push succeeded and was verified.
+  Overlapping calls of `Publish` run one at a time, so one push is credited once.
+- It opens no pull request.
+
 ## Not in this step
 
 Replacing a plan, starting work because a comment appeared, merge

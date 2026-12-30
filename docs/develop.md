@@ -543,7 +543,9 @@ that digest, nothing is written: look at the preview again. Then it:
 
 1. pushes the run's commit to the run's own branch, `agency/...`, which must not
    exist yet (or already be at that commit). No ref is updated, forced or
-   deleted, and the default branch is never touched;
+   deleted, and the default branch is never touched. It goes on only once GitHub
+   shows the branch at that commit (see [the branch
+   checkpoint](#the-branch-checkpoint));
 2. opens one **draft** pull request against the default branch, with the title and
    body of the preview;
 3. reads the pull request back and prints what it did.
@@ -567,10 +569,42 @@ If the request to open the pull request fails and one is then there, the output
 says that it was found after that failure, not that this command opened it.
 
 **If it stops halfway**, GitHub may have the branch, and perhaps a pull request.
-Nothing is removed. Run the same command again: it goes on from what is there.
-If the default branch has moved meanwhile it is refused, and what is left on
-GitHub is yours to remove. The default branch is not looked at again between the
-push and the pull request. Nothing is recorded in the journal.
+Nothing is removed. Run the same command again: it goes on from what is there
+(but see below about a push that could not be verified). If the default branch
+has moved meanwhile it is refused, and what is left on GitHub is yours to remove.
+The default branch is not looked at again between the push and the pull request.
+The journal gets the branch checkpoint and, if this command's own request opened
+the pull request, its number.
+
+### The branch checkpoint
+
+The push of the new branch is saved in `journal/sdlc-publish/`, for each run.
+Before the push it holds the approved digest, the run and repository, the base
+branch and commit, and the branch and commit to push. A later publish of the run
+with any of these different is refused. The preview writes no record, and you
+approve with the same `--approve DIGEST` as before.
+
+Just before pushing, GitHub's branch, your local branch and the default branch
+are read again. A branch already at the commit needs no push, and the output
+says `was already there`. Anything else that does not fit is refused with
+nothing written, and you may try again. The push is made once, and GitHub is
+then read, whatever git answered.
+
+- A saved push that never began is checked and made by the next approved run of
+  the command.
+- A push that may have begun is **never made again**. The next run only reads
+  GitHub: if the branch is at the commit it goes on to the pull request. If the
+  branch is missing, the command says that the branch is not verified and opens
+  no pull request. This is so even if the push plainly failed, for example for
+  lack of permission. To go on, push that commit to that branch yourself and run
+  the command again, or develop the issue again.
+- A branch that was verified and later deleted is not pushed again either: the
+  command says that it is not verified.
+- The command's first read of GitHub, which the preview makes too, refuses a
+  branch at another commit, one that cannot be read, and a pull request without
+  its branch, with that refusal's own message. Nothing is written then. The last
+  read before the pull request reports a branch that is missing, at another
+  commit or unreadable as not verified.
 
 ### The preview
 
@@ -780,7 +814,8 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 `~/.local/state/agency`:
 
 - `journal/`: the record of every run and revision; `journal/sdlc/` holds each
-  revision's approval and state.
+  revision's approval and state, and `journal/sdlc-publish/` the [branch
+  checkpoint](#the-branch-checkpoint) of each first publication.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.

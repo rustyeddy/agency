@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -278,7 +280,9 @@ func TestDevelopPublishWrongDigest(t *testing.T) {
 	_, earlier, _ := p.preview()
 	p.write(p.plan, "Add another summary.\n")
 	p.run = approvedRun(p.devRig)
-	before := p.refs()
+	journalDir := filepath.Join(p.state, "agency", "journal")
+	before, records := p.refs(), fileBytes(t, journalDir)
+	p.preview()
 	for _, digest := range []string{strings.Repeat("0", 64), "", earlier} {
 		out, err := p.publish(digest)
 		if err == nil || !strings.Contains(err.Error(), "not what was approved") || out != "" {
@@ -287,6 +291,36 @@ func TestDevelopPublishWrongDigest(t *testing.T) {
 	}
 	if got := p.refs(); got != before || len(p.posts()) != 0 {
 		t.Errorf("written: %d posts, refs:\n%s", len(p.posts()), got)
+	}
+	if !maps.Equal(fileBytes(t, journalDir), records) {
+		t.Error("the preview or a wrong digest changed the journal")
+	}
+	if _, err := os.Lstat(filepath.Join(journalDir, "sdlc-publish")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("there is a publication store: %v", err)
+	}
+}
+
+// A branch deleted after it was verified is reported, not pushed again.
+func TestDevelopPublishVerifiedTopicDeleted(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	p.write(filepath.Join(p.gh, "fail-before"), "")
+	if out, err := p.publish(digest); err == nil {
+		t.Fatalf("no error:\n%s", out)
+	}
+	cmd := exec.Command("git", "--git-dir="+p.bare, "update-ref", "-d", "refs/heads/"+p.branch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	before := p.refs()
+	out, err := p.publish(digest)
+	if err == nil || out != "" || len(p.posts()) != 1 || p.refs() != before {
+		t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+	}
+	for _, want := range []string{p.branch, p.head, "no draft pull request was opened", "not verified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error lacks %q: %v", want, err)
+		}
 	}
 }
 
@@ -436,6 +470,35 @@ func TestDevelopPublishPostFails(t *testing.T) {
 			t.Errorf("refs:\n%s", p.refs())
 		}
 	})
+}
+
+// A push whose effect cannot be seen opens no pull request and is not made
+// again; the branch on GitHub at the commit completes it.
+func TestDevelopPublishUnverifiedTopic(t *testing.T) {
+	p := newPublishRig(t)
+	_, digest, _ := p.preview()
+	before := p.refs()
+	pushes := 0
+	pushURL = func(string) string {
+		pushes++
+		return filepath.Join(p.bare, "none")
+	}
+	for range 2 {
+		out, err := p.publish(digest)
+		if err == nil || out != "" || len(p.posts()) != 0 || p.refs() != before || pushes != 1 {
+			t.Fatalf("%v, %d pushes, %d posts\n%s", err, pushes, len(p.posts()), out)
+		}
+		for _, want := range []string{p.branch, p.head, "no draft pull request was opened", "not verified"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error lacks %q: %v", want, err)
+			}
+		}
+	}
+	p.git("push", "-q", p.bare, p.head+":refs/heads/"+p.branch)
+	out, err := p.publish(digest)
+	if err != nil || !strings.Contains(out, "(was already there)") || !strings.Contains(out, "(opened; a draft)") || pushes != 1 {
+		t.Fatalf("%v, %d pushes\n%s", err, pushes, out)
+	}
 }
 
 func TestDevelopPublishReadsBack(t *testing.T) {
