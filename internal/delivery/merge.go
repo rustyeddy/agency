@@ -7,16 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/internal/develop"
+	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/publish"
 	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/workflows/sdlc"
 )
 
 // mergeTimeout bounds the writes of merge to GitHub and the pull.
 const mergeTimeout = 3 * time.Minute
+
+// mergeStore is where merges are kept, below the journal.
+const mergeStore = "sdlc-merge"
 
 // Merge is what would be, or was, done to merge an approved run.
 type Merge struct {
@@ -194,21 +202,77 @@ func waitMerge(ctx context.Context, plan func() (Merge, error), waiting func(why
 // Everything up to the comparison of the digests is read-only. Once the pull
 // request is merged, every error says so; if the checkout or the cleanup failed,
 // it returns what was done and an *UnfinishedMergeError.
+//
+// The merge on GitHub is durable: if digest is that of a saved merge that may
+// have written something, or did, that one is taken up without planning again.
 func (s Service) ApplyMerge(ctx context.Context, runID, digest string) (Merged, error) {
-	m, local, err := s.planMerge(ctx, runID)
+	l, err := s.loadMerge(runID)
 	if err != nil {
 		return Merged{}, err
 	}
-	// The digest as given, never only the one just made: that is what was reviewed.
-	if digest != m.Digest() {
-		return Merged{}, ErrNotApproved
+	saved, found, err := sdlc.PeekMerge(filepath.Join(l.dir, mergeStore), mergeName(l.run))
+	if err != nil {
+		return Merged{}, fmt.Errorf("read the saved merge of run %s: %w", runID, err)
 	}
+	resume := found && saved.State != sdlc.MergeApproved && saved.Pins.Digest == digest
+	var (
+		m     Merge
+		local *repo.Repo
+		name  string
+	)
+	if resume {
+		if saved.Pins.RunID != runID || !strings.EqualFold(saved.Pins.Repo, l.run.Plan.Repo) {
+			return Merged{}, fmt.Errorf("the saved merge is not of run %s", runID)
+		}
+		rctx, cancel := context.WithTimeout(ctx, readTimeout)
+		defer cancel()
+		r, opened, err := runCheckout(rctx, l.run)
+		if err != nil {
+			return Merged{}, err
+		}
+		local, name = opened, r.GitHub
+	} else {
+		if m, local, err = s.planMerge(ctx, runID); err != nil {
+			return Merged{}, err
+		}
+		// The digest as given, never only the one just made: that is what was
+		// reviewed.
+		if digest != m.Digest() {
+			return Merged{}, ErrNotApproved
+		}
+		name = m.name
+	}
+
+	// No revision of the issue is made or published while this runs.
+	release, err := lockRevised(ctx, l.run)
+	if err != nil {
+		return Merged{}, err
+	}
+	defer release()
 
 	// A context of its own, so that the reads' time cannot cut a write short.
 	wctx, wcancel := context.WithTimeout(ctx, mergeTimeout)
 	defer wcancel()
-	if err := mergeOnGitHub(wctx, local, m); err != nil {
+	status, err := s.mergeOnGitHub(wctx, l, &mergeHost{service: s, local: local, name: name, runID: runID}, m, resume)
+	if err != nil {
 		return Merged{}, err
+	}
+	pins := status.Pins
+	switch {
+	case status.State == sdlc.MergeDiverged && status.Divergence != nil:
+		return Merged{}, diverged(local, pins, status)
+	case status.State == sdlc.MergeApproved:
+		return Merged{}, fmt.Errorf("pull request %s is not merged, though it may now be marked ready: %s", pins.URL, status.Refused)
+	case status.State != sdlc.MergeMerged || status.Evidence == nil || status.Evidence.Head != pins.Commit || pins.Digest != digest:
+		return Merged{}, fmt.Errorf("the merge of pull request %s is not verified (it is %s)", pins.URL, status.State)
+	}
+
+	if resume {
+		var lerr error
+		if m, lerr = s.approvedTail(ctx, local, runID, pins); lerr != nil {
+			return Merged{Merge: m}, &UnfinishedMergeError{URL: pins.URL, Branch: pins.BaseBranch, Checkout: local.Root,
+				Pull: errors.New("the local work is left as it is"), Cleanup: lerr}
+		}
 	}
 
 	done := Merged{Merge: m}
@@ -233,53 +297,267 @@ func (s Service) ApplyMerge(ctx context.Context, runID, digest string) (Merged, 
 	return done, nil
 }
 
-// planMerge is PlanMerge, which also returns the opened checkout.
-func (s Service) planMerge(ctx context.Context, runID string) (Merge, *repo.Repo, error) {
-	var none Merge
-	dir, j, err := s.ExistingJournal()
+// mergeOnGitHub runs the durable merge: the saved one if resume, and else that
+// of the approved plan m.
+func (s Service) mergeOnGitHub(ctx context.Context, l loadedRun, host *mergeHost, m Merge, resume bool) (sdlc.MergeStatus, error) {
+	var none sdlc.MergeStatus
+	_, dir, err := s.openJournal(l.dir)
 	if err != nil {
-		return none, nil, err
+		return none, err
 	}
-	run, err := develop.Load(j, runID)
+	store, err := durable.OpenStore(filepath.Join(dir, mergeStore))
 	if err != nil {
-		return none, nil, err
+		return none, err
 	}
-	if run.Outcome != develop.OutcomeApproved {
-		return none, nil, fmt.Errorf("run %s is not approved (outcome %q): only an approved run can be merged", runID, run.Outcome)
+	w, err := sdlc.OpenMerge(sdlc.MergeConfig{Store: store, Instance: mergeName(l.run), Host: host})
+	if err != nil {
+		return none, err
+	}
+	defer w.Close()
+	if resume {
+		return w.Run(ctx)
+	}
+	return w.Request(ctx, sdlc.MergePins{Digest: m.Digest(), RunID: l.run.RunID, Repo: l.run.Plan.Repo,
+		Pull: m.Pull.Number, URL: m.Pull.URL, Commit: m.Commit, BaseBranch: m.Branch, Base: m.Base,
+		Method: m.Method, Cleanup: m.Cleanup.Digest()}, m.Pull.Draft)
+}
+
+// diverged is the error of a pull request that was merged, but not as approved.
+func diverged(local *repo.Repo, pins sdlc.MergePins, status sdlc.MergeStatus) error {
+	d := status.Divergence
+	var requestErr error
+	if d.RequestError != "" {
+		requestErr = errors.New(d.RequestError)
+	}
+	if d.Head != pins.Commit {
+		return &OtherHeadError{URL: pins.URL, Head: d.Head, Commit: pins.Commit, Branch: pins.BaseBranch,
+			Checkout: local.Root, Err: requestErr}
+	}
+	return fmt.Errorf("pull request %s is merged, but into %q, not %q; nothing was pulled or removed", pins.URL, d.Base, pins.BaseBranch)
+}
+
+// approvedTail makes again, for a saved merge that is verified, what is to be
+// done locally. It fails unless the cleanup is the approved one, or nothing is
+// left to remove. What it returns can be printed even then.
+func (s Service) approvedTail(ctx context.Context, local *repo.Repo, runID string, pins sdlc.MergePins) (Merge, error) {
+	m := Merge{Commit: pins.Commit, Base: pins.Base, Branch: pins.BaseBranch, Method: pins.Method,
+		Pull:    &repo.PullRecord{PullRequest: repo.PullRequest{Number: pins.Pull, URL: pins.URL}},
+		Cleanup: develop.Cleanup{Repo: pins.Repo, RunID: runID}}
+	l, err := s.loadMerge(runID)
+	if err != nil {
+		return m, err
+	}
+	if n := len(l.attempts); n > 0 {
+		if last := l.attempts[n-1]; last.State != sdlc.RevisionPublished && last.State != sdlc.RevisionRejected {
+			return m, fmt.Errorf("revision %d of run %s is %s", last.Request.Number, runID, last.State)
+		}
 	}
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	r, local, err := runCheckout(rctx, run)
+	plan, err := cleanupFor(rctx, local.Root, l.dir, l.run, pins.BaseBranch, pins.Commit, pins.Pull)
+	if err != nil {
+		return m, err
+	}
+	if plan.Digest() != pins.Cleanup && !plan.Empty() {
+		return m, errors.New("what there is to remove is not what was approved: preview the cleanup again")
+	}
+	m.Cleanup = plan
+	return m, nil
+}
+
+// mergeHost does the GitHub work of the durable merge of a run.
+type mergeHost struct {
+	service Service
+	local   *repo.Repo
+	name    string // The repository as the map has it.
+	runID   string
+}
+
+var _ sdlc.MergeHost = (*mergeHost)(nil)
+
+// Check implements sdlc.MergeHost: it plans the merge of the pinned pull request
+// again, which must come to what was approved.
+func (h *mergeHost) Check(ctx context.Context, p sdlc.MergePins) error {
+	l, err := h.service.loadMerge(h.runID)
+	if err != nil {
+		return err
+	}
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	m, err := readMerge(rctx, h.local, h.name, l, p.Pull)
+	if err != nil {
+		return err
+	}
+	if m.Digest() != p.Digest {
+		return ErrNotApproved
+	}
+	return nil
+}
+
+// Read implements sdlc.MergeHost.
+func (h *mergeHost) Read(ctx context.Context, p sdlc.MergePins) (sdlc.MergePull, error) {
+	pr, err := h.local.ReadPullRecord(ctx, h.name, p.Pull, p.URL)
+	if err != nil {
+		return sdlc.MergePull{}, err
+	}
+	return sdlc.MergePull{Number: pr.Number, Merged: pr.Merged != nil && *pr.Merged, Draft: pr.Draft,
+		Head: pr.Head.SHA, Base: pr.Base.Ref}, nil
+}
+
+// MarkReady implements sdlc.MergeHost.
+func (h *mergeHost) MarkReady(ctx context.Context, p sdlc.MergePins) error {
+	return h.local.MarkReady(ctx, h.name, p.Pull)
+}
+
+// Merge implements sdlc.MergeHost.
+func (h *mergeHost) Merge(ctx context.Context, p sdlc.MergePins) error {
+	return h.local.MergePull(ctx, h.name, p.Pull, p.Method, p.Commit)
+}
+
+// mergeName is the ID, in mergeStore, of the merge of the run.
+func mergeName(run develop.Report) string {
+	return "merge-" + hashed(strings.ToLower(run.Plan.Repo), run.RunID)
+}
+
+// loadMerge reads the journal, the run and its revisions. It writes nothing.
+func (s Service) loadMerge(runID string) (loadedRun, error) {
+	var none loadedRun
+	dir, j, err := s.ExistingJournal()
+	if err != nil {
+		return none, err
+	}
+	run, err := develop.Load(j, runID)
+	if err != nil {
+		return none, err
+	}
+	if run.Outcome != develop.OutcomeApproved {
+		return none, fmt.Errorf("run %s is not approved (outcome %q): only an approved run can be merged", runID, run.Outcome)
+	}
+	attempts, err := revisions(dir, j, run)
+	if err != nil {
+		return none, err
+	}
+	return loadedRun{dir: dir, journal: j, run: run, attempts: attempts}, nil
+}
+
+// planMerge is PlanMerge, which also returns the opened checkout.
+func (s Service) planMerge(ctx context.Context, runID string) (Merge, *repo.Repo, error) {
+	var none Merge
+	l, err := s.loadMerge(runID)
 	if err != nil {
 		return none, nil, err
 	}
-	m, err := readMerge(rctx, local, dir, r.GitHub, run)
+	rctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	r, local, err := runCheckout(rctx, l.run)
+	if err != nil {
+		return none, nil, err
+	}
+	m, err := readMerge(rctx, local, r.GitHub, l, 0)
 	if err != nil {
 		return none, nil, err
 	}
 	return m, local, nil
 }
 
+// mergeCandidate is the commit to merge, and where it comes from.
+type mergeCandidate struct {
+	commit string
+	// published is the recorded publication, or nil for a run without one.
+	published *publicationRecord
+	// revision is the report of the published revision that made commit, or nil
+	// if it is the run's own.
+	revision *develop.Report
+}
+
+// candidateOf selects the commit of the run to merge: that of its last published
+// revision, or else its own. It only reads.
+func candidateOf(l loadedRun) (mergeCandidate, error) {
+	run := l.run
+	c := mergeCandidate{commit: run.Commit}
+	_, err := l.journal.Latest(publicationKind, run.RunID)
+	if errors.Is(err, journal.ErrNotFound) && len(l.attempts) == 0 {
+		return c, nil
+	}
+	p, err := publicationOf(l.journal, run.RunID, run.Plan.Repo, run.Worktree.Branch)
+	if err != nil {
+		return c, err
+	}
+	if p.Commit != run.Commit {
+		return c, fmt.Errorf("the journal records run %s as published at %s, not at its commit %s", run.RunID, p.Commit, run.Commit)
+	}
+	c.published = &p
+
+	last := 0 // The number of the last published revision.
+	for i, a := range l.attempts {
+		switch {
+		case unfinished(a):
+			return c, fmt.Errorf("revision %d of run %s did not finish: approve its digest again to take it up, or give it up with "+
+				"`agency develop abandon %s`", i+1, run.RunID, run.RunID)
+		case a.State == sdlc.RevisionReady || a.State == sdlc.RevisionPublishing:
+			return c, &PendingRevisionError{RunID: run.RunID, Number: i + 1}
+		case a.State != sdlc.RevisionPublished:
+			continue // Rejected: the cleanup refuses whatever it left behind.
+		}
+		if a.Result == nil || a.Request.PR.Number != p.Pull || a.Request.Parent != c.commit {
+			return c, fmt.Errorf("revision %d of run %s does not follow from the recorded publication", i+1, run.RunID)
+		}
+		c.commit, last = a.Result.Candidate, i+1
+	}
+	if last == 0 {
+		return c, nil
+	}
+	report, found, err := develop.LoadRevision(l.journal, revisionName(run, last))
+	if err != nil {
+		return c, err
+	}
+	if !found || report.Commit != c.commit {
+		return c, fmt.Errorf("revision %d of run %s: the journal does not record commit %s as approved", last, run.RunID, c.commit)
+	}
+	c.revision = &report
+	return c, nil
+}
+
 // readMerge checks that the run can be merged, and returns what that would do.
+// pinned is the number of the pull request that was approved, or 0 to select it.
 // It only reads.
-func readMerge(ctx context.Context, local *repo.Repo, dir, name string, run develop.Report) (Merge, error) {
-	m := Merge{name: name, Commit: run.Commit, Base: run.Plan.Base}
+func readMerge(ctx context.Context, local *repo.Repo, name string, l loadedRun, pinned int) (Merge, error) {
+	run := l.run
+	m := Merge{name: name, Base: run.Plan.Base}
 	branch := run.Worktree.Branch
 	// The name and the commit go into requests.
 	if !repo.ValidBranch(branch) {
 		return m, fmt.Errorf("invalid branch name %q", branch)
 	}
+	c, err := candidateOf(l)
+	if err != nil {
+		return m, err
+	}
+	m.Commit = c.commit
 	if !fullCommit.MatchString(m.Commit) {
 		return m, fmt.Errorf("the run's commit %q is not a full SHA", m.Commit)
 	}
 
 	// Before the base: a merge moves it, and that would be the wrong thing to say.
-	found, err := local.ReadPull(ctx, name, branch)
-	if err != nil {
-		return m, err
+	number := pinned
+	if c.published != nil {
+		if number != 0 && number != c.published.Pull {
+			return m, fmt.Errorf("the journal records run %s as published as pull request #%d, not #%d", run.RunID, c.published.Pull, number)
+		}
+		number = c.published.Pull
 	}
-	if found != nil {
-		if m.Pull, err = local.ReadPullRecord(ctx, name, found.Number, found.URL); err != nil {
+	url := fmt.Sprintf("https://github.com/%s/pull/%d", name, number)
+	if number == 0 {
+		found, err := local.ReadPull(ctx, name, branch)
+		if err != nil {
+			return m, err
+		}
+		if found != nil {
+			number, url = found.Number, found.URL
+		}
+	}
+	if number != 0 {
+		if m.Pull, err = local.ReadPullRecord(ctx, name, number, url); err != nil {
 			return m, err
 		}
 		if m.Pull.Merged != nil && *m.Pull.Merged {
@@ -295,6 +573,24 @@ func readMerge(ctx context.Context, local *repo.Repo, dir, name string, run deve
 	proposal := publish.Proposal{Repo: name, Issue: run.Plan.Issue, BaseBranch: m.Branch, Branch: branch, Commit: m.Commit}
 	if err := usable(&m.Pull.PullRequest, proposal); err != nil {
 		return m, err
+	}
+	if c.published != nil {
+		ref, err := local.BranchSHA(ctx, name, branch)
+		if err != nil {
+			return m, err
+		}
+		if ref != m.Commit {
+			return m, fmt.Errorf("pull request %s cannot be merged: GitHub has its branch at %q, not at %s", m.Pull.URL, ref, m.Commit)
+		}
+	}
+	if c.revision != nil {
+		required, _, err := local.ChecksAt(ctx, run.Plan.Base, m.Branch)
+		if err != nil {
+			return m, err
+		}
+		if err := publish.Evidence(*c.revision, required); err != nil {
+			return m, fmt.Errorf("commit %s of run %s cannot be merged: %w", m.Commit, run.RunID, err)
+		}
 	}
 	switch {
 	case m.Pull.Mergeable == nil:
@@ -322,41 +618,6 @@ func readMerge(ctx context.Context, local *repo.Repo, dir, name string, run deve
 		return m, fmt.Errorf("%s allows neither a merge commit nor a squash: merge pull request %s by hand", name, m.Pull.URL)
 	}
 
-	m.Cleanup, err = cleanupFor(ctx, local.Root, dir, run, m.Branch, m.Commit, m.Pull.Number)
+	m.Cleanup, err = cleanupFor(ctx, local.Root, l.dir, run, m.Branch, m.Commit, m.Pull.Number)
 	return m, err
-}
-
-// mergeOnGitHub marks the pull request ready, if it is a draft, and merges it.
-// It succeeds only if GitHub then says that it is merged, with the reviewed
-// commit as its head.
-func mergeOnGitHub(ctx context.Context, local *repo.Repo, m Merge) error {
-	url := m.Pull.URL
-	if m.Pull.Draft {
-		if err := local.MarkReady(ctx, m.name, m.Pull.Number); err != nil {
-			return fmt.Errorf("mark pull request %s ready: %w; it is not merged, and may now be marked ready", url, err)
-		}
-	}
-	// One attempt. A failed answer can follow a successful merge: look.
-	mergeErr := local.MergePull(ctx, m.name, m.Pull.Number, m.Method, m.Commit)
-	// Not cut short with the merge, so that it is still said what happened.
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
-	defer cancel()
-	now, err := local.ReadPullRecord(rctx, m.name, m.Pull.Number, url)
-	switch {
-	case err != nil:
-		return fmt.Errorf("it is not known whether pull request %s was merged: %w; look at it on GitHub before anything else",
-			url, errors.Join(mergeErr, err))
-	case now.Merged == nil || !*now.Merged:
-		err = fmt.Errorf("pull request %s is not merged, and may now be marked ready", url)
-		if mergeErr != nil {
-			err = fmt.Errorf("%w: %w", err, mergeErr)
-		}
-		return err
-	case now.Head.SHA != m.Commit:
-		// Someone else had a part in it: the cleanup could remove work that was
-		// not merged.
-		return &OtherHeadError{URL: url, Head: now.Head.SHA, Commit: m.Commit, Branch: m.Branch,
-			Checkout: local.Root, Err: mergeErr}
-	}
-	return nil
 }

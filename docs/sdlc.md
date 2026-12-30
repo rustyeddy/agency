@@ -356,7 +356,44 @@ must be idempotent.
   and `out.Found` if this call found one after the request may have been sent.
   `recorded` and `existing` are final.
 
+## Embedded durable merge
+
+[`agency develop merge`](develop.md#merge) merges on GitHub through a definition
+of its own. The host selects the commit, which after a
+[revision](develop.md#revise-a-published-run) is the last published one, and has
+the operator approve it. It gives `OpenMerge` a store, one instance ID per run
+and a `MergeHost`; `Request` then takes the `MergePins` (the approved digest, the
+run, repository, pull request number, head, base branch and commit, method and
+cleanup digest) and whether the pull request is a draft.
+
+```go
+w, err := sdlc.OpenMerge(sdlc.MergeConfig{Store: store, Instance: id, Host: host})
+defer w.Close()
+status, err := w.Request(ctx, pins, draft) // only after approval
+// After a restart, with the same approval:
+status, err = w.Run(ctx)
+```
+
+The host's `Check` and `Read` only read; `Read` takes the pinned number, never
+the branch. `MarkReady` and `Merge` send one request each, and `Merge` pins the
+head.
+
+- The states are `approved`, `readying`, `merging`, `merged` and `diverged`. The
+  pins are saved before either write. `PeekMerge` reads a saved merge without
+  opening it. An error from `Request` or `Run` means the outcome is not verified.
+- `Check` runs before each write, so again after the pull request was marked
+  ready. A failure returns to `approved` with `Refused` saying why, and a new
+  `Request` may follow, with other pins.
+- Only the same pull request read as merged, into the approved base branch and
+  with the approved head, ends in `merged`, with `Evidence`. Merged otherwise it
+  is `diverged`.
+- A started step is only reconciled by reading. A pull request seen ready
+  advances to the merge; one seen merged ends the merge. Anything else, an open
+  pull request after a merge request included, pauses, and nothing is sent again.
+- The workflow does nothing locally. What the host does after `merged` is its
+  own task.
+
 ## Not in this step
 
-Replacing a plan, starting work because a comment appeared, merge
-authorization, rollbacks and a daemon.
+Replacing a plan, starting work because a comment appeared, automatic merge,
+rollbacks and a daemon.
