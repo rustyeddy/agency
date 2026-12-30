@@ -5,8 +5,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -473,6 +476,15 @@ func (r *reviseRig) rounds() map[string]bool {
 	return out
 }
 
+// roundsOf is the instance, in the store of rounds, of the run or revision id.
+func roundsOf(repoName, id string) string {
+	h := sha256.New()
+	for _, f := range []string{strings.ToLower(repoName), id} {
+		fmt.Fprintf(h, "%d:%s", len(f), f)
+	}
+	return "rnd-" + hex.EncodeToString(h.Sum(nil))[:32]
+}
+
 // agentsOf replaces the models of the rig; newDevRig restores them.
 func agentsOf(code func(context.Context, string, develop.Task) (develop.Result, error),
 	review func(context.Context, develop.ReviewInput) (develop.ReviewResult, error)) {
@@ -538,7 +550,7 @@ func TestDevelopReviseDurableFixRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The rounds are those of the recorded revision, not of the run.
-	if len(ids) != 1 || ids[0] == r.run.RunID || !slices.Equal(made, ids) {
+	if len(ids) != 1 || ids[0] == r.run.RunID || !slices.Equal(made, []string{roundsOf(r.run.Plan.Repo, ids[0])}) {
 		t.Fatalf("new rounds %q, recorded revisions %q", made, ids)
 	}
 	pos, err := sdlc.PeekRounds(filepath.Join(r.state, "agency", "journal", "sdlc-round"), made[0])
