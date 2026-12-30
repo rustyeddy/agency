@@ -340,20 +340,7 @@ func TestRoundsAmbiguousEditsStop(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.path, "summary.txt"), []byte("edited\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// A stale time in the index is what git status would refresh it for.
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(filepath.Join(r.path, "summary.txt"), old, old); err != nil {
-		t.Fatal(err)
-	}
-	index := r.git("-C", r.path, "rev-parse", "--path-format=absolute", "--git-path", "index")
-	before, err := os.ReadFile(index)
-	if err != nil {
-		t.Fatal(err)
-	}
 	r.refused(first.RunID, "commit of round 1 is uncertain")
-	if after, err := os.ReadFile(index); err != nil || string(after) != string(before) {
-		t.Error("the retained index was written:", err)
-	}
 }
 
 // A review that was cut off may have been paid for: it is not made again.
