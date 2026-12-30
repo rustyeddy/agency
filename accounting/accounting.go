@@ -13,7 +13,10 @@
 // trusted, is the job of the caller's adapter.
 package accounting
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // Billing is how a call was charged. Any value other than Plan and Metered,
 // the empty one included, is unconfirmed.
@@ -89,6 +92,10 @@ func (t Totals) MeteredUSD() *float64 {
 // then starts a call must hold one lock across both.
 type Tally struct {
 	calls []Call
+	// order is the call numbers in the order their facts were last given. Spend
+	// is added up in it: floating-point sums depend on the order, and a cap may
+	// be decided by the difference.
+	order []int
 }
 
 // Start counts c as an attempted call and returns its number, from 1. Until
@@ -97,14 +104,17 @@ type Tally struct {
 // unknown cost.
 func (t *Tally) Start(c Call) int {
 	t.calls = append(t.calls, normal(c))
+	t.order = append(t.order, len(t.calls))
 	return len(t.calls)
 }
 
 // Finish replaces what is known of call n with c, its result. It does nothing
-// if there is no call n.
+// if there is no call n. Spend is added up in the order calls are finished.
 func (t *Tally) Finish(n int, c Call) {
 	if n >= 1 && n <= len(t.calls) {
 		t.calls[n-1] = normal(c)
+		i := slices.Index(t.order, n)
+		t.order = append(slices.Delete(t.order, i, i+1), n)
 	}
 }
 
@@ -119,7 +129,8 @@ func (t *Tally) Call(n int) Call {
 // Totals adds up the calls.
 func (t *Tally) Totals() Totals {
 	out := Totals{Calls: len(t.calls)}
-	for _, c := range t.calls {
+	for _, n := range t.order {
+		c := t.calls[n-1]
 		out.Tokens += c.Usage.Tokens()
 		if c.Billing == Plan {
 			continue
@@ -140,8 +151,8 @@ func (t *Tally) Totals() Totals {
 // RoleSpentUSD is the known cost of role's calls not billed to a plan.
 func (t *Tally) RoleSpentUSD(role string) float64 {
 	spent := 0.0
-	for _, c := range t.calls {
-		if c.Role == role && c.Billing != Plan && c.CostUSD != nil {
+	for _, n := range t.order {
+		if c := t.calls[n-1]; c.Role == role && c.Billing != Plan && c.CostUSD != nil {
 			spent += *c.CostUSD
 		}
 	}

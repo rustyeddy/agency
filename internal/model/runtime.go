@@ -408,7 +408,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		// counts even without token counts, and so does a partial count or a
 		// detail count alone; both totals are still required for the call to
 		// succeed.
-		cost := r.record(task, *cur, n, res, attempt)
+		cost := r.record(task, *cur, n, res, err, attempt)
 		if err == nil && !res.Usage.Complete() {
 			err = ErrNoUsage
 		}
@@ -540,22 +540,24 @@ func (e entry) route() accounting.Route {
 
 // billing classifies a call by what the adapter said, not what the entry hoped
 // for: a call it refused (an API login, an unconfirmed subscription) is not a
-// plan call.
-func (e entry) billing(res llm.Response) accounting.Billing {
+// plan call. callErr is the adapter's own error. An API adapter leaves Billing
+// empty for metered use, which only an answer or a reported usage or charge
+// confirms: a failed call that says nothing may not have been billed at all.
+func (e entry) billing(res llm.Response, callErr error) accounting.Billing {
 	switch {
 	case res.Billing == llm.BillingPlan:
 		return accounting.Plan
-	case e.plan:
-		return accounting.Unconfirmed
+	case !e.plan && (callErr == nil || res.Usage.Reported() || res.Usage.Detailed() || res.Usage.ReportedCost != nil):
+		return accounting.Metered
 	}
-	return accounting.Metered
+	return accounting.Unconfirmed
 }
 
 // record accounts what call n did and logs its usage, if any was reported. It
 // returns the call's estimated cost, or nil when the role's prices do not cover
 // the tokens used. The run's cost limit counts the provider's trusted reported
 // cost when there is one (see llm.Usage.TrustedCost), otherwise the estimate.
-func (r *Runtime) record(task workflow.Task, e entry, n int, res llm.Response, attempt int) *float64 {
+func (r *Runtime) record(task workflow.Task, e entry, n int, res llm.Response, callErr error, attempt int) *float64 {
 	u := res.Usage
 	var cost *float64
 	// An estimate needs both counts: a missing count is unknown, not free.
@@ -572,7 +574,7 @@ func (r *Runtime) record(task workflow.Task, e entry, n int, res llm.Response, a
 	l := r.ledgerLocked(task.RunID)
 	l.models.Finish(n, accounting.Call{Role: task.Agent.Role, Requested: e.route(),
 		Served:  accounting.Route{Provider: res.Served.Provider, Model: res.Served.Model},
-		Billing: e.billing(res), CostUSD: counted,
+		Billing: e.billing(res, callErr), CostUSD: counted,
 		// The reported totals, or for a missing total the details known to be
 		// part of it: a lower bound, never counted twice.
 		Usage: accounting.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, MinTokens: u.LowerBound()}})
@@ -680,10 +682,12 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, ki
 	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Provider: e.llm.Provider, Model: e.llm.Model,
 		Call: call, Attempt: attempt + 1, AttemptKind: kind, Status: "ok", UsageReported: u.Reported(), UsageComplete: u.Complete(), UsageInvalid: invalid, CostUSD: cost,
 		StartedAt: timer.Started, FinishedAt: finished, ElapsedNS: elapsed, switchNote: sw}
-	switch e.billing(res) {
-	case accounting.Plan:
+	// The journal's convention differs from the tally's: an API entry's call has
+	// no billing recorded, whatever came of it.
+	switch {
+	case res.Billing == llm.BillingPlan:
 		p.Billing, p.NotionalCostUSD = llm.BillingPlan, u.NotionalCost
-	case accounting.Unconfirmed:
+	case e.plan:
 		p.Billing = "unknown" // A plan provider that did not confirm plan billing.
 	}
 	if e.plan {

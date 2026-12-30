@@ -862,6 +862,28 @@ func TestReportedCostCountsWithoutTokens(t *testing.T) {
 	}
 }
 
+// A failed API call that says nothing of a charge is not a confirmed metered
+// one; an answer, or reported usage, is.
+func TestAPIBillingIsUnconfirmedUntilShown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		u           llm.Usage
+		err         error
+		unconfirmed bool
+	}{
+		"failed, says nothing": {llm.Usage{}, errors.New("unreachable"), true},
+		"failed with usage":    {llm.Usage{InputTokens: llm.Count(1)}, errors.New("refused"), false},
+		"answered":             {llm.Usage{}, nil, false},
+	} {
+		r := newRT(map[string]entry{"R": ent(served(tc.u, tc.err))})
+		if _, err := r.Execute(context.Background(), task("R"), nil); err == nil {
+			t.Fatalf("%s: want an error", name)
+		}
+		if u := r.ledgerLocked("run1").models.Totals(); u.Calls != 1 || u.Unconfirmed != tc.unconfirmed {
+			t.Errorf("%s: totals = %+v", name, u)
+		}
+	}
+}
+
 // preload gives run n free calls, as if made earlier.
 func preload(r *Runtime, run string, n int) {
 	for range n {

@@ -75,6 +75,26 @@ func TestPartialAndAbsentUsage(t *testing.T) {
 	}
 }
 
+// Calls that overlap add up as they finish, not as they started: the two orders
+// differ in the last bit, which can decide a cap.
+func TestSpendAddsUpInCompletionOrder(t *testing.T) {
+	var tally accounting.Tally
+	costs := []float64{0.1, 0.3, 0.2}
+	for range costs {
+		tally.Start(accounting.Call{Role: "r"})
+	}
+	for _, i := range []int{0, 2, 1} {
+		tally.Finish(i+1, accounting.Call{Role: "r", Billing: accounting.Metered, CostUSD: &costs[i]})
+	}
+	want := 0.0
+	for _, i := range []int{0, 2, 1} {
+		want += costs[i]
+	}
+	if got, role := tally.Totals().SpentUSD, tally.RoleSpentUSD("r"); got != want || role != want {
+		t.Errorf("spent %v, role %v, want %v", got, role, want)
+	}
+}
+
 func TestAStartedCallCountsAndStaysUnknown(t *testing.T) {
 	var tally accounting.Tally
 	first := tally.Start(accounting.Call{Role: "a"})
