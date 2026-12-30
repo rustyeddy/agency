@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustyeddy/agency/accounting"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/llm/claude"
@@ -586,8 +587,8 @@ func TestRefusedResponseUsageCountsAgainstLimits(t *testing.T) {
 	if _, err := r.Execute(context.Background(), task("R"), nil); err != cause || len(a.reqs) != 1 {
 		t.Fatalf("calls=%d err=%v", len(a.reqs), err)
 	}
-	if l := r.ledgers["run1"]; l.tokens != 150 || l.costUSD < 0.1499 || l.costUSD > 0.1501 {
-		t.Fatalf("ledger = %+v", *l)
+	if u := r.ledgers["run1"].models.Totals(); u.Tokens != 150 || u.SpentUSD < 0.1499 || u.SpentUSD > 0.1501 {
+		t.Fatalf("totals = %+v", u)
 	}
 	// Another agent in the same run is stopped by the cost limit.
 	if _, err := r.Execute(context.Background(), task("R"), nil); !errors.Is(err, ErrBudgetExceeded) || len(a.reqs) != 1 {
@@ -611,8 +612,9 @@ func TestRetriedRefusalsAreEachCountedOnce(t *testing.T) {
 	if _, err := r.Execute(context.Background(), task("R"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if l := r.ledgers["run1"]; l.tokens != 300 {
-		t.Fatalf("tokens = %d, want 300", l.tokens)
+	// Both the failed attempt and its retry are counted calls.
+	if u := r.ledgers["run1"].models.Totals(); u.Calls != 2 || u.Tokens != 300 {
+		t.Fatalf("totals = %+v, want 2 calls and 300 tokens", u)
 	}
 }
 
@@ -657,7 +659,7 @@ func TestJournalSaysWhetherUsageWasReported(t *testing.T) {
 		tk.RunID = "run1"
 		tk.Agent.ID = "analyst"
 		// Distinct call numbers: pre-consume the run's call counter.
-		r.ledgerLocked("run1").calls = i
+		preload(r, "run1", i)
 		_, _ = r.Execute(context.Background(), tk, nil)
 		got := read(i + 1)
 		for k, v := range tc.want {
@@ -734,7 +736,7 @@ func TestJournalRecordsServedFactsAndReportedCost(t *testing.T) {
 		r.Journal = j
 		tk := task("R")
 		tk.Agent.ID = "analyst"
-		r.ledgerLocked("run1").calls = i
+		preload(r, "run1", i)
 		_, _ = r.Execute(context.Background(), tk, nil)
 		got := readCall(t, j, i+1)
 		for k, v := range tc.want {
@@ -849,8 +851,8 @@ func TestReportedCostCountsWithoutTokens(t *testing.T) {
 					t.Errorf("%s present: %v", k, got)
 				}
 			}
-			if l := r.ledgerLocked("run1"); l.costUSD != tc.spent || l.tokens != 0 {
-				t.Errorf("ledger = %+v, want cost %v", *l, tc.spent)
+			if u := r.ledgerLocked("run1").models.Totals(); u.SpentUSD != tc.spent || u.Tokens != 0 {
+				t.Errorf("totals = %+v, want cost %v", u, tc.spent)
 			}
 			_, err = r.Execute(context.Background(), tk, nil)
 			if hit := errors.Is(err, ErrBudgetExceeded); hit != tc.wantLimit {
@@ -858,6 +860,18 @@ func TestReportedCostCountsWithoutTokens(t *testing.T) {
 			}
 		})
 	}
+}
+
+// preload gives run n free calls, as if made earlier.
+func preload(r *Runtime, run string, n int) {
+	for range n {
+		spend(r, run, 0)
+	}
+}
+
+// spend gives run a metered call of the given cost, as if made earlier.
+func spend(r *Runtime, run string, usd float64) {
+	r.ledgerLocked(run).models.Start(accounting.Call{Billing: accounting.Metered, CostUSD: &usd})
 }
 
 // An older journal record, with no new fields, is still plain JSON a reader

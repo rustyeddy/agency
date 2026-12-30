@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rustyeddy/agency/accounting"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/llm/claude"
@@ -107,11 +108,10 @@ type switchNote struct {
 	Reason string `json:"fallback_reason,omitempty"`
 }
 
-// ledger is one run's model usage.
+// ledger is one run's usage: its model calls and, separately, its tool calls.
 type ledger struct {
-	calls, tokens, toolCalls int
-	costUSD                  float64
-	roleCostUSD              map[string]float64 // Metered spend by role, for a fallback's own cap.
+	models    accounting.Tally
+	toolCalls int
 }
 
 // Runtime implements workflow.Runtime by sending each role's authority, complete
@@ -380,7 +380,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 				extra = evidence.text
 			}
 		}
-		n, err := r.reserve(task.RunID, cur.plan)
+		n, err := r.reserve(task, *cur)
 		if err != nil {
 			return llm.Response{}, 0, fmt.Errorf("agent %s: %w", task.Agent.ID, err)
 		}
@@ -408,11 +408,7 @@ func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm
 		// counts even without token counts, and so does a partial count or a
 		// detail count alone; both totals are still required for the call to
 		// succeed.
-		var cost *float64
-		_, charged := res.Usage.TrustedCost()
-		if res.Usage.Reported() || res.Usage.Detailed() || charged {
-			cost = r.record(task, *cur, res, attempt)
-		}
+		cost := r.record(task, *cur, n, res, attempt)
 		if err == nil && !res.Usage.Complete() {
 			err = ErrNoUsage
 		}
@@ -487,7 +483,7 @@ func (r *Runtime) fallbackCapped(task workflow.Task, e entry) error {
 		return nil
 	}
 	r.mu.Lock()
-	spent := r.ledgerLocked(task.RunID).roleCostUSD[task.Agent.Role]
+	spent := r.ledgerLocked(task.RunID).models.RoleSpentUSD(task.Agent.Role)
 	r.mu.Unlock()
 	if spent < e.costCap {
 		return nil
@@ -519,28 +515,47 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // reserve counts one call against the run, failing if a limit is already
 // reached. The call's own usage is only known afterwards (see record).
-// A plan call costs no dollars, so only metered calls are held to the cost cap.
-func (r *Runtime) reserve(runID string, plan bool) (call int, err error) {
+// A plan call costs no dollars, so only metered calls are held to the cost cap,
+// which counts known spend only.
+func (r *Runtime) reserve(task workflow.Task, e entry) (call int, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	l := r.ledgerLocked(runID)
+	l := r.ledgerLocked(task.RunID)
+	used := l.models.Totals()
 	switch {
-	case l.calls >= r.limits.MaxCallsPerRun:
-		return 0, fmt.Errorf("%w: %d calls", ErrBudgetExceeded, l.calls)
-	case l.tokens >= r.limits.MaxTokensPerRun:
-		return 0, fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, l.tokens)
-	case !plan && r.limits.MaxCostUSDPerRun > 0 && l.costUSD >= r.limits.MaxCostUSDPerRun:
-		return 0, fmt.Errorf("%w: $%.4f", ErrBudgetExceeded, l.costUSD)
+	case used.Calls >= r.limits.MaxCallsPerRun:
+		return 0, fmt.Errorf("%w: %d calls", ErrBudgetExceeded, used.Calls)
+	case used.Tokens >= r.limits.MaxTokensPerRun:
+		return 0, fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, used.Tokens)
+	case !e.plan && r.limits.MaxCostUSDPerRun > 0 && used.SpentUSD >= r.limits.MaxCostUSDPerRun:
+		return 0, fmt.Errorf("%w: $%.4f", ErrBudgetExceeded, used.SpentUSD)
 	}
-	l.calls++
-	return l.calls, nil
+	return l.models.Start(accounting.Call{Role: task.Agent.Role, Requested: e.route()}), nil
 }
 
-// record adds a call's reported usage to the run and logs it. It returns the
-// call's estimated cost, or nil when the role's prices do not cover the tokens
-// used. The run's cost limit counts the provider's trusted reported cost when
-// there is one (see llm.Usage.TrustedCost), otherwise the estimate.
-func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt int) *float64 {
+// route is what e asks for.
+func (e entry) route() accounting.Route {
+	return accounting.Route{Provider: e.llm.Provider, Model: e.llm.Model}
+}
+
+// billing classifies a call by what the adapter said, not what the entry hoped
+// for: a call it refused (an API login, an unconfirmed subscription) is not a
+// plan call.
+func (e entry) billing(res llm.Response) accounting.Billing {
+	switch {
+	case res.Billing == llm.BillingPlan:
+		return accounting.Plan
+	case e.plan:
+		return accounting.Unconfirmed
+	}
+	return accounting.Metered
+}
+
+// record accounts what call n did and logs its usage, if any was reported. It
+// returns the call's estimated cost, or nil when the role's prices do not cover
+// the tokens used. The run's cost limit counts the provider's trusted reported
+// cost when there is one (see llm.Usage.TrustedCost), otherwise the estimate.
+func (r *Runtime) record(task workflow.Task, e entry, n int, res llm.Response, attempt int) *float64 {
 	u := res.Usage
 	var cost *float64
 	// An estimate needs both counts: a missing count is unknown, not free.
@@ -549,23 +564,23 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 		cost = &c
 	}
 	counted := cost
-	if c, ok := u.TrustedCost(); ok {
+	c, charged := u.TrustedCost()
+	if charged {
 		counted = &c
 	}
 	r.mu.Lock()
 	l := r.ledgerLocked(task.RunID)
-	// The reported totals, or for a missing total the details known to be
-	// part of it: a lower bound, never counted twice.
-	l.tokens += u.LowerBound()
-	if counted != nil {
-		l.costUSD += *counted
-		if l.roleCostUSD == nil {
-			l.roleCostUSD = map[string]float64{}
-		}
-		l.roleCostUSD[task.Agent.Role] += *counted
-	}
-	calls, tokens, total := l.calls, l.tokens, l.costUSD
+	l.models.Finish(n, accounting.Call{Role: task.Agent.Role, Requested: e.route(),
+		Served:  accounting.Route{Provider: res.Served.Provider, Model: res.Served.Model},
+		Billing: e.billing(res), CostUSD: counted,
+		// The reported totals, or for a missing total the details known to be
+		// part of it: a lower bound, never counted twice.
+		Usage: accounting.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, MinTokens: u.LowerBound()}})
+	run := l.models.Totals()
 	r.mu.Unlock()
+	if !u.Reported() && !u.Detailed() && !charged {
+		return cost
+	}
 	args := []any{"run", task.RunID, "agent", task.Agent.ID, "attempt", attempt + 1,
 		"usage_reported", u.Reported(), "usage_complete", u.Complete(),
 		"input_tokens", orUnknown(u.InputTokens), "output_tokens", orUnknown(u.OutputTokens), "cost_usd", orUnknown(cost)}
@@ -581,7 +596,7 @@ func (r *Runtime) record(task workflow.Task, e entry, res llm.Response, attempt 
 	if u.ReportedCost != nil {
 		args = append(args, "reported_cost", *u.ReportedCost)
 	}
-	args = append(args, "run_calls", calls, "run_tokens", tokens, "run_cost_usd", total)
+	args = append(args, "run_calls", run.Calls, "run_tokens", run.Tokens, "run_cost_usd", run.SpentUSD)
 	slog.Info("model call", args...)
 	return cost
 }
@@ -665,12 +680,10 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, ki
 	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Provider: e.llm.Provider, Model: e.llm.Model,
 		Call: call, Attempt: attempt + 1, AttemptKind: kind, Status: "ok", UsageReported: u.Reported(), UsageComplete: u.Complete(), UsageInvalid: invalid, CostUSD: cost,
 		StartedAt: timer.Started, FinishedAt: finished, ElapsedNS: elapsed, switchNote: sw}
-	// What the adapter classified, not what the entry hoped for: a call it
-	// refused (an API login, an unconfirmed subscription) is not a plan call.
-	switch {
-	case res.Billing == llm.BillingPlan:
+	switch e.billing(res) {
+	case accounting.Plan:
 		p.Billing, p.NotionalCostUSD = llm.BillingPlan, u.NotionalCost
-	case e.plan:
+	case accounting.Unconfirmed:
 		p.Billing = "unknown" // A plan provider that did not confirm plan billing.
 	}
 	if e.plan {

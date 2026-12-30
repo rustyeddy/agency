@@ -2,5 +2,5 @@
   "version": 1,
   "default_branch": "main",
   "checks": ["make check"],
-  "format": ["gofmt -w cmd internal engine examples github workflows"]
+  "format": ["gofmt -w accounting cmd internal engine examples github workflows"]
 }

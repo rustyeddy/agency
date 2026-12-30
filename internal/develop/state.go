@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/internal/journal"
-	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/rounds"
 	"github.com/rustyeddy/agency/internal/strictjson"
 )
@@ -539,10 +538,8 @@ func (s runState) restore() *delivery {
 		d.stages = append(d.stages, r.Stage)
 	}
 	for _, c := range s.Calls {
+		d.tally.Start(accounted(Call(c)))
 		d.report.Calls = append(d.report.Calls, Call(c))
-		if c.Billing != llm.BillingPlan && c.CostUSD != nil {
-			d.spent += *c.CostUSD
-		}
 	}
 	return d
 }

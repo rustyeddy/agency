@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/rustyeddy/agency/internal/journal"
-	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/repo"
 	"github.com/rustyeddy/agency/internal/rounds"
 )
@@ -347,19 +346,20 @@ func (d *delivery) raise(opts ResumeOptions) error {
 		return fmt.Errorf("Timeout %s is lower than the run's %s", opts.Timeout, o.Timeout)
 	case opts.MaxUSD != 0 && o.MaxUSD != 0 && opts.MaxUSD < o.MaxUSD:
 		return fmt.Errorf("MaxUSD %g is lower than the run's cap %g", opts.MaxUSD, o.MaxUSD)
-	case opts.MaxUSD != 0 && o.MaxUSD == 0 && slices.ContainsFunc(d.report.Calls, func(c Call) bool { return c.Billing != llm.BillingPlan }):
+	case opts.MaxUSD != 0 && o.MaxUSD == 0 && d.tally.Totals().OffPlan:
 		return errors.New("MaxUSD cannot be given to a run with a call not known to be billed to a plan")
 	}
 	o.MaxCalls, o.Timeout, o.MaxUSD = max(o.MaxCalls, opts.MaxCalls), max(o.Timeout, opts.Timeout), max(o.MaxUSD, opts.MaxUSD)
+	used := d.tally.Totals()
 	switch {
-	case len(d.report.Calls) >= o.MaxCalls:
-		return fmt.Errorf("%w: %d model calls were made; raise MaxCalls", errLimit, len(d.report.Calls))
+	case used.Calls >= o.MaxCalls:
+		return fmt.Errorf("%w: %d model calls were made; raise MaxCalls", errLimit, used.Calls)
 	case d.prior >= o.Timeout:
 		return fmt.Errorf("%w: the run has taken %s of %s; raise Timeout", errLimit, d.prior, o.Timeout)
-	case o.MaxUSD > 0 && metered(d.report.Calls) == nil:
+	case o.MaxUSD > 0 && used.UnknownCost:
 		return fmt.Errorf("%w: a metered call, perhaps one that was cut off, is of unknown cost, so the dollar cap cannot be kept", errLimit)
 	case d.capBlocks():
-		return fmt.Errorf("%w: metered calls cost $%.4f of a $%.4f cap; raise MaxUSD", errLimit, d.spent, o.MaxUSD)
+		return fmt.Errorf("%w: metered calls cost $%.4f of a $%.4f cap; raise MaxUSD", errLimit, used.SpentUSD, o.MaxUSD)
 	}
 	return nil
 }
@@ -417,7 +417,7 @@ func loaded(runID string, s runState) Report {
 	if s.Outcome == OutcomeApproved {
 		r.Commit = r.Rounds[len(r.Rounds)-1].Commit
 	}
-	r.MeteredUSD = metered(r.Calls)
+	r.MeteredUSD = d.tally.Totals().MeteredUSD()
 	last := s.Sessions[len(s.Sessions)-1]
 	r.Worktree = Worktree{Path: last.Path, Branch: last.Branch, Base: last.Start}
 	for _, ses := range s.Sessions {

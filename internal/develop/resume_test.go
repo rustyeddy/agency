@@ -528,6 +528,16 @@ func TestResumeDollarLimits(t *testing.T) {
 		t.Errorf("loaded %+v, %v", got, err)
 	}
 
+	// It takes its place among the calls all the same.
+	f = newFlow(t)
+	opts = f.options(t, &crash{Journal: f.journal, at: 3, after: true})
+	opts.MaxCalls = 1
+	report, err, _ = f.deliver(t, context.Background(), opts)
+	if !errors.Is(err, errDisk) {
+		t.Fatal(err)
+	}
+	refused(t, f, report.RunID, ResumeOptions{}, "1 model calls were made; raise MaxCalls")
+
 	// Dollars used up.
 	f = newFlow(t)
 	code := f.coder.Func
@@ -541,7 +551,12 @@ func TestResumeDollarLimits(t *testing.T) {
 	opts.MaxUSD = 1
 	report, err, _ = f.deliver(t, context.Background(), opts)
 	want(t, report, err, OutcomeLimit, "cap")
-	refused(t, f, report.RunID, ResumeOptions{}, "raise MaxUSD")
+	// The totals restored from the record are those of the run.
+	if got, err := Load(f.journal, report.RunID); err != nil || got.MeteredUSD == nil || report.MeteredUSD == nil ||
+		*got.MeteredUSD != *report.MeteredUSD || len(got.Calls) != len(report.Calls) {
+		t.Errorf("loaded %+v, %v; ran %+v", got, err, report)
+	}
+	refused(t, f, report.RunID, ResumeOptions{}, "metered calls cost $1.0000 of a $1.0000 cap; raise MaxUSD")
 	refused(t, f, report.RunID, ResumeOptions{MaxUSD: 0.5}, "lower than")
 	report, err = f.resume(t, context.Background(), report.RunID, ResumeOptions{MaxUSD: 10})
 	want(t, report, err, OutcomeApproved, "")
