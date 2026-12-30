@@ -48,6 +48,8 @@ type developFlags struct {
 	// Whether the flags of the same names were given.
 	planSet, maxUSDSet, keyEnvSet bool
 	hostChecksSet                 bool
+	// Print JSON, not the readable summary of summary.go.
+	jsonOutput bool
 	// Set while a preview is followed by a question: see approveOrAsk.
 	shown *string
 }
@@ -66,7 +68,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			"up. `cleanup` removes a merged run's local worktrees and branches. Without --approve,\n" +
 			"`start`, `revise`, `publish`, `merge` and `cleanup` first show a preview; they act only after a\n" +
 			"yes in a terminal or with --approve. A run is named by its ID or by its issue, as\n" +
-			"SHORTCUT NUMBER. See docs/develop.md.",
+			"SHORTCUT NUMBER. `start`, `resume`, `show`, `list` and `abandon` print a readable summary;\n" +
+			"scripts should add --json. See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -81,7 +84,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			"Without --approve, print what would be approved and its digest, and then, in a terminal,\n" +
 			"ask. A yes there, or --approve DIGEST, which shows no preview and asks nothing,\n" +
 			"implements exactly that. Without a yes or --approve, nothing is written. TARGET is as for\n" +
-			"`agency resolve`.",
+			"`agency resolve`.\n" +
+			"How the run ended is printed as a readable summary; scripts should add --json.",
 		Example: "  agency develop start example 72\n  agency develop start example 72 --approve DIGEST\n  agency develop start example 72 --plan plan.md",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -100,7 +104,9 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	resume := &cobra.Command{
 		Use:   "resume {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Go on with a run that was interrupted, hit a limit or stopped",
-		Args:  cobra.MinimumNArgs(1),
+		Long: "Go on with a run that was interrupted, hit a limit or stopped.\n" +
+			"How the run ended is printed as a readable summary; scripts should add --json.",
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			f.given(cmd)
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)
@@ -124,7 +130,9 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	abandon := &cobra.Command{
 		Use:   "abandon {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Give up an unfinished run, or an approved run's unfinished revision, for good; nothing is deleted",
-		Args:  cobra.MinimumNArgs(1),
+		Long: "Give up an unfinished run, or an approved run's unfinished revision, for good; nothing is\n" +
+			"deleted. The confirmation is a readable summary; scripts should add --json.",
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)
 			if err != nil || id == "" {
@@ -134,14 +142,19 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return printJSON(stdout, report)
+			if f.jsonOutput {
+				return printJSON(stdout, report)
+			}
+			return writeAbandoned(stdout, id, report)
 		},
 	}
 
 	show := &cobra.Command{
 		Use:   "show {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Print what a run did (read-only)",
-		Args:  cobra.MinimumNArgs(1),
+		Long: "Print what a run did (read-only).\n" +
+			"The output is a readable summary; scripts should add --json.",
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := f.runID(cmd.Context(), args, stdout, stderr)
 			if err != nil || id == "" {
@@ -151,15 +164,24 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return printJSON(stdout, report)
+			if f.jsonOutput {
+				return printJSON(stdout, report)
+			}
+			return writeShown(stdout, report)
 		},
 	}
 
 	list := &cobra.Command{
 		Use:   "list",
 		Short: "List the recorded runs (read-only)",
-		Args:  cobra.NoArgs,
-		RunE:  func(*cobra.Command, []string) error { return f.list(stdout) },
+		Long: "List the recorded runs (read-only).\n" +
+			"The output is a readable summary; scripts should add --json.",
+		Args: cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error { return f.list(stdout) },
+	}
+
+	for _, c := range []*cobra.Command{start, resume, abandon, show, list} {
+		c.Flags().BoolVar(&f.jsonOutput, "json", false, "print JSON, for scripts")
 	}
 
 	group.AddCommand(start, resume, abandon, show, list, f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
@@ -333,7 +355,7 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 
 // ran says how a start or a resume ended.
 func (f *developFlags) ran(stdout, stderr io.Writer, report develop.Report, err error) error {
-	err = printReport(stdout, report, f.runError(err))
+	err = f.printReport(stdout, report, f.runError(err))
 	f.hintResume(stderr, report, err)
 	return err
 }
@@ -405,7 +427,10 @@ func (f *developFlags) list(stdout io.Writer) error {
 		last := r.Sessions[len(r.Sessions)-1]
 		out = append(out, listed{run.ID, r.Plan.Repo, r.Plan.Issue, r.Outcome, r.Reason, last.Path, last.Exists})
 	}
-	return printJSON(stdout, out)
+	if f.jsonOutput {
+		return printJSON(stdout, out)
+	}
+	return writeRuns(stdout, out)
 }
 
 // preview prints what an approval would be of. The plan is prefixed line by
@@ -458,11 +483,14 @@ func preview(w io.Writer, start delivery.Start, shown *string) error {
 
 // printReport prints the report of a run that was named, and returns how it
 // ended.
-func printReport(w io.Writer, report develop.Report, err error) error {
+func (f *developFlags) printReport(w io.Writer, report develop.Report, err error) error {
 	if report.RunID == "" {
 		return err
 	}
-	return errors.Join(err, printJSON(w, report))
+	if f.jsonOutput {
+		return errors.Join(err, printJSON(w, report))
+	}
+	return errors.Join(err, writeFinal(w, report))
 }
 
 // printJSON writes v as JSON. The encoder escapes control characters below

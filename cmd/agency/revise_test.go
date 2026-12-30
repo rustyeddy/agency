@@ -303,7 +303,7 @@ func TestDevelopReviseUnfinishedIsNotSuperseded(t *testing.T) {
 	if out, err := r.revise("--review-comment", "11"); err == nil || !strings.Contains(err.Error(), "did not finish") || out != "" {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if out, err := runCLI(t, "develop", "abandon", r.run.RunID); err != nil || !strings.Contains(out, "abandoned") {
+	if out, err := runCLI(t, "develop", "abandon", r.run.RunID, "--json"); err != nil || !strings.Contains(out, "abandoned") {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if out, err := r.apply("--review-comment", "11"); err != nil {
@@ -417,7 +417,7 @@ func TestDevelopReviseAndPublish(t *testing.T) {
 	if r.remoteBranch() != r.head || len(r.posts()) != 1 {
 		t.Error("the revision was published")
 	}
-	if out, err := runCLI(t, "develop", "show", r.run.RunID); err != nil || decodeReport(t, out).Outcome != "approved" {
+	if out, err := runCLI(t, "develop", "show", r.run.RunID, "--json"); err != nil || decodeReport(t, out).Outcome != "approved" {
 		t.Errorf("show: %v\n%s", err, out)
 	}
 	if out, err := r.revise("--pr-comment", "21"); err == nil || !strings.Contains(err.Error(), "waiting to be published") || out != "" {

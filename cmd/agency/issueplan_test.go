@@ -43,7 +43,7 @@ func (r *devRig) comments(file string, list ...json.RawMessage) {
 // fromIssue is `develop start` without a plan file, with host checks.
 func (r *devRig) fromIssue(args ...string) (string, error) {
 	r.t.Helper()
-	return runCLI(r.t, append([]string{"develop", "start", "tiny", "7", "--host-checks"}, args...)...)
+	return runCLI(r.t, append(append([]string{"develop", "start", "tiny", "7", "--host-checks"}, args...), "--json")...)
 }
 
 // digestIn is the digest that the preview out says to approve.
