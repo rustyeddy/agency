@@ -402,6 +402,9 @@ type delivery struct {
 	// roundWorkflow is the version of the round workflow that drives the run, or
 	// empty for the loop of rounds.
 	roundWorkflow string
+	// moving and checkStarts are recorded for such a run; see runState.
+	moving      string
+	checkStarts int
 }
 
 // validate checks what can be checked before anything is written.
@@ -931,6 +934,9 @@ func (d *delivery) inspect(ctx context.Context, who, head string, nested, ignore
 // whether one failed, which the coder can be told about, or an error that ends
 // the run.
 func (d *delivery) check(ctx context.Context, i int, head string, r *Round) (bool, error) {
+	if d.roundWorkflow != "" {
+		d.checkStarts++
+	}
 	if err := d.save(stepChecks); err != nil {
 		return false, err
 	}
@@ -1022,6 +1028,11 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 	blocked := err == nil && len(blocking(r.Verdict.Findings)) > 0
 	if blocked {
 		d.stages[i] = stageBlocked
+	}
+	// A run of the round workflow takes a recorded verdict as the review's result,
+	// so none is kept of a review that something failed after.
+	if err != nil && d.roundWorkflow != "" && !isFinal(err) {
+		r.Verdict = nil
 	}
 	if err := d.saveResult(err); err != nil {
 		return false, err

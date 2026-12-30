@@ -66,6 +66,11 @@ type runState struct {
 	// RoundWorkflow is the version of the round workflow that drives the run.
 	// Runs recorded before it have none, and are resumed by the loop of rounds.
 	RoundWorkflow string `json:"round_workflow,omitempty"`
+	// Moving is, for such a run, the commit that the branch was about to be moved
+	// to, until the round records it.
+	Moving string `json:"moving,omitempty"`
+	// CheckStarts counts, for such a run, how often the checks were started.
+	CheckStarts int `json:"check_starts,omitempty"`
 }
 
 // The stored types below have the fields of the types they are named for, so
@@ -273,6 +278,9 @@ func (s *runState) validate() error {
 	if s.RoundWorkflow != "" && s.RoundWorkflow != rounds.Version {
 		return fmt.Errorf("round workflow %q is not supported (this build supports %s)", s.RoundWorkflow, rounds.Version)
 	}
+	if s.Moving != "" && !fullSHA.MatchString(s.Moving) || s.CheckStarts < 0 {
+		return errors.New("the commit being made or the count of check runs is unusable")
+	}
 	switch s.Outcome {
 	case "", OutcomeApproved, OutcomeBlocked, OutcomeLimit, OutcomeInterrupted, OutcomeStopped, OutcomeFailed, OutcomeAbandoned:
 	default:
@@ -460,6 +468,8 @@ func (d *delivery) state(step string) runState {
 		Outcome:  d.report.Outcome, Reason: d.report.Reason,
 
 		RoundWorkflow: d.roundWorkflow,
+		Moving:        d.moving,
+		CheckStarts:   d.checkStarts,
 	}
 	for _, c := range o.Checks {
 		s.Checks = append(s.Checks, storedCheck(c))
@@ -504,7 +514,7 @@ func (s runState) restore() *delivery {
 		},
 	}
 	d.report.PlanDigest = d.plan.Digest()
-	d.roundWorkflow = s.RoundWorkflow
+	d.roundWorkflow, d.moving, d.checkStarts = s.RoundWorkflow, s.Moving, s.CheckStarts
 	for _, c := range s.Checks {
 		d.opts.Checks = append(d.opts.Checks, Check(c))
 	}

@@ -652,6 +652,12 @@ func (t *tree) prepare(ctx context.Context, prev string, ignored map[string]bool
 // filter, fsmonitor, signing or editor of the repository runs: the commit is
 // made by plumbing commands. The SHA is empty unless the branch was moved to it.
 func (t *tree) commitTree(ctx context.Context, prev, next, message string) (string, error) {
+	return t.commitMoving(ctx, prev, next, message, nil)
+}
+
+// commitMoving is commitTree. moving, if not nil, is told the commit before the
+// branch is moved to it, and keeps it where it is if it fails.
+func (t *tree) commitMoving(ctx context.Context, prev, next, message string, moving func(string) error) (string, error) {
 	var who [][2]string
 	for _, role := range []string{"user", "author", "committer"} {
 		who = append(who, [2]string{role + ".name", t.author.Name}, [2]string{role + ".email", t.author.Email})
@@ -662,6 +668,11 @@ func (t *tree) commitTree(ctx context.Context, prev, next, message string) (stri
 		return "", err
 	}
 	sha := strings.TrimSpace(out)
+	if moving != nil {
+		if err := moving(sha); err != nil {
+			return "", err
+		}
+	}
 	// The old value makes this fail if the branch moved in the meantime.
 	if _, err := t.git(ctx, who, listLimit, "update-ref", "refs/heads/"+t.wt.Branch, sha, prev); err != nil {
 		return "", errors.Join(err, t.onBranch(ctx, prev)) // Say so if it moved.

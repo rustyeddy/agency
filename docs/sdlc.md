@@ -526,13 +526,20 @@ in this module only.
 - **Guards:** a failed check or blocking finding starts the next round, with that
   check or those findings as feedback, until the fix limit, then `blocked`.
   `approved` needs every pinned check to have passed on the candidate and an
-  approving verdict on the same commit. A coder that changed nothing after a
-  failed check has the previous candidate validated again, once in a run. Any
-  other failure is `halted`, which the next session takes up.
+  approving verdict on the same commit, each check with exit code 0. A coder that
+  changed nothing after a failed check has the previous candidate validated
+  again, once in a run. Any other failure is `halted`, which the next session
+  takes up. `approved` and `blocked` take up no session.
+- **Before any step:** `Settle` and `Run` compare the pins with the saved ones,
+  and dispatch nothing if they differ. The host of `develop` verifies the run,
+  approval and checkout before it calls `Settle`.
 - **Sessions:** a code or validate step of an earlier session that was not
-  dispatched by it does nothing. A commit is bound to its own worktree.
-- **Reconcile:** see the [table of `resume`](develop.md#runs). `Settle` does only
-  this.
+  dispatched by it does nothing. A commit of an earlier session that was not
+  dispatched is made by `Settle`, in that session's worktree, which must be of a
+  recorded session and of the verified repository, and hold exactly what was
+  staged. A commit step that comes to no commit stays unfinished.
+- **Reconcile:** see the [table of `resume`](develop.md#runs). It writes nothing.
+  `Settle` reconciles and finishes what was saved.
 
 `revise`, publication, merge and cleanup do not use it.
 

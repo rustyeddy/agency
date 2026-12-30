@@ -337,36 +337,161 @@ func TestRoundsAmbiguousEditsStop(t *testing.T) {
 	r.refused(first.RunID, "commit of round 1 is uncertain")
 }
 
-// A review that was cut off changed nothing: a new validation is made, and the
-// lost call stays counted.
+// A review that was cut off may have been paid for: it is not made again.
 func TestRoundsKilledDuringReview(t *testing.T) {
 	r := newRoundRig(t)
 	approving := r.reviewer
+	reviews := 0
 	r.reviewer = develop.FakeReviewer{Func: func(context.Context, develop.ReviewInput) (develop.ReviewResult, error) {
+		reviews++
 		panic(killed{})
 	}}
-	opts := r.options()
-	opts.MaxCalls = 2
-	id := r.dies(opts)
+	id := r.dies(r.options())
 	r.reviewer = approving
-	if _, err := r.resumeRun(id, 0); err == nil || !strings.Contains(err.Error(), "raise MaxCalls") {
-		t.Fatal(err)
-	}
-	got, err := r.resumeRun(id, 3)
-	if err != nil || got.Outcome != develop.OutcomeApproved || r.calls != 1 || len(got.Calls) != 3 || r.checkRuns() != 2 {
-		t.Fatalf("%s, %d coder calls, %d calls: %v", got.Outcome, r.calls, len(got.Calls), err)
+	r.refused(id, "validation of round 1 is uncertain")
+	if reviews != 1 || r.reviews != 0 || r.checkRuns() != 1 {
+		t.Errorf("%d reviews, then %d, %d check runs", reviews, r.reviews, r.checkRuns())
 	}
 }
 
-// The final record is lost: the approval must be made again in the new session.
-func TestRoundsKilledBeforeTheApprovalIsRecorded(t *testing.T) {
+// Checks that were cut off may have had effects: they are not run again.
+func TestRoundsKilledDuringChecks(t *testing.T) {
 	r := newRoundRig(t)
 	opts := r.options()
-	opts.Journal = &dying{Journal: r.j, mark: `"outcome":"approved"`}
+	opts.Journal = &dying{Journal: r.j, mark: `"exit_code":0`}
 	id := r.dies(opts)
-	r.approves(id)
-	if r.calls != 1 || r.checkRuns() != 2 || r.reviews != 2 {
-		t.Errorf("%d coder calls, %d check runs, %d reviews", r.calls, r.checkRuns(), r.reviews)
+	r.refused(id, "validation of round 1 is uncertain")
+	if r.checkRuns() != 1 || r.reviews != 0 {
+		t.Errorf("%d check runs, %d reviews", r.checkRuns(), r.reviews)
+	}
+}
+
+// The approval is in the run's record and only the workflow's result is lost, or
+// only the final record: either way it stands, and nothing is repeated.
+func TestRoundsKilledAfterTheApproval(t *testing.T) {
+	for name, lose := range map[string]func(roundRig, *develop.DeliverOptions){
+		"before the workflow has it": func(r roundRig, o *develop.DeliverOptions) {
+			o.Validate = func(ctx context.Context, v develop.Validation) (develop.ValidationState, error) {
+				if state, err := r.validate(ctx, v); err != nil {
+					return state, err
+				}
+				panic(killed{})
+			}
+		},
+		"before the outcome is recorded": func(r roundRig, o *develop.DeliverOptions) {
+			o.Journal = &dying{Journal: r.j, mark: `"outcome":"approved"`}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRoundRig(t)
+			opts := r.options()
+			lose(r, &opts)
+			id := r.dies(opts)
+			r.approves(id)
+			if r.calls != 1 || r.checkRuns() != 1 || r.reviews != 1 {
+				t.Errorf("%d coder calls, %d check runs, %d reviews", r.calls, r.checkRuns(), r.reviews)
+			}
+		})
+	}
+}
+
+// The workflow has the rounds as blocked and the run's record has no outcome.
+func TestRoundsKilledBeforeBlockedIsRecorded(t *testing.T) {
+	r := newRoundRig(t)
+	n := 0
+	r.coder = develop.FakeCoder{Func: func(_ context.Context, dir string, _ develop.Task) (develop.Result, error) {
+		n++
+		return develop.Result{Billing: llm.BillingPlan}, os.WriteFile(filepath.Join(dir, "summary.txt"), []byte(strings.Repeat("x", n)), 0o644)
+	}}
+	opts := r.options()
+	opts.Checks = []develop.Check{{Argv: []string{"false"}}}
+	opts.Journal = &dying{Journal: r.j, mark: `"outcome":"blocked"`}
+	id := r.dies(opts)
+	got, err := r.resumeRun(id, 0)
+	if err == nil || got.Outcome != develop.OutcomeBlocked || n != 3 || len(got.Rounds) != 3 {
+		t.Fatalf("%s, %d calls: %v", got.Outcome, n, err)
+	}
+}
+
+// A branch put back at the parent after the commit does not pass for one that
+// was never moved.
+func TestRoundsBranchMovedBackStops(t *testing.T) {
+	r := newRoundRig(t)
+	opts := r.options()
+	opts.Journal = &dying{Journal: r.j, mark: `"stage":"committed"`}
+	id := r.dies(opts)
+	r.git("update-ref", "refs/heads/"+r.plan.Branch(), r.plan.Base)
+	r.refused(id, "commit of round 1 is uncertain")
+}
+
+// Recovery changes nothing in Git for a run that does not verify.
+func TestRoundsRecoveryVerifiesFirst(t *testing.T) {
+	r := newRoundRig(t)
+	first := r.interruptedCommit()
+	blocker := filepath.Join(filepath.Dir(r.path), "resumed")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.resumeRun(first.RunID, 0); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatal(err)
+	}
+	if got := r.git("rev-parse", r.plan.Branch()); got != r.plan.Base {
+		t.Fatal("committed", got)
+	}
+}
+
+// What was spent is carried over, and a paid call is made only if it is allowed
+// again.
+func TestRoundsSpendAcrossResume(t *testing.T) {
+	r := newRoundRig(t)
+	cost := func(c float64) *float64 { return &c }
+	r.reviewer = develop.FakeReviewer{Result: develop.ReviewResult{Billing: llm.BillingPlan}, Err: llm.ErrQuota}
+	paid := 0
+	paidReviewer := func(fail error) develop.PaidReviewer {
+		return develop.FakePaidReviewer{Price: develop.Quote{Expected: 0.01, Least: 0.01},
+			Func: func(_ context.Context, in develop.ReviewInput, _ develop.Room) (develop.ReviewResult, error) {
+				paid++
+				return develop.ReviewResult{CostUSD: cost(0.25),
+					Answer: `{"verdict":"APPROVE","commit":"` + in.Commit + `","findings":[]}`}, fail
+			}}
+	}
+	opts := r.options()
+	opts.MaxUSD = 1
+	opts.PaidReviewer = paidReviewer(errors.New("lost"))
+	first, err := r.deliver(context.Background(), opts)
+	if err == nil || first.Outcome != develop.OutcomeStopped || paid != 1 {
+		t.Fatalf("%s, %d paid calls: %v", first.Outcome, paid, err)
+	}
+	resume := func(dir string, p develop.PaidReviewer) (develop.Report, error) {
+		return develop.Resume(context.Background(), r.checkout, first.RunID, r.coder, r.reviewer, develop.ResumeOptions{
+			Dir: filepath.Join(filepath.Dir(r.path), dir), Journal: r.j, Validate: r.validate,
+			Rounds: roundRunner{r.journalDir}, PaidReviewer: p,
+		})
+	}
+	// Without the paid route given again, the quota ends the session.
+	got, err := resume("second", nil)
+	if err == nil || got.Outcome != develop.OutcomeLimit || paid != 1 {
+		t.Fatalf("%s, %d paid calls: %v", got.Outcome, paid, err)
+	}
+	got, err = resume("third", paidReviewer(nil))
+	if err != nil || got.Outcome != develop.OutcomeApproved || paid != 2 || r.calls != 1 ||
+		got.MeteredUSD == nil || *got.MeteredUSD != 0.5 || len(got.Calls) != 6 {
+		t.Fatalf("%s, %d paid calls, %d calls: %v", got.Outcome, paid, len(got.Calls), err)
+	}
+}
+
+// A call of unknown cost keeps a run with a dollar cap from being resumed.
+func TestRoundsUnknownCostIsNotResumed(t *testing.T) {
+	r := newRoundRig(t)
+	r.coder = develop.FakeCoder{Result: develop.Result{Billing: "unconfirmed"}, Err: errors.New("lost")}
+	opts := r.options()
+	opts.MaxUSD = 1
+	first, err := r.deliver(context.Background(), opts)
+	if err == nil || first.Outcome != develop.OutcomeStopped {
+		t.Fatalf("%s: %v", first.Outcome, err)
+	}
+	if _, err := r.resumeRun(first.RunID, 0); err == nil || !strings.Contains(err.Error(), "unknown cost") {
+		t.Fatal(err)
 	}
 }
 

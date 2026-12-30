@@ -37,12 +37,12 @@ func (r roundRunner) open(repoName, runID string, host rounds.Host) (*sdlc.Round
 
 // Recover finishes what an earlier session left unfinished. It makes nothing if
 // the run has no saved rounds.
-func (r roundRunner) Recover(ctx context.Context, repoName, runID string, host rounds.Host) (pos rounds.Position, err error) {
-	pos, err = sdlc.PeekRounds(filepath.Join(r.journalDir, roundStore), roundName(repoName, runID))
+func (r roundRunner) Recover(ctx context.Context, p rounds.Pins, host rounds.Host) (pos rounds.Position, err error) {
+	pos, err = sdlc.PeekRounds(filepath.Join(r.journalDir, roundStore), roundName(p.Repo, p.RunID))
 	if err != nil || !pos.Found {
 		return pos, err
 	}
-	w, err := r.open(repoName, runID, host)
+	w, err := r.open(p.Repo, p.RunID, host)
 	if err != nil {
 		return pos, err
 	}
@@ -52,11 +52,11 @@ func (r roundRunner) Recover(ctx context.Context, repoName, runID string, host r
 			err = cerr
 		}
 	}()
-	return w.Settle(ctx)
+	return w.Settle(ctx, p)
 }
 
 // Run has the rounds of p go on in the session s.
-func (r roundRunner) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls int, host rounds.Host) (pos rounds.Position, err error) {
+func (r roundRunner) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls, checks int, host rounds.Host) (pos rounds.Position, err error) {
 	w, err := r.open(p.Repo, p.RunID, host)
 	if err != nil {
 		return pos, err
@@ -66,5 +66,5 @@ func (r roundRunner) Run(ctx context.Context, p rounds.Pins, s rounds.Session, c
 			err = cerr
 		}
 	}()
-	return w.Run(ctx, p, s, calls)
+	return w.Run(ctx, p, s, calls, checks)
 }

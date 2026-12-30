@@ -399,9 +399,10 @@ that was created and later removed is not made again.
 
 **Validations.** Before the checks and review of a committed candidate, `start`
 and `resume` save its SHA and the check commands in `journal/sdlc-validate/`. A
-resumed round runs fresh checks and review under a new instance, without calling
-the coder again for that commit. An unfinished action is left as it is and never
-replayed. The delivery journal remains the only record of calls and cost.
+resumed round that is validated again runs fresh checks and review under a new
+instance, without calling the coder again for that commit; for a run with the
+round workflow, only where the table below allows it. An unfinished action is
+left as it is and never replayed. The delivery journal remains the only record of calls and cost.
 
 **Rounds.** A new run is driven by the durable round workflow, kept in
 `journal/sdlc-round/`: coding, committing, validating the candidate and the fix
@@ -410,25 +411,31 @@ records that it uses the workflow before its first effect, and `resume` follows
 that record. A run started before the workflow keeps the behavior it had,
 including making a cut-off model call again.
 
-For a run with the workflow, a step that ended with an error (Ctrl-C, a limit or
-a quota included) has a saved result, and `resume` does it again as described
-above. If the process died, or the result could not be saved, `resume` first
-looks at what became of the step:
+For a run with the workflow, a coding step or a validation that ended with an
+error (Ctrl-C, a limit or a quota included) has a saved result, and `resume` does
+it again as described above. A commit that ended with an error before it was made
+stays unfinished, as does any step whose process died or whose result could not
+be saved. `resume` first verifies the run, the approval, the checkout and the
+recorded commits, and then looks at what became of an unfinished step:
 
 | Unfinished step | What `resume` does |
 | --- | --- |
 | Coding, no model call recorded | Does it, in the new worktree. |
 | Coding, a model call recorded | Refuses: the call is not made again. |
 | Commit, and it is the intended one | Takes it up, without coding or committing again. |
-| Commit not made, the old worktree holds exactly what was staged | Makes it, in the old worktree, then goes on. |
-| Commit, anything else (the branch moved, the files changed) | Refuses. |
-| Checks or review | Keeps a recorded failure; else validates the commit again. Calls already made stay counted. |
+| Commit, the branch never about to be moved, the old worktree and index exactly as staged | Makes it, in the old worktree, then goes on. |
+| Commit, anything else (the branch moved, or was moved back; the files or index changed) | Refuses. |
+| Checks or review, a failure, blocking finding or approval recorded | Takes the recorded result. |
+| Checks or review, neither checks nor a model call started | Validates the commit. |
+| Checks or review, anything else | Refuses: neither is run again. |
 
 The intended commit is known by its only parent, tree, message and author, saved
-before it was made. A branch that merely advanced is not enough. A refused
-`resume` names the step, the worktree and the branch, and changes nothing: look
-at them, and `abandon` the run to give it up. `resume` is also refused while
-another process is working on the run's rounds.
+before it was made, and its SHA is recorded before the branch is moved to it. A
+branch that merely advanced is not enough. Looking changes nothing, the index
+included. A refused `resume` names the step, the worktree and the branch: look at
+them, and `abandon` the run to give it up. An approval that was recorded stands:
+a `resume` that finds one makes no model call and runs no check. `resume` is also
+refused while another process is working on the run's rounds.
 
 ## Revise a published run
 

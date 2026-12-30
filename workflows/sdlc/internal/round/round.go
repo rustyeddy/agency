@@ -36,30 +36,34 @@ var kinds = map[string]string{actionCode: rounds.StepCode, actionCommit: rounds.
 
 // session is the data of eventSession: a host takes up the run.
 type session struct {
-	Pins    rounds.Pins    `json:"pins"`
-	Session rounds.Session `json:"session"`
-	Calls   int            `json:"calls"`
+	Pins      rounds.Pins    `json:"pins"`
+	Session   rounds.Session `json:"session"`
+	Calls     int            `json:"calls"`
+	CheckRuns int            `json:"check_runs,omitempty"`
 }
 
 // data is what is saved of the current round.
 type data struct {
-	Pins     rounds.Pins             `json:"pins"`
-	Session  rounds.Session          `json:"session"`
-	Round    int                     `json:"round"`
-	Parent   string                  `json:"parent"`
-	Commit   string                  `json:"candidate"`
-	Calls    int                     `json:"calls"`
-	Feedback *rounds.Feedback        `json:"feedback,omitempty"`
-	Previous []reviewverdict.Finding `json:"previous,omitempty"`
-	Intent   *rounds.Intent          `json:"intent,omitempty"`
-	Rerun    bool                    `json:"rerun,omitempty"` // Of the candidate's checks.
+	Pins    rounds.Pins    `json:"pins"`
+	Session rounds.Session `json:"session"`
+	Round   int            `json:"round"`
+	Parent  string         `json:"parent"`
+	// Prior is the parent of the round before.
+	Prior     string                  `json:"prior,omitempty"`
+	Commit    string                  `json:"candidate"`
+	Calls     int                     `json:"calls"`
+	CheckRuns int                     `json:"check_runs,omitempty"`
+	Feedback  *rounds.Feedback        `json:"feedback,omitempty"`
+	Previous  []reviewverdict.Finding `json:"previous,omitempty"`
+	Intent    *rounds.Intent          `json:"intent,omitempty"`
+	Rerun     bool                    `json:"rerun,omitempty"` // Of the candidate's checks.
 	// RerunUsed is set once checks were run again: that is done once in a run.
 	RerunUsed   bool `json:"rerun_used,omitempty"`
 	CheckFailed bool `json:"check_failed,omitempty"` // The round before ended so.
 }
 
 func (d data) step() rounds.Step {
-	return rounds.Step{Pins: d.Pins, Session: d.Session, Round: d.Round, Parent: d.Parent, Calls: d.Calls,
+	return rounds.Step{Pins: d.Pins, Session: d.Session, Round: d.Round, Parent: d.Parent, Calls: d.Calls, CheckRuns: d.CheckRuns,
 		Feedback: d.Feedback, Previous: d.Previous, Intent: d.Intent, Commit: d.Commit, Rerun: d.Rerun}
 }
 
@@ -92,6 +96,10 @@ func (a adapter) Execute(ctx context.Context, scheduled engine.ScheduledAction) 
 		r, err := a.host.Commit(ctx, step)
 		if err != nil {
 			return durable.Completion{}, err
+		}
+		// Without a commit nothing is known: the intent is kept, to be reconciled.
+		if r.Commit == "" {
+			return durable.Completion{}, errors.New("the commit step came to no commit")
 		}
 		return completion(eventCommitted, r)
 	case actionValidate:
@@ -186,7 +194,9 @@ func validated(d data, e engine.Event) (rounds.Validated, int) {
 		return r, toHalt
 	}
 	for i, c := range r.Checks {
-		if c.Commit != d.Commit || !slices.Equal(c.Argv, d.Pins.Checks[i]) || c.Error != "" && i != len(r.Checks)-1 {
+		// A check without an error passed only with exit code 0.
+		if c.Commit != d.Commit || !slices.Equal(c.Argv, d.Pins.Checks[i]) || c.Error != "" && i != len(r.Checks)-1 ||
+			c.Error == "" && c.ExitCode != 0 {
 			return r, toHalt
 		}
 	}
@@ -223,7 +233,7 @@ func next(d *data, r rounds.Validated) {
 		}
 		d.Previous = r.Verdict.Findings
 	}
-	d.Round, d.Parent, d.Commit, d.Rerun, d.Intent = d.Round+1, d.Commit, "", false, nil
+	d.Round, d.Prior, d.Parent, d.Commit, d.Rerun, d.Intent = d.Round+1, d.Parent, d.Commit, "", false, nil
 }
 
 func definition() (*engine.Definition[data], error) {
@@ -242,7 +252,7 @@ func definition() (*engine.Definition[data], error) {
 	}
 	take := func(d *data, e engine.Event) (session, error) {
 		s, err := result.Decode[session](e)
-		d.Session, d.Calls = s.Session, s.Calls
+		d.Session, d.Calls, d.CheckRuns = s.Session, s.Calls, s.CheckRuns
 		return s, err
 	}
 	// again takes up the step that did not finish.
@@ -267,10 +277,10 @@ func definition() (*engine.Definition[data], error) {
 		r, err := result.Decode[rounds.Committed](e)
 		return r, err == nil && r.Round == d.Round
 	}
-	isCommitted := func(made, failed bool) engine.Guard[data] {
+	isCommitted := func(failed bool) engine.Guard[data] {
 		return func(d data, e engine.Event) bool {
 			r, ok := committed(d, e)
-			return ok && (r.Commit != "") == made && (!made || r.Failed == failed)
+			return ok && r.Commit != "" && r.Failed == failed
 		}
 	}
 	keepCommit := func(d *data, e engine.Event) {
@@ -284,7 +294,7 @@ func definition() (*engine.Definition[data], error) {
 			d.Calls = r.Calls
 		case eventValidated:
 			r, _ := validated(*d, e)
-			d.Calls = r.Calls
+			d.Calls, d.CheckRuns = r.Calls, r.CheckRuns
 		case eventCommitted:
 			keepCommit(d, e)
 		}
@@ -301,8 +311,6 @@ func definition() (*engine.Definition[data], error) {
 		}},
 		{From: rounds.Halted, Event: eventSession, Guard: has(false), To: rounds.Coding, Callback: again(actionCode)},
 		{From: rounds.Halted, Event: eventSession, Guard: has(true), To: rounds.Validating, Callback: again(actionValidate)},
-		// An approval counts only in the session that validated.
-		{From: rounds.Approved, Event: eventSession, To: rounds.Validating, Callback: again(actionValidate)},
 
 		{From: rounds.Coding, Event: eventCoded, Guard: isCoded(toCommit), To: rounds.Committing, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
 			r, _ := coded(*d, e)
@@ -313,22 +321,21 @@ func definition() (*engine.Definition[data], error) {
 		// before it is validated again.
 		{From: rounds.Coding, Event: eventCoded, Guard: isCoded(toRerun), To: rounds.Validating, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
 			r, _ := coded(*d, e)
-			d.Calls, d.Round, d.Commit, d.Rerun, d.RerunUsed = r.Calls, d.Round-1, d.Parent, true, true
+			d.Calls, d.Round, d.Commit, d.Parent, d.Rerun, d.RerunUsed = r.Calls, d.Round-1, d.Parent, d.Prior, true, true
 			return schedule(actionValidate, *d)
 		}},
 		{From: rounds.Coding, Event: eventCoded, Guard: isCoded(toHalt), To: rounds.Halted, Callback: halt},
 
-		{From: rounds.Committing, Event: eventCommitted, Guard: isCommitted(true, false), To: rounds.Validating, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
+		{From: rounds.Committing, Event: eventCommitted, Guard: isCommitted(false), To: rounds.Validating, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
 			keepCommit(d, e)
 			return schedule(actionValidate, *d)
 		}},
-		{From: rounds.Committing, Event: eventCommitted, Guard: isCommitted(true, true), To: rounds.Halted, Callback: halt},
-		{From: rounds.Committing, Event: eventCommitted, Guard: isCommitted(false, false), To: rounds.Halted, Callback: halt},
+		{From: rounds.Committing, Event: eventCommitted, Guard: isCommitted(true), To: rounds.Halted, Callback: halt},
 
 		{From: rounds.Validating, Event: eventValidated, Guard: isValidated(toApprove), To: rounds.Approved, Callback: halt},
 		{From: rounds.Validating, Event: eventValidated, Guard: isValidated(toFix), To: rounds.Coding, Callback: func(d *data, e engine.Event) ([]engine.Action, error) {
 			r, _ := validated(*d, e)
-			d.Calls = r.Calls
+			d.Calls, d.CheckRuns = r.Calls, r.CheckRuns
 			next(d, r)
 			return schedule(actionCode, *d)
 		}},
@@ -392,32 +399,60 @@ func Open(cfg Config) (*Workflow, error) {
 }
 
 // Settle finishes what was saved: a started step is first reconciled, and no
-// session is taken up.
-func (w *Workflow) Settle(ctx context.Context) (rounds.Position, error) {
+// session is taken up. Nothing is dispatched unless what is saved is pinned to
+// p.
+func (w *Workflow) Settle(ctx context.Context, p rounds.Pins) (rounds.Position, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := w.pinned(p); err != nil {
+		return w.position(), err
+	}
 	err := w.drain(ctx)
 	return w.position(), err
 }
 
+// pinned fails if what is saved, processed or not, is pinned to other than p.
+func (w *Workflow) pinned(p rounds.Pins) error {
+	status := w.runner.Status()
+	saved := status.Data.Pins
+	for _, e := range status.Events {
+		if saved.RunID != "" || e.Type != eventSession {
+			continue
+		}
+		s, err := result.Decode[session](e)
+		if err != nil {
+			return err
+		}
+		saved = s.Pins
+	}
+	if saved.RunID != "" && !reflect.DeepEqual(saved, p) {
+		return errors.New("sdlc: the saved rounds are not those of this run, so they are not taken up")
+	}
+	return nil
+}
+
 // Run finishes what was saved and then has the rounds go on in the session s,
-// with calls model calls recorded so far, until they are approved, blocked or
-// halted. What is saved is taken up only if it is pinned to p. An error means
-// that the outcome of a step is not known.
-func (w *Workflow) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls int) (rounds.Position, error) {
+// with calls model calls and checks runs of the checks recorded so far, until
+// they are approved, blocked or halted. What is saved is taken up only if it is
+// pinned to p. Rounds that are approved or blocked stay so: no session is taken
+// up. An error means that the outcome of a step is not known.
+func (w *Workflow) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls, checks int) (rounds.Position, error) {
 	if p.RunID == "" || p.Repo == "" || p.PlanDigest == "" || p.Base == "" || len(p.Checks) == 0 || p.MaxFixes < 0 ||
 		len(s.Path) == 0 || s.Branch == "" || s.Token == "" {
 		return rounds.Position{}, errors.New("sdlc: the rounds are not pinned: a field is empty")
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := w.pinned(p); err != nil {
+		return w.position(), err
+	}
 	if err := w.drain(ctx); err != nil {
 		return w.position(), err
 	}
-	if saved := w.runner.Status().Data.Pins; saved.RunID != "" && !reflect.DeepEqual(saved, p) {
-		return w.position(), errors.New("sdlc: the saved rounds are not those of this run, so they are not taken up")
+	if state := w.runner.Status().State; state == rounds.Approved || state == rounds.Blocked {
+		return w.position(), nil
 	}
-	encoded, err := json.Marshal(session{Pins: p, Session: s, Calls: calls})
+	encoded, err := json.Marshal(session{Pins: p, Session: s, Calls: calls, CheckRuns: checks})
 	if err != nil {
 		return w.position(), err
 	}

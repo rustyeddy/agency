@@ -76,11 +76,13 @@ type ResumeOptions struct {
 // the run is being checked), or the plan, approval, origin, commits or opts.Dir
 // do not pass. Otherwise it is as Deliver.
 //
-// A run that records the round workflow is different in this: its unfinished
-// step is reconciled first. A commit that is proven to be the intended one is
-// taken up. A model call of the coder that has no saved result is not made again,
-// and neither is a commit of which nothing proves what became: Resume is then
-// refused and the worktree left. While another process works on the rounds,
+// A run that records the round workflow is different in this: once the run and
+// checkout are verified, its unfinished step is reconciled. A commit that is
+// proven to be the intended one is taken up, and one proven never to have been
+// made is made, in the old worktree. No model call or run of the checks that was
+// started and has no recorded result is repeated, and neither is a commit of
+// which nothing proves what became: Resume is then refused and the worktree
+// left. A recorded approval stands. While another process works on the rounds,
 // Resume is refused too.
 //
 // Resuming a run whose first process is still alive is safe for the result:
@@ -145,37 +147,50 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 			return nil, err
 		}
 	}
-	if d.roundWorkflow != "" {
-		if err := d.recoverRounds(ctx, runID); err != nil {
-			return nil, err
-		}
-	}
-	head, commits := d.plan.Base, []string{}
-	for i, r := range d.report.Rounds {
-		if d.stages[i] != stageOpen {
-			head = r.Commit
-			commits = append(commits, r.Commit)
-		}
-	}
 	branch := sessionBranch(d.plan, len(d.sessions)+1)
-	root, err := precheck(ctx, checkout, d.plan, d.approval, head, branch, opts.Dir)
+	// verify checks the checkout, the approval and the recorded commits, and
+	// returns the commit to go on from and the checkout's root.
+	verify := func() (string, string, error) {
+		head, commits := d.plan.Base, []string{}
+		for i, r := range d.report.Rounds {
+			if d.stages[i] != stageOpen {
+				head = r.Commit
+				commits = append(commits, r.Commit)
+			}
+		}
+		root, err := precheck(ctx, checkout, d.plan, d.approval, head, branch, opts.Dir)
+		if err != nil {
+			return "", "", err
+		}
+		prev := d.plan.Base
+		for _, sha := range commits {
+			if err := onlyParent(ctx, root, sha, prev); err != nil {
+				return "", "", fmt.Errorf("the recorded commits are not the run's chain: %w", err)
+			}
+			prev = sha
+		}
+		return head, root, ctx.Err()
+	}
+	head, root, err := verify()
 	if err != nil {
 		return nil, err
 	}
-	prev := d.plan.Base
-	for _, sha := range commits {
-		if err := onlyParent(ctx, root, sha, prev); err != nil {
-			return nil, fmt.Errorf("the recorded commits are not the run's chain: %w", err)
-		}
-		prev = sha
-	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	token := random(16)
-	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
 	d.log = runLog{journal: opts.Journal, id: runID, writer: token, created: rec.CreatedAt, revision: rec.Revision, last: rec.RevisionID}
+	// Only now, verified, may recovery change Git. It records a commit that it
+	// makes.
+	if d.roundWorkflow != "" {
+		d.root = root
+		if err := d.recoverRounds(ctx); err != nil {
+			return nil, err
+		}
+		// It may have taken up a commit.
+		if head, _, err = verify(); err != nil {
+			return nil, err
+		}
+	}
+	d.sessions = append(d.sessions, storedSession{Path: opts.Dir, Branch: branch, Start: head, Token: token})
 	d.report.RunID = runID
 	return d, nil
 }

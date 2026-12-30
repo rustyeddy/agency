@@ -89,12 +89,14 @@ type Step struct {
 	Session Session `json:"session"`
 	Round   int     `json:"round"`
 	Parent  string  `json:"parent"` // Of the round's commit.
-	// Calls is how many model calls were recorded when the step was scheduled.
-	Calls    int                     `json:"calls"`
-	Feedback *Feedback               `json:"feedback,omitempty"`
-	Previous []reviewverdict.Finding `json:"previous,omitempty"`
-	Intent   *Intent                 `json:"intent,omitempty"`    // Of a commit.
-	Commit   string                  `json:"candidate,omitempty"` // To be validated.
+	// Calls is how many model calls were recorded when the step was scheduled,
+	// and CheckRuns how many runs of the checks.
+	Calls     int                     `json:"calls"`
+	CheckRuns int                     `json:"check_runs,omitempty"`
+	Feedback  *Feedback               `json:"feedback,omitempty"`
+	Previous  []reviewverdict.Finding `json:"previous,omitempty"`
+	Intent    *Intent                 `json:"intent,omitempty"`    // Of a commit.
+	Commit    string                  `json:"candidate,omitempty"` // To be validated.
 	// Rerun is set if the checks of Commit are run again, for a coder of the
 	// next round that changed nothing.
 	Rerun bool `json:"rerun,omitempty"`
@@ -114,7 +116,7 @@ type Coded struct {
 // Committed is what came of a commit step.
 type Committed struct {
 	Round  int    `json:"round"`
-	Commit string `json:"commit"` // Empty if there is none.
+	Commit string `json:"commit"`
 	// Failed is set if Commit was made and something after it failed.
 	Failed bool `json:"failed,omitempty"`
 }
@@ -127,6 +129,8 @@ type Validated struct {
 	Checks  []CheckRun             `json:"checks,omitempty"`
 	Verdict *reviewverdict.Verdict `json:"verdict,omitempty"`
 	Calls   int                    `json:"calls"`
+	// CheckRuns is how many runs of the checks are recorded.
+	CheckRuns int `json:"check_runs,omitempty"`
 }
 
 // Position is where the rounds of a run stand.
@@ -142,8 +146,9 @@ type Position struct {
 }
 
 // Host does the work of the steps. An error of Code, Commit or Validate means
-// that the outcome is unknown. A Reconcile method writes nothing, and a nil
-// result of it means that what became of the step cannot be established.
+// that the outcome is unknown, and a Committed without a commit is taken as one.
+// A Reconcile method writes nothing, the Git state of the worktree included, and
+// a nil result of it means that what became of the step cannot be established.
 type Host interface {
 	Code(context.Context, Step) (Coded, error)
 	ReconcileCode(context.Context, Step) (*Coded, error)
