@@ -33,7 +33,7 @@ func escaped(s string) string {
 
 // escapedLines are the lines of s, each escaped; tabs become spaces.
 func escapedLines(s string) []string {
-	lines := strings.Split(strings.ReplaceAll(strings.TrimSuffix(s, "\n"), "\t", "    "), "\n")
+	lines := strings.Split(strings.ReplaceAll(s, "\t", "    "), "\n")
 	for i, line := range lines {
 		lines[i] = escaped(line)
 	}

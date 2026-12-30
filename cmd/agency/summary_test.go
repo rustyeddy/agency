@@ -143,6 +143,23 @@ func TestDevelopSummaryEscapes(t *testing.T) {
 	}
 }
 
+func TestSummaryKeepsTrailingEmptyLines(t *testing.T) {
+	var b strings.Builder
+	writeReason(&b, "one\n")
+	if want := "Reason:\n  one\n  \n"; b.String() != want {
+		t.Errorf("%q, want %q", b.String(), want)
+	}
+
+	b.Reset()
+	writeRound(&b, "", develop.Round{Verdict: &develop.Verdict{
+		Verdict:  "BLOCKED",
+		Findings: []develop.Finding{{Blocking: true, Problem: "two\n"}},
+	}})
+	if want := "Checks:  not run\nReview:  1 blocking finding\n  two\n    \n"; b.String() != want {
+		t.Errorf("%q, want %q", b.String(), want)
+	}
+}
+
 func TestDevelopSummaryOfNoRuns(t *testing.T) {
 	newDevRig(t)
 	if out, err := text(t, "list"); err != nil || out != "No runs.\n" {
