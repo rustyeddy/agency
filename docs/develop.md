@@ -546,9 +546,14 @@ that digest, nothing is written: look at the preview again. Then it:
    deleted, and the default branch is never touched. It goes on only once GitHub
    shows the branch at that commit (see [the branch
    checkpoint](#the-branch-checkpoint));
-2. opens one **draft** pull request against the default branch, with the title and
-   body of the preview;
+2. reads the default branch again, looks for a pull request of the branch, and
+   only if there is none opens one **draft** pull request against the default
+   branch, with the title and body of the preview;
 3. reads the pull request back and prints what it did.
+
+Step 2 is durable: the request to open the pull request is sent **at most once**
+for a run. Its state is saved in `journal/sdlc-publish/`, beside the [branch
+checkpoint](#the-branch-checkpoint).
 
 Nothing is approved, merged, marked ready, commented on or edited, and nothing is
 written to the issue. The body starts with `Closes #N`, so **merging the pull
@@ -564,17 +569,36 @@ checkout's hooks, remotes, URL rewrites and credential helpers do not apply.
 and an open pull request of it with the same base, head and commit, both in this
 repository, whose body starts with `Closes #N`, is reused, whether or not it is
 still a draft. Any other pull request for the branch, a closed one too, is
-refused with its URL.
+refused with its URL, as is one with another number than the run's.
 If the request to open the pull request fails and one is then there, the output
-says that it was found after that failure, not that this command opened it.
+says that it was found after that failure, not that this command opened it; it
+must then be a draft with the previewed title.
+
+**Reused or recorded.** The journal records which pull request the run was
+published as only if GitHub's reply to this run's own request gave its number,
+and the pull request, read back, is a draft with the previewed title and passes
+the checks above. Only a recorded run can be [revised](#revise-a-published-run).
+A pull request that was already there, or was found after a failed or unclear
+request, is reused and **not recorded**: it may only look like the original.
 
 **If it stops halfway**, GitHub may have the branch, and perhaps a pull request.
 Nothing is removed. Run the same command again: it goes on from what is there
 (but see below about a push that could not be verified). If the default branch
-has moved meanwhile it is refused, and what is left on GitHub is yours to remove.
-The default branch is not looked at again between the push and the pull request.
-The journal gets the branch checkpoint and, if this command's own request opened
-the pull request, its number.
+has moved or the issue was closed meanwhile it is refused, and what is left on
+GitHub is yours to remove.
+
+- If GitHub's reply to the request was saved, the next run reads that pull
+  request back again, and keeps failing until it passes the checks. It opens no
+  other.
+- If the request may have been sent and no reply was saved, it is **never sent
+  again**, even if GitHub plainly refused it, for example for lack of
+  permission. The next run only looks for the pull request. If there is none,
+  the command says so. You may then open the draft pull request by hand, from
+  the run's branch, with the previewed base, title and body, and run the command
+  again: it is reused, but not recorded, so the run cannot be revised. No
+  command or flag resets this.
+- If nothing was sent, for example because a read before the request failed, the
+  next run tries again.
 
 ### The branch checkpoint
 
@@ -605,6 +629,14 @@ then read, whatever git answered.
   its branch, with that refusal's own message. Nothing is written then. The last
   read before the pull request reports a branch that is missing, at another
   commit or unreadable as not verified.
+
+The pull request has a checkpoint of its own there, saved before anything is
+sent. It holds the same as the branch's and the title, body and issue number,
+and a later publish with any of them different is refused. Just before the
+request to open the pull request, the branch and the default branch are read
+once more; a default branch that moved since the push refuses it, with nothing
+sent. A publication begun by an earlier version has no such checkpoint, and
+first looks for an existing pull request as any other does.
 
 ### The preview
 
@@ -814,8 +846,8 @@ Under `$XDG_STATE_HOME/agency` (a relative `XDG_STATE_HOME` is ignored), else
 `~/.local/state/agency`:
 
 - `journal/`: the record of every run and revision; `journal/sdlc/` holds each
-  revision's approval and state, and `journal/sdlc-publish/` the [branch
-  checkpoint](#the-branch-checkpoint) of each first publication.
+  revision's approval and state, and `journal/sdlc-publish/` the [branch and
+  pull request checkpoints](#the-branch-checkpoint) of each first publication.
 - `worktrees/<shortcut>-<issue>-<random>`: one for each session.
   [`merge`](#merge), or [`cleanup`](#clean-up) after a merge, removes them; otherwise remove them with
   `git worktree remove` when you are done.

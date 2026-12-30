@@ -2,7 +2,6 @@ package delivery
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -129,38 +128,15 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 	if now != proposal.BaseBranch {
 		return Published{}, fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, proposal.BaseBranch)
 	}
-	// Only the number that GitHub gave for the pull request it opened says which
-	// one is the run's. One found instead may copy all of its text, so it is
-	// never recorded.
-	record := func(number int) error {
-		if err := s.recordPublication(runID, proposal, number); err != nil {
-			return fmt.Errorf("record the publication as pull request %d: %w", number, err)
-		}
-		return nil
-	}
 	pushed, err := s.publishTopic(wctx, local, t.GitHub, proposal)
 	if err != nil {
 		return Published{}, err
 	}
-	pr, how, err := s.openPull(wctx, local, t.GitHub, proposal, remote, record)
+	pr, how, err := s.publishPull(wctx, local, t.GitHub, proposal, remote)
 	if err != nil {
 		return Published{}, &UnfinishedPublishError{Branch: proposal.Branch, Err: err}
 	}
 	return Published{Proposal: proposal, Pull: pr, Pushed: pushed, How: how}, nil
-}
-
-// recordPublication keeps which pull request the run was published as; the first
-// record of a run stands.
-func (s Service) recordPublication(runID string, p publish.Proposal, number int) error {
-	dir, err := s.JournalPath()
-	if err != nil {
-		return err
-	}
-	j, _, err := s.openJournal(dir)
-	if err != nil {
-		return err
-	}
-	return appendOnce(j, publicationKind, runID, publicationRecord{Repo: p.Repo, Pull: number, Branch: p.Branch, Commit: p.Commit})
 }
 
 // planPublish is PlanPublish, which also returns the opened checkout.
@@ -282,86 +258,6 @@ func baseStill(ctx context.Context, local *repo.Repo, name, base string) (string
 			branch, base, tip)
 	}
 	return branch, nil
-}
-
-// How send came by the pull request.
-const (
-	pullOpened = "opened"
-	pullReused = "reused"
-	// Another invocation may have made it.
-	pullFound = "found after the request to open it failed"
-)
-
-// openPull opens the draft pull request of the proposal's branch, which GitHub
-// must have, unless there is one. It returns the pull request as read back, and
-// how it came by it. remote is what GitHub had before the branch was published.
-// opened is given the number of a pull request that it opens, as soon as GitHub
-// has answered with it.
-func (s Service) openPull(ctx context.Context, local *repo.Repo, name string, p publish.Proposal, remote repo.OnRemote,
-	opened func(number int) error) (*repo.PullRequest, string, error) {
-	there, err := local.ReadBranch(ctx, name, p.Branch, p.Commit)
-	if err == nil && !there {
-		err = fmt.Errorf("GitHub does not show branch %s at %s", p.Branch, p.Commit)
-	}
-	if err != nil {
-		return nil, "", unverifiedTopic(p.Branch, p.Commit, err)
-	}
-
-	// Looked at again: one may have been opened since remote was read.
-	seen, err := local.ReadPull(ctx, name, p.Branch)
-	if err != nil {
-		return nil, "", err
-	}
-	if seen == nil {
-		seen = remote.Pull
-	}
-	number, how := 0, pullOpened
-	if seen != nil {
-		number, how = seen.Number, pullReused
-	} else {
-		var made repo.PullRequest
-		out, err := local.CreateDraft(ctx, name, p.BaseBranch, p.Branch, p.Title, p.Body)
-		if err == nil {
-			err = json.Unmarshal([]byte(out), &made)
-		}
-		if err == nil && made.Number <= 0 {
-			err = errors.New("GitHub returned an unexpected reply")
-		}
-		number = made.Number
-		if err != nil {
-			// A failed answer can follow a successful write: look, never retry.
-			found, findErr := local.ReadPull(ctx, name, p.Branch)
-			switch {
-			case findErr != nil:
-				return nil, "", fmt.Errorf("open the pull request: %w; then look for it: %w", err, findErr)
-			case found == nil:
-				return nil, "", fmt.Errorf("open the pull request: %w", err)
-			}
-			number, how = found.Number, pullFound
-		} else if err := opened(number); err != nil {
-			// Before the reading back, which may fail.
-			return nil, "", err
-		}
-	}
-
-	url := fmt.Sprintf("https://github.com/%s/pull/%d", name, number)
-	var pr *repo.PullRequest
-	if err := local.ReadGitHub(ctx, fmt.Sprintf("repos/%s/pulls/%d", name, number), &pr); err != nil {
-		return nil, "", fmt.Errorf("check pull request %s: %w", url, err)
-	}
-	if pr == nil || pr.Number != number || !repo.IsPullURL(pr.URL, name, number) {
-		return nil, "", fmt.Errorf("check pull request %s: GitHub returned an unexpected reply", url)
-	}
-	if err := usable(pr, p); err != nil {
-		return nil, "", err
-	}
-	switch {
-	case how != pullReused && !pr.Draft:
-		return nil, "", fmt.Errorf("pull request %s was %s, but is not a draft", url, how)
-	case how != pullReused && pr.Title != p.Title:
-		return nil, "", fmt.Errorf("pull request %s was %s, but its title is %q, not %q", url, how, pr.Title, p.Title)
-	}
-	return pr, how, nil
 }
 
 // usable fails, naming the pull request's URL, unless pr can stand for the
