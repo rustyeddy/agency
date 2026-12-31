@@ -41,7 +41,7 @@ changed meanwhile is refused. Without a terminal (standard input or output
 redirected, as in a script), nothing is asked: the preview prints the digest,
 and you give the same command again with `--approve DIGEST`.
 
-**A run is named** by its ID or by its issue: `resume`, `abandon`, `show`,
+**A run is named** by its ID or by its issue: `resume`, `abandon`, `status`, `show`,
 `revise`, `publish`, `merge` and `cleanup` take `RUN_ID` or `SHORTCUT NUMBER`, such as
 `example 72`. If the issue has one run in the journal, its ID is printed on
 stderr and used. If it has several, a terminal lists them and asks which;
@@ -318,6 +318,7 @@ follows it.
 
 ```sh
 agency develop list
+agency develop status example 72
 agency develop show example 72
 agency develop resume example 72 [--max-calls N] [--timeout D] [--paid-fallback --max-usd N]
 agency develop abandon example 72
@@ -328,8 +329,13 @@ These commands, and `start`, print short readable text:
 - `start` and `resume`, once the run has a name and whether or not it succeeded:
   the outcome, issue and commit, the run ID, the checks and review of the last
   round that has a commit, and why the run was not approved.
-- `show`: the same head, the worktree, the reason, and the checks and review of
-  every round. Only blocking findings are listed.
+- `status`: where a run left off and why. The outcome, issue and commit, the
+  recorded reason, the checks and blocking findings of the last round that has a
+  commit, whether a later round made none, and the run ID. It reports only what
+  is recorded, not whether an unfinished run is still going.
+- `show`: the full history. The same first line, the run ID, the worktree, the
+  reason, and the checks and review of every round. Only blocking findings are
+  listed.
 - `list`: one line per run, with its ID, outcome and issue, or why its record
   cannot be read.
 - `abandon`: a confirmation.

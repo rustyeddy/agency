@@ -189,6 +189,40 @@ func writeShown(w io.Writer, report develop.Report) error {
 	return err
 }
 
+// writeStatus is where a run left off: its recorded reason and the last round
+// that has a commit. It says nothing of whether the run is still going.
+func writeStatus(w io.Writer, report develop.Report) error {
+	var b strings.Builder
+	writeHeadline(&b, report)
+	writeReason(&b, report.Reason)
+	last := len(report.Rounds) - 1
+	committed := last
+	for committed >= 0 && report.Rounds[committed].Commit == "" {
+		committed--
+	}
+	switch {
+	case last < 0:
+		b.WriteString("Rounds:  none recorded\n")
+	case committed < 0:
+		fmt.Fprintf(&b, "Round %d: no commit\n", last+1)
+		writeRound(&b, "  ", report.Rounds[last])
+	default:
+		round := report.Rounds[committed]
+		fmt.Fprintf(&b, "Round %d: %s\n", committed+1, shortCommit(round.Commit))
+		writeRound(&b, "  ", round)
+		if round.Rerun != nil {
+			b.WriteString("  The checks were run again after a failure.\n")
+		}
+		if committed < last {
+			fmt.Fprintf(&b, "Latest:  round %d made no commit\n", last+1)
+		}
+	}
+	fmt.Fprintf(&b, "Run:     %s\n", escaped(report.RunID))
+	b.WriteString("Full history: use `show`.\n")
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
 // writeRuns lists runs, each a listed or an unreadable, one a line.
 func writeRuns(w io.Writer, runs []any) error {
 	if len(runs) == 0 {

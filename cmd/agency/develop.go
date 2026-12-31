@@ -68,7 +68,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			"up. `cleanup` removes a merged run's local worktrees and branches. Without --approve,\n" +
 			"`start`, `revise`, `publish`, `merge` and `cleanup` first show a preview; they act only after a\n" +
 			"yes in a terminal or with --approve. A run is named by its ID or by its issue, as\n" +
-			"SHORTCUT NUMBER. `start`, `resume`, `show`, `list` and `abandon` print a readable summary;\n" +
+			"SHORTCUT NUMBER. `status` tells where a run left off and why; `show` gives its full round\n" +
+			"history. `start`, `resume`, `status`, `show`, `list` and `abandon` print a readable summary;\n" +
 			"scripts should add --json. See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
@@ -149,27 +150,36 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		},
 	}
 
-	show := &cobra.Command{
-		Use:   "show {RUN_ID | SHORTCUT NUMBER}",
-		Short: "Print what a run did (read-only)",
-		Long: "Print what a run did (read-only).\n" +
-			"The output is a readable summary; scripts should add --json.",
-		Args: cobra.MinimumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			id, err := f.runID(cmd.Context(), args, stdout, stderr)
-			if err != nil || id == "" {
-				return err
-			}
-			report, err := f.service().Show(id)
-			if err != nil {
-				return err
-			}
-			if f.jsonOutput {
-				return printJSON(stdout, report)
-			}
-			return writeShown(stdout, report)
-		},
+	// reader is a read-only command that prints the report of one run.
+	reader := func(name, short, long string, write func(io.Writer, develop.Report) error) *cobra.Command {
+		return &cobra.Command{
+			Use:   name + " {RUN_ID | SHORTCUT NUMBER}",
+			Short: short,
+			Long:  long,
+			Args:  cobra.MinimumNArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				id, err := f.runID(cmd.Context(), args, stdout, stderr)
+				if err != nil || id == "" {
+					return err
+				}
+				report, err := f.service().Show(id)
+				if err != nil {
+					return err
+				}
+				if f.jsonOutput {
+					return printJSON(stdout, report)
+				}
+				return write(stdout, report)
+			},
+		}
 	}
+	show := reader("show", "Print the full round history of a run (read-only)",
+		"Print what a run did, round by round (read-only). For only where it left off, use `status`.\n"+
+			"The output is a readable summary; scripts should add --json.", writeShown)
+	status := reader("status", "Print where a run left off and why (read-only)",
+		"Print the outcome of a run, its recorded reason, and the checks and blocking findings of the\n"+
+			"last round that has a commit (read-only). For every round, use `show`.\n"+
+			"The output is a readable summary; --json gives the same full report as `show`.", writeStatus)
 
 	list := &cobra.Command{
 		Use:   "list",
@@ -180,11 +190,11 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		RunE: func(*cobra.Command, []string) error { return f.list(stdout) },
 	}
 
-	for _, c := range []*cobra.Command{start, resume, abandon, show, list} {
+	for _, c := range []*cobra.Command{start, resume, abandon, show, status, list} {
 		c.Flags().BoolVar(&f.jsonOutput, "json", false, "print JSON, for scripts")
 	}
 
-	group.AddCommand(start, resume, abandon, show, list, f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
+	group.AddCommand(start, resume, abandon, show, status, list, f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
 	return group
 }
 
