@@ -125,8 +125,19 @@ func TestExample(t *testing.T) {
 		!slices.Equal(reviewer.Skills, []string{"review-draft"}) {
 		t.Errorf("agents = %+v", b.Agents)
 	}
-	for _, id := range []string{"write-draft", "review-draft"} {
-		if s := b.Skills[id]; s.ID != id || s.Instructions == "" {
+	if writer.Instructions != "Write for a reader new to the subject." || reviewer.Instructions != "" {
+		t.Errorf("instructions = %q, %q", writer.Instructions, reviewer.Instructions)
+	}
+	for id, want := range map[string]string{
+		"write-draft": "Write a short draft from the supplied material. State only what the material\n" +
+			"supports. If the review asked for changes, make them.\n\n" +
+			"Report `ready` when the draft is complete, or `blocked` if the material is not\n" +
+			"enough to write it.",
+		"review-draft": "Compare the draft with the supplied material. Check that it is accurate and\n" +
+			"clear to a reader new to the subject.\n\n" +
+			"Report `passed` if it needs no change, or `changes` with the changes needed.",
+	} {
+		if s := b.Skills[id]; s.ID != id || s.Instructions != want {
 			t.Errorf("skill %q = %+v", id, s)
 		}
 	}
@@ -214,6 +225,27 @@ func TestRules(t *testing.T) {
 		"bad definition": {func(f *fixture) { f.bundle["workflow"].(object)["initial"] = "absent" },
 			[]string{"one", `initial state "absent"`}},
 
+		"agent field type": {func(f *fixture) { f.agent("writer")["role"] = 1 },
+			[]string{"workflow.json", `agent "writer": role`, "number"}},
+		"agent field spelling": {func(f *fixture) { f.agent("reviewer")["Tools"] = []any{"count"} },
+			[]string{`agent "reviewer"`, `unknown field "Tools"`}},
+		"agent field in two spellings": {func(f *fixture) { f.agent("writer")["Tools"] = []any{} },
+			[]string{"workflow.json", "key twice"}},
+		"operator field spelling": {func(f *fixture) {
+			f.operator["Authority"] = f.operator["authority"]
+			delete(f.operator, "authority")
+		}, []string{`unknown field "Authority"`}},
+		"operator field in two spellings": {func(f *fixture) { f.operator["Authority"] = "Anything." },
+			[]string{"agency.json", "key twice"}},
+		"role field": {func(f *fixture) { f.operator["roles"].(object)["Reviewer"].(object)["extra"] = 1 },
+			[]string{`roles["Reviewer"]`, `unknown field "extra"`}},
+		"role field type": {func(f *fixture) { f.operator["roles"].(object)["Reviewer"].(object)["model"] = 1 },
+			[]string{`roles["Reviewer"]: model`, "number"}},
+		"tool command field": {func(f *fixture) { f.tool(0)["command"].(object)["shell"] = true },
+			[]string{`tool "count": command`, `unknown field "shell"`}},
+		"tool command field type": {func(f *fixture) { f.tool(0)["command"].(object)["args"] = "x" },
+			[]string{`tool "count": command: args`, "array"}},
+
 		"version":      {func(f *fixture) { f.operator["version"] = 2 }, []string{"version"}},
 		"authority":    {func(f *fixture) { f.operator["authority"] = " " }, []string{"authority"}},
 		"no workflows": {func(f *fixture) { f.operator["workflows"] = []any{} }, []string{"workflow"}},
@@ -285,9 +317,102 @@ func TestBundleCannotSetOperatorSettings(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture()
 			change(f)
-			refused(t, f.write(t), "workflow.json", "unknown field", `"`+name+`"`)
+			want := []string{"workflow.json", "unknown field", `"` + name + `"`}
+			switch name {
+			case "provider", "model", "command":
+				want = append(want, `agent "writer"`)
+			}
+			refused(t, f.write(t), want...)
 		})
 	}
+}
+
+// link makes a link to target at name, or skips the test.
+func link(t *testing.T, target, name string) {
+	t.Helper()
+	if err := os.Symlink(target, name); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+}
+
+// physical is dir with its links resolved.
+func physical(t *testing.T, dir string) string {
+	t.Helper()
+	p, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// "link/.." is the parent of the link's target, not the directory of the link.
+func TestDotDotAfterLink(t *testing.T) {
+	// throughLink returns a path to dir that goes through a link in from.
+	throughLink := func(t *testing.T, from, dir string) string {
+		t.Helper()
+		sub := filepath.Join(dir, "sub")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		link(t, sub, filepath.Join(from, "link"))
+		return "link" + string(filepath.Separator) + ".."
+	}
+	sep := string(filepath.Separator)
+
+	t.Run("operator's file", func(t *testing.T) {
+		dir := filepath.Dir(newFixture().write(t))
+		from := t.TempDir()
+		through := throughLink(t, from, dir)
+		t.Chdir(from)
+		for _, path := range []string{from + sep + through + sep + "agency.json", through + sep + "agency.json"} {
+			c, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := physical(t, dir)
+			if got := c.Operator.Tools[0].Command.WorkDir; got != want {
+				t.Errorf("tool directory = %q, want %q", got, want)
+			}
+			if got := c.Bundles[0].Dir; got != filepath.Join(want, "one") {
+				t.Errorf("bundle directory = %q", got)
+			}
+		}
+	})
+	t.Run("bundle", func(t *testing.T) {
+		f := newFixture()
+		path := f.write(t)
+		dir, elsewhere := filepath.Dir(path), t.TempDir()
+		if err := os.Rename(filepath.Join(dir, "one"), filepath.Join(elsewhere, "one")); err != nil {
+			t.Fatal(err)
+		}
+		listed := throughLink(t, dir, elsewhere) + sep + "one"
+		f.operator["workflows"] = []any{listed}
+		writeFile(t, path, encode(t, f.operator))
+		want := filepath.Join(physical(t, elsewhere), "one")
+
+		c, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Bundles[0].Dir; got != want {
+			t.Errorf("Load: bundle directory = %q, want %q", got, want)
+		}
+		b, err := LoadBundle(dir + sep + listed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Dir != want {
+			t.Errorf("LoadBundle: directory = %q, want %q", b.Dir, want)
+		}
+	})
+}
+
+func TestBundleListedThroughLink(t *testing.T) {
+	f := newFixture()
+	f.operator["workflows"] = []any{"one", "alias"}
+	path := f.write(t)
+	link(t, "one", filepath.Join(filepath.Dir(path), "alias"))
+	refused(t, path, `workflow "flow-one"`, "both", "alias")
 }
 
 func TestStrictFiles(t *testing.T) {

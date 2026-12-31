@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -87,7 +88,8 @@ func Load(path string) (Catalog, error) {
 }
 
 func load(path string) (Catalog, error) {
-	base, err := filepath.Abs(filepath.Dir(path))
+	parent, _ := filepath.Split(path) // Unlike Dir, Split does not clean.
+	base, err := absDir(parent)
 	if err != nil {
 		return Catalog{}, err
 	}
@@ -109,19 +111,42 @@ func load(path string) (Catalog, error) {
 
 	c := Catalog{Operator: o}
 	dirs := map[string]string{} // Workflow ID to bundle directory.
+	type read struct {
+		info os.FileInfo
+		id   string
+	}
+	var done []read // The directories already read.
+	twice := func(id, dir string) error {
+		return fmt.Errorf("workflow %q: declared by both bundle %s and bundle %s", id, dirs[id], dir)
+	}
 	for _, dir := range o.Workflows {
 		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(base, dir)
+			dir = base + string(filepath.Separator) + dir // Join would clean it.
+		}
+		// A directory listed again is refused without reading it again. If
+		// either call fails, LoadBundle reports why.
+		var info os.FileInfo
+		if abs, err := absDir(dir); err == nil {
+			if info, err = os.Stat(abs); err == nil {
+				for _, r := range done {
+					if os.SameFile(r.info, info) {
+						return Catalog{}, twice(r.id, abs)
+					}
+				}
+			}
 		}
 		b, err := LoadBundle(dir)
 		if err != nil {
 			return Catalog{}, err
 		}
 		id := b.Workflow.ID
-		if first, ok := dirs[id]; ok {
-			return Catalog{}, fmt.Errorf("workflow %q: declared by both bundle %s and bundle %s", id, first, b.Dir)
+		if _, ok := dirs[id]; ok {
+			return Catalog{}, twice(id, b.Dir)
 		}
 		dirs[id] = b.Dir
+		if info != nil {
+			done = append(done, read{info, id})
+		}
 		c.Bundles = append(c.Bundles, b)
 	}
 	slices.SortFunc(c.Bundles, func(a, b Bundle) int { return strings.Compare(a.Workflow.ID, b.Workflow.ID) })
@@ -235,7 +260,7 @@ func (c Catalog) check() error {
 // LoadBundle reads one bundle, without the operator's rules. No file outside
 // dir is read, whatever links it holds.
 func LoadBundle(dir string) (Bundle, error) {
-	abs, err := filepath.Abs(dir)
+	abs, err := absDir(dir)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("bundle %s: %w", dir, err)
 	}
@@ -346,8 +371,8 @@ func (a Agent) validate() error {
 	return nil
 }
 
-// decode reads one JSON object of at most maxFileBytes into v, refusing a key
-// given twice and an unknown field.
+// decode reads one JSON object of at most maxFileBytes into v, a pointer,
+// refusing a key given twice and an unknown field.
 func decode(r io.Reader, v any) error {
 	data, err := io.ReadAll(io.LimitReader(r, maxFileBytes+1))
 	if err != nil {
@@ -359,7 +384,126 @@ func decode(r io.Reader, v any) error {
 	if err := strictjson.CheckObject(data); err != nil {
 		return err
 	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.DisallowUnknownFields()
-	return d.Decode(v)
+	if err := checkFields(data, reflect.TypeOf(v).Elem(), "", ""); err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
+
+// checkFields refuses, in a JSON value to be decoded into a t, a field that t
+// does not have under exactly that name, and a value of the wrong type.
+// encoding/json would match names ignoring case, and its errors do not say
+// which agent, role or tool is wrong. The value is the field name of the one
+// that parent names; both are empty for the whole file.
+func checkFields(data []byte, t reflect.Type, parent, name string) error {
+	where := within(parent, name)
+	fail := func(err error) error {
+		if where == "" {
+			return err
+		}
+		return fmt.Errorf("%s: %w", where, err)
+	}
+	switch {
+	case t == reflect.TypeFor[json.RawMessage]():
+		return nil
+	case t.Kind() == reflect.Pointer:
+		return checkFields(data, t.Elem(), parent, name)
+	case t.Kind() == reflect.Struct:
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(data, &object); err != nil {
+			return fail(errors.New("must be an object"))
+		}
+		fields := map[string]reflect.Type{}
+		for i := range t.NumField() {
+			key, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+			fields[key] = t.Field(i).Type
+		}
+		for _, key := range slices.Sorted(maps.Keys(object)) {
+			field, ok := fields[key]
+			if !ok {
+				return fail(fmt.Errorf("unknown field %q", key))
+			}
+			if err := checkFields(object[key], field, where, key); err != nil {
+				return err
+			}
+		}
+	case t.Kind() == reflect.Map:
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(data, &object); err != nil {
+			return fail(errors.New("must be an object"))
+		}
+		for _, key := range slices.Sorted(maps.Keys(object)) {
+			var entry string
+			switch name {
+			case "agents":
+				entry = fmt.Sprintf("agent %q", key)
+			case "grants":
+				entry = fmt.Sprintf("grants: workflow %q", key)
+			default:
+				entry = fmt.Sprintf("%s[%q]", name, key)
+			}
+			if err := checkFields(object[key], t.Elem(), within(parent, entry), ""); err != nil {
+				return err
+			}
+		}
+	case t.Kind() == reflect.Slice:
+		var list []json.RawMessage
+		if err := json.Unmarshal(data, &list); err != nil {
+			return fail(errors.New("must be an array"))
+		}
+		for i, v := range list {
+			if err := checkFields(v, t.Elem(), within(parent, entryName(v, name, i)), ""); err != nil {
+				return err
+			}
+		}
+	default:
+		if err := json.Unmarshal(data, reflect.New(t).Interface()); err != nil {
+			return fail(err)
+		}
+	}
+	return nil
+}
+
+// within names a part of what parent names.
+func within(parent, part string) string {
+	if parent == "" || part == "" {
+		return parent + part
+	}
+	return parent + ": " + part
+}
+
+// entryName names entry i of the list in the field name: a tool by its ID and
+// a parameter by its name, if it has one.
+func entryName(data []byte, name string, i int) string {
+	kind, key := "", ""
+	switch name {
+	case "tools":
+		kind, key = "tool", "id"
+	case "params":
+		kind, key = "param", "name"
+	}
+	var object map[string]any
+	if kind != "" && json.Unmarshal(data, &object) == nil {
+		if id, ok := object[key].(string); ok {
+			return fmt.Sprintf("%s %q", kind, id)
+		}
+	}
+	return fmt.Sprintf("%s[%d]", name, i)
+}
+
+// absDir returns dir as an absolute path to the directory the system opens for
+// it. filepath.Abs removes "name/.." from the text, which is another directory
+// if name is a link, so such a path is resolved against the file system.
+func absDir(dir string) (string, error) {
+	if !slices.Contains(strings.Split(filepath.ToSlash(dir), "/"), "..") {
+		return filepath.Abs(dir)
+	}
+	if !filepath.IsAbs(dir) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		dir = wd + string(filepath.Separator) + dir // Join would clean it.
+	}
+	return filepath.EvalSymlinks(dir)
 }

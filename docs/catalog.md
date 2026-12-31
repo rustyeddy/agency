@@ -65,7 +65,8 @@ name, `skills/<id>/SKILL.md` ([skill files](skill-files.md)).
     "version": "1",
     "initial": "drafting",
     "states": {
-      "drafting": {"do": {"agent": "writer"}, "on": {"ready": "done"}},
+      "drafting": {"do": {"agent": "writer"}, "on": {"ready": "reviewing"}},
+      "reviewing": {"do": {"agent": "reviewer"}, "on": {"passed": "done"}},
       "done": {"end": true}
     }
   },
@@ -76,6 +77,11 @@ name, `skills/<id>/SKILL.md` ([skill files](skill-files.md)).
       "instructions": "Write for a reader new to the subject.",
       "skills": ["write-draft"],
       "tools": ["word-count"]
+    },
+    "reviewer": {
+      "role": "Reviewer",
+      "description": "Reviews the draft.",
+      "skills": ["review-draft"]
     }
   }
 }
@@ -87,7 +93,8 @@ outside the bundle directory is read: a link that leads out of it is refused.
 ## Rules
 
 Both JSON files are at most 1 MiB and hold one object, with no key given twice
-and no unknown field. Everything is read once, with no reload. Loading looks up
+and no unknown field. Field names are matched exactly, so `Tools` is not
+`tools`. Everything is read once, with no reload. Loading looks up
 no executable, reads no environment variable and runs nothing.
 
 A bundle:
