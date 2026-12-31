@@ -11,7 +11,6 @@ import (
 	"slices"
 
 	"github.com/rustyeddy/agency/engine/flow"
-	"github.com/rustyeddy/agency/internal/workflow"
 )
 
 // WorkflowInfo is one workflow of the catalog.
@@ -33,13 +32,21 @@ type WorkflowAgent struct {
 
 // AgentInfo is one definition of an agent name and the workflows that use it.
 type AgentInfo struct {
-	Name         string   `json:"name"`
-	Role         string   `json:"role"`
-	Description  string   `json:"description"`
-	Instructions string   `json:"instructions"`
-	Skills       []string `json:"skills"`
-	Tools        []string `json:"tools"`
-	Workflows    []string `json:"workflows"`
+	Name         string         `json:"name"`
+	Role         string         `json:"role"`
+	Description  string         `json:"description"`
+	Instructions string         `json:"instructions"`
+	Skills       []string       `json:"skills"`
+	SkillContent []SkillContent `json:"skill_content"` // The loaded Skills, in their order.
+	Tools        []string       `json:"tools"`
+	Workflows    []string       `json:"workflows"`
+}
+
+// SkillContent is what a skill of an agent holds.
+type SkillContent struct {
+	ID           string `json:"id"`
+	Description  string `json:"description"`
+	Instructions string `json:"instructions"`
 }
 
 // SkillInfo is one definition of a skill ID and the workflows that use it.
@@ -109,13 +116,14 @@ func (c Catalog) Agents() []AgentInfo {
 				Description:  a.Description,
 				Instructions: a.Instructions,
 				Skills:       append([]string{}, a.Skills...),
+				SkillContent: []SkillContent{},
 				Tools:        append([]string{}, a.Tools...),
 			}
-			content := []workflow.Skill{}
 			for _, id := range a.Skills {
-				content = append(content, b.Skills[id])
+				s := b.Skills[id]
+				info.SkillContent = append(info.SkillContent, SkillContent{ID: id, Description: s.Description, Instructions: s.Instructions})
 			}
-			key := definitionKey(info, content)
+			key := definitionKey(info)
 			i, ok := index[key]
 			if !ok {
 				i = len(out)
@@ -176,7 +184,7 @@ func (c Catalog) Roles() []RoleInfo {
 }
 
 // definitionKey is equal for equal definitions.
-func definitionKey(parts ...any) string {
-	data, _ := json.Marshal(parts) // Strings and lists of them always encode.
+func definitionKey(definition any) string {
+	data, _ := json.Marshal(definition) // Structs of strings always encode.
 	return string(data)
 }

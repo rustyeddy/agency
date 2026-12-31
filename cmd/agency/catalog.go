@@ -138,7 +138,8 @@ func newCatalogCommand(stdout io.Writer) *cobra.Command {
 			return output(found, func(b *strings.Builder) error { writeAgents(b, found); return nil })
 		})
 
-	showRole := kind("role", "NAME",
+	var showRole *cobra.Command
+	showRole = kind("role", "NAME",
 		func(c catalog.Catalog) error {
 			all := c.Roles()
 			return output(all, func(b *strings.Builder) error {
@@ -155,7 +156,10 @@ func newCatalogCommand(stdout io.Writer) *cobra.Command {
 					continue
 				}
 				shown := shownRole{RoleInfo: r}
-				if journalDir != "" {
+				if showRole.Flags().Changed("journal") {
+					if journalDir == "" {
+						return errors.New("--journal needs a directory")
+					}
 					cost, err := readRoleCost(journalDir, name)
 					if err != nil {
 						return err

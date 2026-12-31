@@ -199,6 +199,12 @@ func TestCatalogGroupsDefinitions(t *testing.T) {
 			if tc.skills == 1 && strings.Join(skills[0].Workflows, ",") != "one,two" {
 				t.Errorf("skill workflows = %v", skills[0].Workflows)
 			}
+			// Each entry holds the skill content that it is grouped by.
+			last := agents[len(agents)-1]
+			if len(last.SkillContent) != 1 || last.SkillContent[0].ID != "s" || last.SkillContent[0].Description != "A skill." ||
+				!strings.Contains(last.SkillContent[0].Instructions, tc.skill) {
+				t.Errorf("skill content:\n%s", out)
+			}
 			if tc.agents == 2 {
 				wantAll(t, catalogOutput(t, file, "agent", "show", "writer"), "Workflows: one\n\nName: writer\n", "Workflows: two\n")
 			}
@@ -277,6 +283,8 @@ func TestCatalogErrors(t *testing.T) {
 		{[]string{"catalog", "--catalog", exampleCatalog, "role", "show", "nope"}, `"nope"`},
 		{[]string{"catalog", "--catalog", exampleCatalog, "skill", "show", "nope"}, `"nope"`},
 		{[]string{"catalog", "--catalog", exampleCatalog, "role", "show", "Writer", "--journal", missing}, "open journal"},
+		{[]string{"catalog", "--catalog", exampleCatalog, "role", "show", "Writer", "--journal", ""}, "--journal"},
+		{[]string{"catalog", "--catalog", exampleCatalog, "role", "show", "Writer", "--journal="}, "--journal"},
 	} {
 		out, err := runCLI(t, tc.args...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

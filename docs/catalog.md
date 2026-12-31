@@ -32,8 +32,8 @@ they call no model, execute no tool and write nothing.
 Agent names are local to a bundle, and so are skills. A name or skill ID that
 bundles define differently has one entry for each definition, with the workflows
 that use it, so `agent show` and `skill show` give a JSON array. An agent's
-definition includes the content of its skills. Only skills that some agent names
-are listed.
+definition includes the content of its skills, which the JSON output gives in
+`skill_content`. Only skills that some agent names are listed.
 
 `role show NAME --journal DIR` adds the cost that journal recorded under the
 role name, over all its runs, fallback calls included. The journal does not say
