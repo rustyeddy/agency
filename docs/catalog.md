@@ -4,9 +4,9 @@ The catalog is the set of workflow bundles an operator has listed, checked
 against the operator's configuration
 ([ADR 0008](adr/0008-external-workflows.md)). `internal/catalog` loads it.
 
-**Nothing runs a catalog yet.** `agency catalog` only lists and shows it. The
-configuration file of `agency run`, `validate`, `plan` and `serve` is unchanged
-and separate.
+`agency catalog` lists and shows it, and [`agency catalog run`](#run) runs one
+of its workflows. The configuration file of `agency run`, `validate`, `plan` and
+`serve` is unchanged and separate.
 
 `examples/catalog/` is a complete example.
 
@@ -17,6 +17,7 @@ agency catalog workflow list | show ID
 agency catalog agent    list | show NAME
 agency catalog role     list | show NAME [--journal DIR]
 agency catalog skill    list | show ID
+agency catalog run      WORKFLOW --journal DIR [--input TEXT | --input-file FILE] [--repo SHORTCUT]
 ```
 
 For example:
@@ -26,8 +27,9 @@ agency catalog --catalog examples/catalog/agency.json agent show writer
 ```
 
 `--catalog FILE` names the operator's file and is required; there is no default.
-`--json` prints JSON instead of the readable output. The commands only read:
-they call no model, execute no tool and write nothing.
+`--json` prints JSON instead of the readable output. The list and show commands
+only read: they call no model, execute no tool and write nothing. `run` is not
+one of them.
 
 Agent names are local to a bundle, and so are skills. A name or skill ID that
 bundles define differently has one entry for each definition, with the workflows
@@ -41,6 +43,72 @@ which catalog a call came from, so calls of any other workflow with a role of
 the same name are counted too. Without `--journal` the cost is not read. Unknown
 cost is never shown as zero: each figure shows how many attempts recorded it, and
 plan attempts have no per-token charge.
+
+## Run
+
+```
+agency catalog run WORKFLOW --catalog FILE --journal DIR
+    [--input TEXT | --input-file FILE] [--repo SHORTCUT] [--json]
+```
+
+`run` carries out a workflow of agents and approvals from start to end in one
+process. **It calls the configured models, which can cost money**, and runs the
+tools the operator granted. The limits of the operator's file apply to the whole
+run.
+
+`--journal` is required: every run and step is recorded
+([journal.md](journal.md)). The input is optional, and is given to the workflow
+as a JSON string; a file must be UTF-8 of at most 1 MiB.
+
+Standard output holds only the result, so it can be redirected. Progress and
+questions go to standard error. A long agent step says every minute that it is
+still running.
+
+A run is refused, with nothing written and no model called, for an unknown
+workflow, a workflow with a worker step (workers cannot run yet), an approval
+step without a terminal, a missing credential, CLI or tool executable, and a
+repository or journal that cannot be used.
+
+### Statuses
+
+| Status | Meaning |
+| --- | --- |
+| `finished` | An end state was entered. `final_state` says which. It can mean that the work was given up, for example the `exhausted` state of a visit limit. |
+| `failed` | A step had an error: an invalid answer, a provider or journal error, an exceeded limit. An error is never turned into an outcome. |
+| `canceled` | The run was interrupted, or an approval was not answered. |
+
+A failed or canceled run prints its result and ends with an error. A run cannot
+be resumed. One whose process died stays `running` in the journal.
+
+### Approvals
+
+An approval step needs standard input and standard error to be a terminal. It
+shows each step's latest output with its outcome, reason and content, and asks
+for the outcome, which must be typed in full, and an optional reason. There is no
+default: after three empty or unknown replies the approval is not answered and
+the run is `canceled`. Later agents are given the decision and the reason.
+
+### A repository
+
+`--repo SHORTCUT` points the agents at a repository of the
+[repository map](setup.md). Its checkout's only origin must be that GitHub
+repository. The run is pinned to the default branch as last fetched: nothing is
+fetched and GitHub is not contacted. The agents are told the repository and
+commit, and get the instruction files that `.agency.json` at that commit names
+([sdlc.md](sdlc.md)). A plan provider reads a temporary snapshot of the commit.
+Tools that declare `in_repo` run in the checkout, and need `--repo`. Nothing is
+written to the repository, and the journal must be outside the checkout.
+
+### Cost
+
+The result ends with the command that shows what the run used, step by step:
+
+```
+agency metrics --journal DIR --run ID --by step
+```
+
+A call on a subscription plan has no per-token charge, and unknown cost is never
+shown as zero.
 
 ## Who controls what
 
