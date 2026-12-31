@@ -4,10 +4,43 @@ The catalog is the set of workflow bundles an operator has listed, checked
 against the operator's configuration
 ([ADR 0008](adr/0008-external-workflows.md)). `internal/catalog` loads it.
 
-**No command uses it yet.** Nothing lists or runs a catalog. The configuration
-file of `agency run`, `validate`, `plan` and `serve` is unchanged and separate.
+**Nothing runs a catalog yet.** `agency catalog` only lists and shows it. The
+configuration file of `agency run`, `validate`, `plan` and `serve` is unchanged
+and separate.
 
 `examples/catalog/` is a complete example.
+
+## Commands
+
+```
+agency catalog workflow list | show ID
+agency catalog agent    list | show NAME
+agency catalog role     list | show NAME [--journal DIR]
+agency catalog skill    list | show ID
+```
+
+For example:
+
+```
+agency catalog --catalog examples/catalog/agency.json agent show writer
+```
+
+`--catalog FILE` names the operator's file and is required; there is no default.
+`--json` prints JSON instead of the readable output. The commands only read:
+they call no model, execute no tool and write nothing.
+
+Agent names are local to a bundle, and so are skills. A name or skill ID that
+bundles define differently has one entry for each definition, with the workflows
+that use it, so `agent show` and `skill show` give a JSON array. An agent's
+definition includes the content of its skills, which the JSON output gives in
+`skill_content`. Only skills that some agent names are listed.
+
+`role show NAME --journal DIR` adds the cost that journal recorded under the
+role name, over all its runs, fallback calls included. The journal does not say
+which catalog a call came from, so calls of any other workflow with a role of
+the same name are counted too. Without `--journal` the cost is not read. Unknown
+cost is never shown as zero: each figure shows how many attempts recorded it, and
+plan attempts have no per-token charge.
 
 ## Who controls what
 
