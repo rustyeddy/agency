@@ -111,9 +111,12 @@ func (p *progressPrinter) close() bool {
 
 // boundedWriter waits only a while for each write to w, and ignores its errors.
 // A write that takes longer is left behind.
-type boundedWriter struct{ w io.Writer }
+type boundedWriter struct {
+	w     io.Writer
+	stuck bool // Set once a write was left behind.
+}
 
-func (b boundedWriter) Write(p []byte) (int, error) {
+func (b *boundedWriter) Write(p []byte) (int, error) {
 	text, written := string(p), make(chan struct{})
 	go func() {
 		defer close(written)
@@ -122,6 +125,7 @@ func (b boundedWriter) Write(p []byte) (int, error) {
 	select {
 	case <-written:
 	case <-time.After(progressWait):
+		b.stuck = true
 	}
 	return len(p), nil
 }

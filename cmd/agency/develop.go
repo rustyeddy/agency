@@ -258,16 +258,23 @@ func (f *developFlags) withProgress(stdout, stderr io.Writer, run func(*progress
 	// Without this, writing to a closed pipe on stderr would kill the process.
 	pipe := make(chan os.Signal, 1)
 	signal.Notify(pipe, syscall.SIGPIPE)
-	defer signal.Stop(pipe)
 	progress := newProgressPrinter(stderr)
 	report, err := run(progress)
 	// A printer that did not end is stuck writing stderr: nothing more can be
 	// said there, neither safely nor in order.
+	ended := progress.close()
+	bounded := &boundedWriter{w: stderr}
 	var after io.Writer = io.Discard
-	if progress.close() {
-		after = boundedWriter{stderr}
+	if ended {
+		after = bounded
 	}
-	return f.ran(stdout, after, report, err)
+	err = f.ran(stdout, after, report, err)
+	// A write that was left behind would still kill the process if the pipe
+	// closed, so then the signal stays caught until the process ends.
+	if ended && !bounded.stuck {
+		signal.Stop(pipe)
+	}
+	return err
 }
 
 // runError says, for the command, what an error of a start or a resume means.

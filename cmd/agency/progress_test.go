@@ -3,7 +3,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -138,6 +144,68 @@ func TestProgressNeverStalls(t *testing.T) {
 		t.Errorf("close took %s", took)
 	}
 	p.event(develop.Committed{Round: 1}) // After close: dropped.
+}
+
+// A write that was left behind on stderr must not kill the process when the
+// pipe closes later. Only a real process gets SIGPIPE, so the test runs itself.
+func TestProgressLeftBehindWrite(t *testing.T) {
+	const child = "AGENCY_TEST_LEFT_BEHIND"
+	if os.Getenv(child) != "" {
+		f := &developFlags{jsonOutput: true}
+		err := f.withProgress(os.Stdout, os.Stderr, func(*progressPrinter) (develop.Report, error) {
+			return develop.Report{RunID: "run", Outcome: develop.OutcomeLimit}, nil // Has a resume hint.
+		})
+		if err != nil {
+			os.Exit(2)
+		}
+		fmt.Println("returned")
+		_, _ = io.Copy(io.Discard, os.Stdin) // Until the pipe on stderr is closed.
+		time.Sleep(200 * time.Millisecond)   // For the pending write to fail.
+		os.Exit(0)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	// Fill the pipe, so that the child's first write to it blocks.
+	if err := w.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 4<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("filling the pipe: %v", err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProgressLeftBehindWrite$")
+	cmd.Env = append(os.Environ(), child+"=1")
+	cmd.Stderr = w
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+	lines := bufio.NewScanner(stdout)
+	returned := false
+	for !returned && lines.Scan() {
+		returned = lines.Text() == "returned"
+	}
+	if !returned {
+		t.Fatalf("the child did not return: %v", cmd.Wait())
+	}
+	if err := errors.Join(w.Close(), r.Close(), stdin.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("the child: %v", err)
+	}
 }
 
 func TestProgressWriteErrors(t *testing.T) {
