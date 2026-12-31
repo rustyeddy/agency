@@ -237,6 +237,17 @@ responsibility. Process-group handling is not available on Windows.
   "plan"`; the fallback's calls count against the dollar cap. See the README.
 - It refuses to run without a journal (`journal_dir` or `--journal`).
 
+The runtime's second entry point, `Answer`, carries out one step of a workflow
+([ADR 0008](adr/0008-external-workflows.md)). It routes, limits, retries, runs
+tools and journals as `Execute` does, in the same per-run ledger, adding `step`
+and `state` to the records. Unlike `Execute`, it takes the agent's own
+instructions, the workflow's input and earlier steps' outputs (as untrusted
+evidence), and accepts one JSON object with `outcome` (one of those the step
+declares), `reason` and `output` (the content produced). No outcome is special:
+`blocked` does not stop anything, and an error means the step has no outcome.
+The caller records the answer and releases the ledger when the run ends. Nothing
+calls `Answer` yet.
+
 ## HTTP API
 
 `agency serve` listens on `127.0.0.1:8090` by default and always uses the

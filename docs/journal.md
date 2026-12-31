@@ -57,7 +57,8 @@ revision, and old revisions are never rewritten.
   logical call. The payload has the provider, model, call and attempt numbers,
   `attempt_kind`, `status` (`ok` or `error`), `error`, `usage_reported`,
   `usage_complete`, and `input_tokens`, `output_tokens` and `cost_usd` when
-  known.
+  known. A call made for a workflow step also has `step` (the number of the step
+  in its run) and `state` (the state of the workflow); other calls have neither.
 
   **Usage presence.** Each token count is recorded exactly as the provider
   stated it: present (a reported `0` is recorded as `0`) or omitted (unknown).
@@ -192,7 +193,8 @@ revision, and old revisions are never rewritten.
   `started_at`, `finished_at`, `elapsed_ns` and `duration_ms` (`elapsed_ns` in
   whole milliseconds, `null` if unknown; in records without `elapsed_ns` it
   is the difference of the timestamps). Environment values are never
-  recorded. A refused call has no output. A call is recorded after it
+  recorded. A tool call made for a workflow step has `step` and `state`, as its
+  `model_call` records do. A refused call has no output. A call is recorded after it
   finishes, so a process that dies mid-call leaves no record of it.
 
   A read agency makes itself, before a plan provider's call, as evidence for the

@@ -33,7 +33,7 @@ func (r *Runtime) reserveTools(runID string, k int) (first int, err error) {
 // callTool. A refused, invalid or failed call is journaled and returned to the
 // model as an error result. A journal failure, cancellation or an exceeded
 // cap ends the run.
-func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall int, calls []llm.ToolCall, callTool workflow.CallTool, serves *servedBy) ([]llm.ToolResult, error) {
+func (r *Runtime) runTools(ctx context.Context, task job, modelCall int, calls []llm.ToolCall, callTool workflow.CallTool, serves *servedBy) ([]llm.ToolResult, error) {
 	first, err := r.reserveTools(task.RunID, len(calls))
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", task.Agent.ID, err)
@@ -47,7 +47,7 @@ func (r *Runtime) runTools(ctx context.Context, task workflow.Task, modelCall in
 		} else {
 			out, err = callTool(ctx, c.Name, c.Input)
 		}
-		rec := toolRecord{RunID: task.RunID, AgentID: task.Agent.ID, Tool: c.Name, ModelCall: modelCall, ToolCall: first + i,
+		rec := toolRecord{RunID: task.RunID, AgentID: task.Agent.ID, Step: task.step, State: task.state, Tool: c.Name, ModelCall: modelCall, ToolCall: first + i,
 			CallID: c.ID, Arguments: c.Input, Status: "ok", StartedAt: sw.Started}
 		if serves != nil {
 			rec.Evidence, rec.Billing, rec.Provider, rec.Model, rec.Role = true, serves.billing, serves.provider, serves.model, task.Agent.Role
@@ -113,6 +113,8 @@ func toolResult(id string, out json.RawMessage, err error) llm.ToolResult {
 type toolRecord struct {
 	RunID        string          `json:"run_id"`
 	AgentID      string          `json:"agent_id"`
+	Step         uint64          `json:"step,omitempty"`  // Of an Answer's workflow step.
+	State        string          `json:"state,omitempty"` // Likewise.
 	Tool         string          `json:"tool"`
 	ModelCall    int             `json:"model_call"` // The model call that requested it.
 	ToolCall     int             `json:"tool_call"`  // Nth tool call of the run.
