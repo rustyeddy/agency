@@ -58,8 +58,34 @@ func issueText(report develop.Report) string {
 	return fmt.Sprintf("%s #%d", escaped(report.Plan.Repo), report.Plan.Issue)
 }
 
+// approvalText is the outcome of a run, which tells an operator's override from
+// a review's approval.
+func approvalText(o develop.Outcome, override bool) string {
+	if override {
+		return outcomeText(o) + " (OPERATOR OVERRIDE)"
+	}
+	return outcomeText(o)
+}
+
+func writeOverrideReason(b *strings.Builder, reason string) {
+	b.WriteString("Override reason:\n")
+	for _, line := range escapedLines(reason) {
+		fmt.Fprintf(b, "  %s\n", line)
+	}
+}
+
+// writeOverride says who overrode the review of a run, if anyone did.
+func writeOverride(b *strings.Builder, o *develop.Override) {
+	if o == nil {
+		return
+	}
+	fmt.Fprintf(b, "Approved by operator %s on %s, not by the review: %d blocking finding(s) waived on commit %s\n",
+		escaped(o.Operator), o.At.UTC().Format("2006-01-02 15:04 UTC"), len(o.Findings), escaped(o.Commit))
+	writeOverrideReason(b, o.Reason)
+}
+
 func writeHeadline(b *strings.Builder, report develop.Report) {
-	fmt.Fprintf(b, "%s  %s", outcomeText(report.Outcome), issueText(report))
+	fmt.Fprintf(b, "%s  %s", approvalText(report.Outcome, report.Override != nil), issueText(report))
 	// A run that is not approved has its commit only in its rounds.
 	commit := report.Commit
 	for i := len(report.Rounds) - 1; commit == "" && i >= 0; i-- {
@@ -153,6 +179,7 @@ func writeFinal(w io.Writer, report develop.Report) error {
 		}
 	}
 	writeRound(&b, "", last)
+	writeOverride(&b, report.Override)
 	writeReason(&b, report.Reason)
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -170,6 +197,7 @@ func writeShown(w io.Writer, report develop.Report) error {
 		}
 		fmt.Fprintf(&b, "Worktree: %s%s\n", escaped(path), gone)
 	}
+	writeOverride(&b, report.Override)
 	writeReason(&b, report.Reason)
 	if len(report.Rounds) == 0 {
 		b.WriteString("Rounds:  none recorded\n")
@@ -194,6 +222,7 @@ func writeShown(w io.Writer, report develop.Report) error {
 func writeStatus(w io.Writer, report develop.Report) error {
 	var b strings.Builder
 	writeHeadline(&b, report)
+	writeOverride(&b, report.Override)
 	writeReason(&b, report.Reason)
 	last := len(report.Rounds) - 1
 	committed := last
@@ -234,7 +263,7 @@ func writeRuns(w io.Writer, runs []any) error {
 		var err error
 		switch r := run.(type) {
 		case listed:
-			_, err = fmt.Fprintf(t, "%s\t%s\t%s #%d\n", escaped(r.RunID), outcomeText(r.Outcome), escaped(r.Repo), r.Issue)
+			_, err = fmt.Fprintf(t, "%s\t%s\t%s #%d\n", escaped(r.RunID), approvalText(r.Outcome, r.OperatorOverride), escaped(r.Repo), r.Issue)
 		case unreadable:
 			_, err = fmt.Fprintf(t, "%s\tUNREADABLE\t%s\n", escaped(r.RunID), escaped(r.Error))
 		}

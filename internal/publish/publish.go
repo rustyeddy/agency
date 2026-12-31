@@ -73,7 +73,8 @@ var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // Evidence fails, saying why, unless r is of an approved run whose last round
 // passed exactly the required checks, in order, and was approved by its review,
-// all of the run's commit.
+// or was blocked by it and has an operator's override of exactly its blocking
+// findings, all of the run's commit.
 func Evidence(r develop.Report, required [][]string) error {
 	switch {
 	case r.Outcome != develop.OutcomeApproved:
@@ -102,12 +103,37 @@ func Evidence(r develop.Report, required [][]string) error {
 	switch v := last.Verdict; {
 	case v == nil:
 		return errors.New("the commit has no review")
+	case r.Override != nil:
+		return overridden(r, *v)
 	case v.Verdict != develop.VerdictApprove:
 		return fmt.Errorf("the review's verdict is %q, not %s", v.Verdict, develop.VerdictApprove)
 	case v.Commit != r.Commit:
 		return errors.New("the review is of another commit")
 	case slices.ContainsFunc(v.Findings, func(f develop.Finding) bool { return f.Blocking }):
 		return errors.New("the review has a blocking finding")
+	}
+	return nil
+}
+
+// overridden fails unless the override of r is of the blocking review v of its
+// last round.
+func overridden(r develop.Report, v develop.Verdict) error {
+	o := r.Override
+	var blocking []develop.Finding
+	for _, f := range v.Findings {
+		if f.Blocking {
+			blocking = append(blocking, f)
+		}
+	}
+	switch {
+	case strings.TrimSpace(o.Operator) == "" || strings.TrimSpace(o.Reason) == "" || o.At.IsZero():
+		return errors.New("the operator override does not say who, why and when")
+	case o.Commit != r.Commit || o.Round != len(r.Rounds):
+		return errors.New("the operator override is of another commit or review")
+	case v.Verdict != develop.VerdictBlocked || v.Commit != r.Commit:
+		return errors.New("the operator override has no blocking review of the commit")
+	case len(blocking) == 0 || !slices.Equal(o.Findings, blocking):
+		return errors.New("the operator override is not of exactly the blocking findings")
 	}
 	return nil
 }
@@ -177,16 +203,25 @@ func body(r develop.Report) string {
 	} else {
 		b.WriteString("\nThe checks ran in a container without network.\n")
 	}
-	findings := 0
+	findings, blocking := 0, 0
 	if last.Verdict != nil {
 		for _, f := range last.Verdict.Findings {
-			if !f.Blocking {
+			if f.Blocking {
+				blocking++
+			} else {
 				findings++
 			}
 		}
 	}
-	fmt.Fprintf(&b, "\n## Review\n\nAn independent model review approved this exact commit, after %d round(s), with %d non-blocking finding(s).\n",
-		len(r.Rounds), findings)
+	if r.Override == nil {
+		fmt.Fprintf(&b, "\n## Review\n\nAn independent model review approved this exact commit, after %d round(s), with %d non-blocking finding(s).\n",
+			len(r.Rounds), findings)
+	} else {
+		// Neither the findings nor the operator's words: both stay private.
+		fmt.Fprintf(&b, "\n## Operator override\n\nThe independent model review did **not** approve this commit: after %d round(s) it blocked it, "+
+			"with %d blocking and %d non-blocking finding(s). An operator waived the blocking findings for this exact commit.\n",
+			len(r.Rounds), blocking, findings)
+	}
 	var coder, reviewer []develop.Call
 	for _, c := range r.Calls {
 		switch c.Role {
@@ -197,7 +232,11 @@ func body(r develop.Report) string {
 		}
 	}
 	fmt.Fprintf(&b, "\n- Written by: %s\n- Reviewed by: %s\n", models(coder), models(reviewer))
-	b.WriteString("\n## Not checked\n\nNo person has reviewed this change. Nothing here is permission to merge it.\n")
+	unreviewed := "No person has reviewed this change."
+	if r.Override != nil {
+		unreviewed = "The override is not a review of this change by a person."
+	}
+	fmt.Fprintf(&b, "\n## Not checked\n\n%s Nothing here is permission to merge it.\n", unreviewed)
 	b.WriteString("Each commit was searched for well-known secret formats and unexpected files, which does not prove that there are none.\n")
 	return b.String()
 }

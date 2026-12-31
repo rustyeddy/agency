@@ -191,6 +191,10 @@ func printMerge(w io.Writer, m delivery.Merge, shown *string) error {
 		m.Cleanup.Repo, m.Cleanup.RunID, m.Pull.Number, m.Pull.Title, m.Pull.URL, draft)
 	fmt.Fprintf(&b, "Commit:       %s\nBase:         %q at %s\nMethod:       %s\nChecks:       %s\n",
 		m.Commit, m.Branch, m.Base, m.Method, checks)
+	if o := m.Override; o != nil {
+		fmt.Fprintf(&b, "Approval:     OPERATOR OVERRIDE by %s of %d blocking finding(s); the model review blocked this commit\n",
+			escaped(o.Operator), len(o.Findings))
+	}
 	writeCleanupItems(&b, m.Cleanup)
 	if m.Unowned != nil {
 		fmt.Fprintf(&b, "No cleanup:   the merge will remove no worktree or branch: %v\n", m.Unowned)

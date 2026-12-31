@@ -138,7 +138,11 @@ func (f *developFlags) runID(ctx context.Context, args []string, stdout, stderr 
 	var ids []string
 	var outcomes []develop.Outcome
 	for _, r := range found.Runs {
-		ids, outcomes = append(ids, r.ID), append(outcomes, r.Report.Outcome)
+		outcome := r.Report.Outcome
+		if r.Report.Override != nil {
+			outcome += " (operator override)"
+		}
+		ids, outcomes = append(ids, r.ID), append(outcomes, outcome)
 	}
 	of := fmt.Sprintf("%s issue #%d", found.Repo, found.Issue)
 	switch len(ids) {

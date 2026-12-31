@@ -352,7 +352,7 @@ estimate; nothing was charged. `"billing": "metered"` is a finished paid call.
 
 | Outcome | Meaning | Can be resumed or abandoned |
 | --- | --- | --- |
-| `approved` | The checks passed and the review approved. | No |
+| `approved` | The checks passed and the review approved, or you [overrode](#override-a-blocked-review) the review, which is shown as such. | No |
 | `blocked` | A check or a blocking finding remains after the fix rounds. | No |
 | `failed` | The result or its billing cannot be trusted, or trying again must end the same way. | No |
 | `abandoned` | You gave the run up. | No |
@@ -464,6 +464,41 @@ them, and `abandon` the run to give it up. An approval that was recorded stands:
 a `resume` that finds one makes no model call and runs no check. `resume` is also
 refused while another process is working on the run's rounds.
 
+## Override a blocked review
+
+```sh
+agency develop override example 72 --reason "the finding is a known limit"
+agency develop override example 72 --reason "the finding is a known limit" --approve DIGEST
+```
+
+For a run that is `blocked` although every required check passed on its last
+commit, you can waive **all** the blocking findings of that commit's review, so
+that the run can be published. It is your decision, not an approval by a model:
+the review's verdict and findings stay in the journal as they were.
+
+Without `--approve`, it only reads. It shows the run ID, the full commit SHA, the
+passed checks, every blocking finding, the reason, your name and a digest, and in
+a terminal it then asks. The digest covers the journal revision and everything
+that would be recorded, so anything that changed since the preview, the reason
+included, is refused. The operator is your user name on this machine.
+
+It is refused unless the run is `blocked`, its last round is committed and was
+blocked by its review, and each of the run's recorded checks ran on that commit,
+in order, and exited 0. A failed or missing check cannot be waived, and neither
+can findings one by one. A blank reason is refused.
+
+The override adds a revision to the run's record with the outcome `approved` and
+an `override` (see [Journal](journal.md#delivery-runs)). `status`, `show` and
+`list` say `OPERATOR OVERRIDE`, and `--json` reports `operator_override`. Nothing
+is published or merged by it. [`publish`](#publish) makes all its other checks,
+and the pull request's body says that the model review blocked the commit and an
+operator waived that, without your name, reason or the findings.
+[`merge`](#merge) says so too in its preview.
+
+Its limits: such a run cannot be [revised](#revise-a-published-run), and the
+override does not give a blocked run more fix rounds. An older build of `agency`
+refuses to read a record with an override.
+
 ## Revise a published run
 
 After [`publish`](#publish), you can have selected feedback on the pull request
@@ -520,7 +555,8 @@ so a comment, amendment or head that changed since the preview refuses
 `--approve`. `--coder-image` and `--claude-token-env` are as for `start`, and are
 not covered by the digest.
 
-It is refused unless the run is approved, and:
+It is refused unless the run is approved by its review (not by an
+[override](#override-a-blocked-review)), and:
 
 - the pull request is open, not merged, not from a fork, and on the run's
   branch;
@@ -803,7 +839,8 @@ It refuses:
 - a default branch that has moved from the run's base: the change was checked
   and reviewed on an older base, so develop it again on the new one;
 - a last round that did not pass exactly the checks the base names, or lacks an
-  approving review of the commit;
+  approving review of the commit, or an [operator
+  override](#override-a-blocked-review) of that review;
 - a local branch that is not at the approved commit, or commits from the base
   that are not one line of at most 10, or that change no file;
 - commits in which the scan above finds a problem;

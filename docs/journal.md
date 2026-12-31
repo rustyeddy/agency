@@ -235,6 +235,7 @@ field, or a state this code could not have written is refused.
 | `step` | What was about to start: `worktree`, `coder`, `checks`, `review` or empty. |
 | `active_ns` | Running time of all sessions up to this record. |
 | `outcome`, `reason` | Empty until the run ends. |
+| `override` | An [operator override](develop.md#override-a-blocked-review): `operator`, `reason`, `at`, `commit`, `round` and `findings`. With it, `outcome` is `approved`, the last round stays `blocked` with its verdict, and `findings` must be exactly that verdict's blocking ones. Omitted otherwise. |
 | `round_workflow` | `sdlc-round/1` for a run driven by the [round workflow](sdlc.md#embedded-durable-rounds). Omitted otherwise. |
 | `moving` | For such a run, the SHA of a commit recorded before the branch is moved to it, until its round records it. Omitted otherwise. |
 | `check_starts` | For such a run, how often the checks were started. Omitted while zero. |
@@ -292,7 +293,8 @@ conflict, stops without an approval and writes nothing more. So resuming a run
 whose first process is still alive is safe for the result, but may cost an extra
 model call. `Abandon` stops a live process the same way, at its next record.
 
-**Outcomes.** `approved`, `blocked`, `failed` and `abandoned` are final. A run
+**Outcomes.** `approved`, `blocked`, `failed` and `abandoned` are final, except
+that an operator override appends `approved` to a `blocked` run. A run
 with no outcome (its process died, or the journal failed), `interrupted`,
 `limit` or `stopped` can be resumed or abandoned. `stopped` is an error that may
 be temporary; `failed` is one that is evidence the result or its billing cannot

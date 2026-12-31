@@ -51,6 +51,9 @@ func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder
 	if err == nil && s.Outcome != OutcomeApproved {
 		err = fmt.Errorf("the run is not approved (outcome %q)", s.Outcome)
 	}
+	if err == nil && s.Override != nil {
+		err = errors.New("the run was approved by an operator override, which does not extend to revisions")
+	}
 	if err != nil {
 		return Report{}, fmt.Errorf("revise run %s: %w", req.RunID, err)
 	}
@@ -122,7 +125,7 @@ func LoadRevision(j journal.Journal, id string) (Report, bool, error) {
 	if err := decodeStored(rec.Payload, &s); err != nil {
 		return Report{}, false, fmt.Errorf("read revision %s: %w", id, err)
 	}
-	if rec.ID != id || len(s.Sessions) == 0 {
+	if rec.ID != id || len(s.Sessions) == 0 || s.Override != nil {
 		return Report{}, false, fmt.Errorf("read revision %s: the record is unusable", id)
 	}
 	if s.Outcome == OutcomeApproved {
