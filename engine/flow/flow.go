@@ -59,15 +59,20 @@ var namePattern = regexp.MustCompile(`^[a-z][a-z0-9]*([._-][a-z0-9]+)*$`)
 
 // Decode reads and validates a definition of at most 1 MiB. It requires one
 // JSON object with no key given twice and no unknown field. A field that is
-// given counts as set, even if its value is empty or null. To tell that a
-// definition is larger than the limit, Decode reads one byte past it.
+// given counts as set, even if its value is empty or null.
+//
+// Decode never reads more than 1 MiB from r. A definition of exactly that size
+// is therefore accepted only if r has a Len method, as a [bytes.Reader] and a
+// [strings.Reader] do, which then reports that nothing is left unread.
 func Decode(r io.Reader) (Definition, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxDefinitionBytes+1))
+	data, err := io.ReadAll(io.LimitReader(r, maxDefinitionBytes))
 	if err != nil {
 		return Definition{}, fmt.Errorf("flow: read definition: %w", err)
 	}
-	if len(data) > maxDefinitionBytes {
-		return Definition{}, fmt.Errorf("flow: definition is larger than %d bytes", maxDefinitionBytes)
+	if len(data) == maxDefinitionBytes {
+		if l, ok := r.(interface{ Len() int }); !ok || l.Len() != 0 {
+			return Definition{}, fmt.Errorf("flow: definition is, or may be, larger than %d bytes", maxDefinitionBytes)
+		}
 	}
 	if err := strictjson.CheckObject(data); err != nil {
 		return Definition{}, fmt.Errorf("flow: decode definition: %w", err)

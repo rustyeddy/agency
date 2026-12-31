@@ -178,9 +178,24 @@ func TestDecodeSizeLimit(t *testing.T) {
 	if _, err := flow.Decode(strings.NewReader(full)); err != nil {
 		t.Errorf("Decode of 1 MiB: %v", err)
 	}
-	_, err := flow.Decode(strings.NewReader(full + " "))
+	// Nothing past the limit is read.
+	over := strings.NewReader(full + " ")
+	_, err := flow.Decode(over)
 	if err == nil || !strings.Contains(err.Error(), "larger") {
 		t.Errorf("Decode of more than 1 MiB: %v", err)
+	}
+	if over.Len() != 1 {
+		t.Errorf("Decode left %d bytes unread, want 1", over.Len())
+	}
+
+	// Without a Len method, the end of the input cannot be told at the limit.
+	opaque := struct{ io.Reader }{strings.NewReader(full)}
+	if _, err := flow.Decode(opaque); err == nil || !strings.Contains(err.Error(), "larger") {
+		t.Errorf("Decode of 1 MiB without Len: %v", err)
+	}
+	opaque = struct{ io.Reader }{strings.NewReader(full[:len(full)-1])}
+	if _, err := flow.Decode(opaque); err != nil {
+		t.Errorf("Decode of less than 1 MiB without Len: %v", err)
 	}
 }
 
