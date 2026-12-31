@@ -467,18 +467,17 @@ func TestInputIsKeptInTheRunRecord(t *testing.T) {
 	}
 }
 
-func TestEmptyReasonsAreRecorded(t *testing.T) {
-	o := options(t, load(t, spec{}), newModels(t, answer("ready", "", "d"), answer("passed", "", "")))
+// The operator's reason is optional; an agent must give one.
+func TestEmptyReasonOfAnApprovalIsRecorded(t *testing.T) {
+	o := options(t, load(t, spec{}), newModels(t, answer("ready", "r", "d"), answer("passed", "r", "")))
 	o.Approve = func(context.Context, Approval) (Decision, error) { return Decision{Outcome: "granted"}, nil }
 	res, err := Run(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for step := 1; step <= 3; step++ {
-		p := payload(t, o.Journal, "step", fmt.Sprintf("%s/step-%d", res.RunID, step), 1)
-		if reason, ok := p["reason"]; !ok || reason != "" {
-			t.Errorf("step %d = %v", step, p)
-		}
+	p := payload(t, o.Journal, "step", res.RunID+"/step-3", 1)
+	if reason, ok := p["reason"]; !ok || reason != "" {
+		t.Errorf("step 3 = %v", p)
 	}
 }
 
