@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -168,6 +169,10 @@ func TestInvalidAnswerFailsWithoutRetry(t *testing.T) {
 		"object":             `{"outcome":"ready","reason":"r","output":{"a":"SECRET"}}`,
 		"trailing content":   goodAnswer + " SECRET",
 		"two objects":        goodAnswer + goodAnswer,
+		"unclosed fence":     "```json\n" + goodAnswer,
+		"fence on same line": "```json\n" + goodAnswer + "```",
+		"longer fence":       "````json\n" + goodAnswer + "\n```",
+		"text after fence":   "```json\n" + goodAnswer + "\n```\nSECRET",
 		"array":              `["SECRET"]`,
 		"prose":              "SECRET looks good.",
 		"empty":              "",
@@ -226,7 +231,39 @@ func TestAnswerToolLoopAndUndeclaredTools(t *testing.T) {
 	}
 }
 
-func TestStepsOfOneAgentShareTheRunsLimits(t *testing.T) {
+func TestAnswerNeverReturnsErrStopped(t *testing.T) {
+	a := script(step{err: fmt.Errorf("%w: %w", workflow.ErrStopped, llm.ErrRefused)})
+	_, err := runtimeWith("R", a).Answer(context.Background(), agentStep(), nil)
+	if err == nil || errors.Is(err, workflow.ErrStopped) || !errors.Is(err, llm.ErrRefused) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestStepFailsWhenAnEarlierOneUsedUpTheLimit(t *testing.T) {
+	a := script(asks("c1"), answered(), answered())
+	r, _ := toolRT(t, a)
+	r.limits.MaxCallsPerRun = 2
+	callTool := func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{}`), nil
+	}
+	second := toolStep()
+	second.Step, second.State = 2, "revising"
+	if _, err := r.Answer(context.Background(), toolStep(), callTool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Answer(context.Background(), second, callTool); !errors.Is(err, ErrBudgetExceeded) || len(a.reqs) != 2 {
+		t.Fatalf("calls=%d err=%v", len(a.reqs), err)
+	}
+	r.FinishRun("run1")
+	// The released ledger numbers calls from 1 again, and the journal already
+	// holds those records of this run, so this call is not journaled.
+	r.Journal = nil
+	if _, err := r.Answer(context.Background(), second, callTool); err != nil {
+		t.Fatalf("after FinishRun: %v", err)
+	}
+}
+
+func TestStepsOfOneAgentWriteSeparateRecords(t *testing.T) {
 	a := script(asks("c1"), answered(), asks("c2"), answered())
 	r, j := toolRT(t, a)
 	callTool := func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
@@ -250,17 +287,6 @@ func TestStepsOfOneAgentShareTheRunsLimits(t *testing.T) {
 		if m := toolRecord_(t, j, n+1); m["step"] != float64(want.Step) || m["state"] != want.State {
 			t.Errorf("tool %d = %v", n+1, m)
 		}
-	}
-	r.limits.MaxCallsPerRun = 4
-	if _, err := r.Answer(context.Background(), second, callTool); !errors.Is(err, ErrBudgetExceeded) || len(a.reqs) != 4 {
-		t.Fatalf("calls=%d err=%v", len(a.reqs), err)
-	}
-	r.FinishRun("run1")
-	// The released ledger numbers calls from 1 again, and the journal already
-	// holds those records of this run, so this call is not journaled.
-	r.Journal = nil
-	if _, err := r.Answer(context.Background(), second, callTool); err != nil {
-		t.Fatalf("after FinishRun: %v", err)
 	}
 }
 

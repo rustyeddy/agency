@@ -836,13 +836,25 @@ func parseOutput(text string) (modelOutput, error) {
 
 // unfence trims space and removes a single surrounding Markdown code fence.
 func unfence(text string) string {
+	body, _ := cutFence(text)
+	return body
+}
+
+// cutFence is unfence, and reports false for a fence that is opened but not
+// closed on a line of its own. Execute tolerates that; Answer does not.
+func cutFence(text string) (body string, wellFormed bool) {
 	text = strings.TrimSpace(text)
-	if strings.HasPrefix(text, "```") {
-		if i := strings.Index(text, "\n"); i >= 0 {
-			text = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text[i+1:]), "```"))
-		}
+	if !strings.HasPrefix(text, "```") {
+		return text, true
 	}
-	return text
+	i := strings.Index(text, "\n")
+	if i < 0 {
+		return text, false
+	}
+	body, closed := strings.CutSuffix(strings.TrimSpace(text[i+1:]), "```")
+	ownLine := strings.HasSuffix(strings.TrimRight(body, " \t\r"), "\n")
+	// A longer opening fence is not closed by three backticks.
+	return strings.TrimSpace(body), closed && ownLine && !strings.HasPrefix(text, "````")
 }
 
 // AgentFor returns the agent a role runs on, or its fallback's. It exists so

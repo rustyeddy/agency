@@ -75,7 +75,7 @@ func (r *Runtime) Answer(ctx context.Context, s AgentStep, callTool workflow.Cal
 	}
 	res, err := r.converse(ctx, task, e, prompt, declaredOnly(s.Agent, callTool))
 	if err != nil {
-		return Answer{}, err
+		return Answer{}, unstopped(err)
 	}
 	a, err := parseAnswer(res.Text, s.Outcomes)
 	if err != nil {
@@ -83,6 +83,27 @@ func (r *Runtime) Answer(ctx context.Context, s AgentStep, callTool workflow.Cal
 	}
 	return a, nil
 }
+
+// unstopped keeps an error from a provider or journal from passing for
+// workflow.ErrStopped: a step without an outcome has not stopped the workflow.
+// Every other error it wraps is still found.
+func unstopped(err error) error {
+	if !errors.Is(err, workflow.ErrStopped) {
+		return err
+	}
+	return notStopped{err}
+}
+
+// notStopped has no Unwrap, so that errors.Is sees the chain only through Is.
+type notStopped struct{ err error }
+
+func (e notStopped) Error() string { return e.err.Error() }
+
+func (e notStopped) Is(target error) bool {
+	return target != workflow.ErrStopped && errors.Is(e.err, target)
+}
+
+func (e notStopped) As(target any) bool { return errors.As(e.err, target) }
 
 // declaredOnly refuses every tool the agent does not declare, whatever the
 // caller's callTool would allow. Without a caller there is none to restrict.
@@ -207,7 +228,11 @@ func parseAnswer(text string, outcomes []string) (Answer, error) {
 	if !utf8.ValidString(text) {
 		return Answer{}, errors.New("the response is not valid UTF-8")
 	}
-	data := []byte(unfence(text))
+	body, wellFormed := cutFence(text)
+	if !wellFormed {
+		return Answer{}, errors.New("the code fence around the object is malformed")
+	}
+	data := []byte(body)
 	if err := strictjson.CheckObject(data); err != nil {
 		return Answer{}, err
 	}
