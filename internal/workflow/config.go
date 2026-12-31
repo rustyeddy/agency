@@ -154,6 +154,37 @@ func (l LLM) validate(where string, fallback bool) error {
 	return l.validatePlan(where)
 }
 
+// Validate checks a role's LLM, or the default one. where names it in errors.
+func (l LLM) Validate(where string) error { return l.validate(where, false) }
+
+// Validate refuses negative limits.
+func (l Limits) Validate() error {
+	if l.MaxCallsPerRun < 0 || l.MaxTokensPerRun < 0 || l.MaxCostUSDPerRun < 0 || l.MaxToolCallsPerRun < 0 {
+		return fmt.Errorf("limits must not be negative")
+	}
+	return nil
+}
+
+// Validate checks a tool that has a command; one without has nothing to check.
+// The ID's form and uniqueness are for whoever holds the list of tools.
+func (t Tool) Validate() error {
+	if t.Command == nil {
+		return nil
+	}
+	if strings.TrimSpace(t.Description) == "" {
+		return fmt.Errorf("tool %q: a command tool needs a description for the model", t.ID)
+	}
+	return t.Command.validate(t.ID)
+}
+
+// Resolve makes the paths of the tool's command, if it has one, absolute
+// against base.
+func (t Tool) Resolve(base string) {
+	if t.Command != nil {
+		t.Command.resolve(base)
+	}
+}
+
 // validatePlan checks the settings that only make sense for plan providers,
 // and the fallback they may name.
 func (l LLM) validatePlan(where string) error {
@@ -300,13 +331,8 @@ func (c Config) Validate() error {
 		if err := add(tools, "tool", t.ID); err != nil {
 			return err
 		}
-		if t.Command != nil {
-			if strings.TrimSpace(t.Description) == "" {
-				return fmt.Errorf("tool %q: a command tool needs a description for the model", t.ID)
-			}
-			if err := t.Command.validate(t.ID); err != nil {
-				return err
-			}
+		if err := t.Validate(); err != nil {
+			return err
 		}
 	}
 	for _, a := range c.Agents {
@@ -332,11 +358,11 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	if l := c.Limits; l.MaxCallsPerRun < 0 || l.MaxTokensPerRun < 0 || l.MaxCostUSDPerRun < 0 || l.MaxToolCallsPerRun < 0 {
-		return fmt.Errorf("limits must not be negative")
+	if err := c.Limits.Validate(); err != nil {
+		return err
 	}
 	if c.LLM != nil {
-		if err := c.LLM.validate("llm", false); err != nil {
+		if err := c.LLM.Validate("llm"); err != nil {
 			return err
 		}
 	}
@@ -344,7 +370,7 @@ func (c Config) Validate() error {
 		if !slices.ContainsFunc(c.Agents, func(a Agent) bool { return a.Role == role }) {
 			return fmt.Errorf("roles: no agent has role %q", role)
 		}
-		if err := l.validate(fmt.Sprintf("roles[%q]", role), false); err != nil {
+		if err := l.Validate(fmt.Sprintf("roles[%q]", role)); err != nil {
 			return err
 		}
 	}

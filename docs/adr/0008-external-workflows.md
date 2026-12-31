@@ -139,6 +139,8 @@ We accept these costs:
 Keep tables simple: conditions, expressions, parallel branches and child
 workflows are out of scope. Logic belongs in agents and handlers.
 
-Open: how a bundle is packaged and updated, and how it relates to today's single
-configuration file; how tools reach agents of a registered bundle; claim
-durations; content storage and retention; and running `serve` in a container.
+The [workflow catalog](../catalog.md) describes how a bundle is packaged, how it
+relates to the operator's configuration and how tools reach its agents.
+
+Open: how a bundle is registered and updated; claim durations; content storage
+and retention; and running `serve` in a container.

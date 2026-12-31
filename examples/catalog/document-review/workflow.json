@@ -1,0 +1,40 @@
+{
+  "description": "Draft and review a short document.",
+  "workflow": {
+    "id": "document-review",
+    "version": "1",
+    "initial": "drafting",
+    "states": {
+      "drafting": {
+        "do": {"agent": "writer"},
+        "on": {"ready": "reviewing", "blocked": "stopped"},
+        "max_visits": 3,
+        "exhausted": "stopped"
+      },
+      "reviewing": {
+        "do": {"agent": "reviewer"},
+        "on": {"passed": "approval", "changes": "drafting"}
+      },
+      "approval": {
+        "do": {"approval": "release"},
+        "on": {"granted": "done", "changes": "drafting"}
+      },
+      "done": {"end": true},
+      "stopped": {"end": true}
+    }
+  },
+  "agents": {
+    "writer": {
+      "role": "Writer",
+      "description": "Drafts the document.",
+      "instructions": "Write for a reader new to the subject.",
+      "skills": ["write-draft"],
+      "tools": ["word-count"]
+    },
+    "reviewer": {
+      "role": "Reviewer",
+      "description": "Reviews the draft.",
+      "skills": ["review-draft"]
+    }
+  }
+}
