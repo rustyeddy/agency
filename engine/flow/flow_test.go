@@ -100,6 +100,10 @@ func TestValidateRefuses(t *testing.T) {
 		"outcome start":   {outcome("start"), []string{`outcome "start"`, "reserved"}},
 		"outcome expiry":  {outcome("timer.expired"), []string{`outcome "timer.expired"`, "reserved"}},
 		"bad name in do":  {state("drafting", func(s *flow.State) { s.Do = &flow.Do{Agent: "a writer"} }), []string{`state "drafting"`, "a writer"}},
+		"long outcome":    {outcome(long), []string{`state "drafting"`, `outcome "` + long + `"`, "valid"}},
+		"long agent":      {state("drafting", func(s *flow.State) { s.Do = &flow.Do{Agent: long} }), []string{`state "drafting"`, long, "valid"}},
+		"long worker":     {state("checking", func(s *flow.State) { s.Do = &flow.Do{Worker: long} }), []string{`state "checking"`, long, "valid"}},
+		"long approval":   {state("approval", func(s *flow.State) { s.Do = &flow.Do{Approval: long} }), []string{`state "approval"`, long, "valid"}},
 		"no states":       {func(d *flow.Definition) { d.States = nil }, []string{`initial state "drafting"`}},
 		"unknown initial": {func(d *flow.Definition) { d.Initial = "nowhere" }, []string{`initial state "nowhere"`}},
 		"unknown target":  {state("drafting", func(s *flow.State) { s.On["ready"] = "nowhere" }), []string{`state "drafting"`, `outcome "ready"`, `"nowhere"`}},
@@ -206,6 +210,18 @@ func TestDecodeRefuses(t *testing.T) {
 		"unknown do field":    {replace(`"agent": "writer"`, `"agent": "writer", "extra": 1`), "unknown field"},
 		"wrong type":          {replace(`"max_visits": 3`, `"max_visits": "3"`), "decode"},
 		"invalid definition":  {replace(`"initial": "drafting"`, `"initial": "nowhere"`), "nowhere"},
+
+		// Fields given with a zero value or null are still given.
+		"end with zero max_visits": {replace(`"done": {"end": true}`, `"done": {"end": true, "max_visits": 0}`), "nothing but end"},
+		"end with null do":         {replace(`"done": {"end": true}`, `"done": {"end": true, "do": null}`), "nothing but end"},
+		"end with null on":         {replace(`"done": {"end": true}`, `"done": {"end": true, "on": null}`), "nothing but end"},
+		"end with empty exhausted": {replace(`"done": {"end": true}`, `"done": {"end": true, "exhausted": ""}`), "nothing but end"},
+		"end with field by case":   {replace(`"done": {"end": true}`, `"done": {"end": true, "Do": null}`), "nothing but end"},
+		"empty second in do":       {replace(`"agent": "writer"`, `"agent": "writer", "worker": ""`), "exactly one"},
+		"null second in do":        {replace(`"agent": "writer"`, `"agent": "writer", "approval": null`), "exactly one"},
+		"null only in do":          {replace(`"agent": "writer"`, `"agent": null`), "not a valid name"},
+		"empty exhausted":          {replace(`"do": {"worker": "check-links"},`, `"do": {"worker": "check-links"}, "exhausted": "",`), "positive max_visits"},
+		"null exhausted":           {replace(`"do": {"worker": "check-links"},`, `"do": {"worker": "check-links"}, "exhausted": null,`), "positive max_visits"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := flow.Decode(test.r)

@@ -58,7 +58,9 @@ const (
 var namePattern = regexp.MustCompile(`^[a-z][a-z0-9]*([._-][a-z0-9]+)*$`)
 
 // Decode reads and validates a definition of at most 1 MiB. It requires one
-// JSON object with no key given twice and no unknown field.
+// JSON object with no key given twice and no unknown field. A field that is
+// given counts as set, even if its value is empty or null. To tell that a
+// definition is larger than the limit, Decode reads one byte past it.
 func Decode(r io.Reader) (Definition, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxDefinitionBytes+1))
 	if err != nil {
@@ -76,10 +78,33 @@ func Decode(r io.Reader) (Definition, error) {
 	if err := dec.Decode(&d); err != nil {
 		return Definition{}, fmt.Errorf("flow: decode definition: %w", err)
 	}
-	if err := d.Validate(); err != nil {
+	var written writtenDefinition
+	if err := json.Unmarshal(data, &written); err != nil {
+		return Definition{}, fmt.Errorf("flow: decode definition: %w", err)
+	}
+	if err := d.validate(written); err != nil {
 		return Definition{}, err
 	}
 	return d, nil
+}
+
+// writtenDefinition records which fields of the states the JSON gives, which a
+// [Definition] cannot tell from their zero values. A field is nil if absent.
+type writtenDefinition struct {
+	States map[string]writtenState `json:"states"`
+}
+
+type writtenState struct {
+	Do        json.RawMessage `json:"do"`
+	On        json.RawMessage `json:"on"`
+	MaxVisits json.RawMessage `json:"max_visits"`
+	Exhausted json.RawMessage `json:"exhausted"`
+}
+
+type writtenDo struct {
+	Agent    json.RawMessage `json:"agent"`
+	Worker   json.RawMessage `json:"worker"`
+	Approval json.RawMessage `json:"approval"`
 }
 
 // Agents returns the names of the agents the steps name, sorted and without
@@ -99,6 +124,11 @@ func (d Definition) Agents() []string {
 // outcomes are checked in sorted order, so the same definition always gives the
 // same error.
 func (d Definition) Validate() error {
+	return d.validate(writtenDefinition{})
+}
+
+// validate is Validate, which also counts the fields written in the JSON as set.
+func (d Definition) validate(written writtenDefinition) error {
 	if !validName(d.ID) {
 		return fmt.Errorf("flow: id %q: not a valid name", d.ID)
 	}
@@ -107,7 +137,7 @@ func (d Definition) Validate() error {
 	}
 	names := slices.Sorted(maps.Keys(d.States))
 	for _, name := range names {
-		if err := d.validateState(name); err != nil {
+		if err := d.validateState(name, written.States[name]); err != nil {
 			return fmt.Errorf("flow: state %q%w", name, err)
 		}
 	}
@@ -122,7 +152,7 @@ func (d Definition) Validate() error {
 
 // validateState checks one state. The error continues a message that names it,
 // so it begins with ": " or with ", outcome".
-func (d Definition) validateState(name string) error {
+func (d Definition) validateState(name string, w writtenState) error {
 	s := d.States[name]
 	if !validName(name) {
 		return errors.New(": not a valid state name")
@@ -131,7 +161,8 @@ func (d Definition) validateState(name string) error {
 		return errors.New(": the name is reserved")
 	}
 	if s.End {
-		if s.Do != nil || s.On != nil || s.MaxVisits != 0 || s.Exhausted != "" {
+		if s.Do != nil || s.On != nil || s.MaxVisits != 0 || s.Exhausted != "" ||
+			w.Do != nil || w.On != nil || w.MaxVisits != nil || w.Exhausted != nil {
 			return errors.New(": an end state has nothing but end")
 		}
 		return nil
@@ -140,10 +171,19 @@ func (d Definition) validateState(name string) error {
 	if s.Do == nil {
 		return errors.New(": no do")
 	}
+	var wd writtenDo
+	if w.Do != nil {
+		if err := json.Unmarshal(w.Do, &wd); err != nil {
+			return fmt.Errorf(": do: %w", err)
+		}
+	}
 	var set []string
-	for _, n := range []string{s.Do.Agent, s.Do.Worker, s.Do.Approval} {
-		if n != "" {
-			set = append(set, n)
+	for _, f := range []struct {
+		name    string
+		written json.RawMessage
+	}{{s.Do.Agent, wd.Agent}, {s.Do.Worker, wd.Worker}, {s.Do.Approval, wd.Approval}} {
+		if f.name != "" || f.written != nil {
+			set = append(set, f.name)
 		}
 	}
 	if len(set) != 1 {
@@ -173,7 +213,7 @@ func (d Definition) validateState(name string) error {
 		return errors.New(": max_visits is negative")
 	case s.MaxVisits > 0 && s.Exhausted == "":
 		return errors.New(": max_visits needs exhausted")
-	case s.MaxVisits == 0 && s.Exhausted != "":
+	case s.MaxVisits == 0 && (s.Exhausted != "" || w.Exhausted != nil):
 		return errors.New(": exhausted needs a positive max_visits")
 	case s.Exhausted == "":
 		return nil
