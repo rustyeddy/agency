@@ -1,0 +1,3 @@
+Release notes, version 2.
+The export command now writes UTF-8 by default. The old --latin1 flag is
+removed. Users upgrading should run their exports again.

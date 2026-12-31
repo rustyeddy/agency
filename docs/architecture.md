@@ -29,6 +29,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | --- | --- |
 | `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `develop` does not use the engine or the service. `plan TARGET` uses `internal/planner` to write a plan and `internal/delivery` to post it. |
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
+| `internal/catalog` | Loads workflow bundles (state machine, agents, skills) and checks them against the operator's file. Runs nothing, and no command uses it yet. See [catalog.md](catalog.md). |
 | `internal/service` | The application boundary for workflow use cases. `Open` builds the runtime, the tools, the journal and the engine from the configuration. It knows nothing about transports. |
 | `internal/transport` | HTTP handler over the service, and the HTTP server loop. Transports must not bypass the service. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |

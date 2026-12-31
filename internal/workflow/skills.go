@@ -48,20 +48,15 @@ func Load(path string) (Config, error) {
 		if strings.TrimSpace(s.Instructions) != "" {
 			continue
 		}
-		name := filepath.Join(s.ID, "SKILL.md")
 		if root == nil {
 			root, err = os.OpenRoot(dir)
 			if err != nil {
 				return c, fmt.Errorf("skill %q: open skills directory %s: %w", s.ID, dir, err)
 			}
 		}
-		data, err := root.ReadFile(name)
+		loaded, err := ReadSkill(root, s.ID)
 		if err != nil {
-			return c, fmt.Errorf("skill %q (%s): %w", s.ID, filepath.Join(dir, name), err)
-		}
-		loaded, err := parseSkill(s.ID, string(data))
-		if err != nil {
-			return c, fmt.Errorf("skill %q (%s): %w", s.ID, filepath.Join(dir, name), err)
+			return c, fmt.Errorf("skill %q (%s): %w", s.ID, filepath.Join(dir, s.ID, "SKILL.md"), err)
 		}
 		c.Skills[i] = loaded
 	}
@@ -70,14 +65,25 @@ func Load(path string) (Config, error) {
 		return c, err
 	}
 	for _, t := range c.Tools {
-		if t.Command != nil {
-			t.Command.resolve(base)
-		}
+		t.Resolve(base)
 	}
 	if c.JournalDir != "" && !filepath.IsAbs(c.JournalDir) {
 		c.JournalDir = filepath.Join(filepath.Dir(path), c.JournalDir)
 	}
 	return c, c.Validate()
+}
+
+// ReadSkill reads and parses <id>/SKILL.md under root, a skills directory.
+func ReadSkill(root *os.Root, id string) (Skill, error) {
+	// Validate the ID before it is used to build a filesystem path.
+	if !validSkillID(id) {
+		return Skill{}, fmt.Errorf("invalid skill id %q", id)
+	}
+	data, err := root.ReadFile(filepath.Join(id, "SKILL.md"))
+	if err != nil {
+		return Skill{}, err
+	}
+	return parseSkill(id, string(data))
 }
 
 func parseSkill(id, text string) (Skill, error) {
