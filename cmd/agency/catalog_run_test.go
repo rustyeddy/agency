@@ -30,6 +30,9 @@ const (
 	writeThenDone    = `{"work": {"do": {"agent": "writer"}, "on": {"ok": "done"}}, "done": {"end": true}}`
 	writeThenApprove = `{"work": {"do": {"agent": "writer"}, "on": {"ok": "approval"}},
 		"approval": {"do": {"approval": "publish"}, "on": {"changes": "work", "granted": "done"}}, "done": {"end": true}}`
+	workThenApprove = `{"work": {"do": {"agent": "writer"}, "on": {"ok": "building"}},
+		"building": {"do": {"worker": "x"}, "on": {"ok": "approval"}},
+		"approval": {"do": {"approval": "publish"}, "on": {"changes": "work", "granted": "done"}}, "done": {"end": true}}`
 )
 
 func newRunRig(t *testing.T, states string, answers ...string) *runRig {
@@ -215,6 +218,7 @@ func TestCatalogRunRefusals(t *testing.T) {
 		"not UTF-8":      {writeThenDone, []string{"--input-file", binary}, "not valid UTF-8"},
 		"no file":        {writeThenDone, []string{"--input-file", filepath.Join(dir, "none")}, "--input-file"},
 		"no terminal":    {writeThenApprove, nil, "must be a terminal"},
+		"worker":         {workThenApprove, nil, `state "building" needs worker "x"`},
 		"no journal":     {writeThenDone, []string{"--journal", ""}, "--journal is required"},
 		"unknown target": {writeThenDone, []string{"--repo", "nope"}, "unknown repository shortcut"},
 	} {

@@ -73,7 +73,7 @@ type stepRecord struct {
 
 	Status     string          `json:"status"` // succeeded, failed or canceled.
 	Outcome    string          `json:"outcome,omitempty"`
-	Reason     string          `json:"reason,omitempty"`
+	Reason     *string         `json:"reason,omitempty"` // Of a succeeded step, even if empty.
 	Output     json.RawMessage `json:"output,omitempty"`
 	Error      string          `json:"error,omitempty"`
 	StartedAt  time.Time       `json:"started_at"`
@@ -112,7 +112,7 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 			if err != nil {
 				return err
 			}
-			rec.Outcome, rec.Reason = answer.Outcome, answer.Reason
+			rec.Outcome, rec.Reason = answer.Outcome, &answer.Reason
 			rec.Output, err = json.Marshal(answer)
 			return err
 		}
@@ -127,7 +127,7 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 			if !slices.Contains(req.Outcomes, d.Outcome) {
 				return fmt.Errorf("approval %s: outcome %q is not one of %q", req.Name, d.Outcome, req.Outcomes)
 			}
-			rec.Outcome, rec.Reason = d.Outcome, d.Reason
+			rec.Outcome, rec.Reason = d.Outcome, &d.Reason
 			rec.Output, err = json.Marshal(struct {
 				Outcome string `json:"outcome"`
 				Reason  string `json:"reason"`
@@ -143,14 +143,20 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 	if err == nil {
 		err = ctx.Err()
 	}
+	// A record of the step's calls that was not written fails it, even if
+	// the step itself went on.
+	broken := r.journal.err()
+	if broken != nil && !errors.Is(err, broken) {
+		err = errors.Join(err, fmt.Errorf("journal: %w", broken))
+	}
 	rec.FinishedAt, rec.ElapsedNS = sw.Stop()
 	rec.Status = stepSucceeded
 	if err != nil {
 		rec.Status, rec.Error = statusFailed, err.Error()
-		if ctx.Err() != nil || errors.Is(err, ErrNotAnswered) {
+		if broken == nil && (ctx.Err() != nil || errors.Is(err, ErrNotAnswered)) {
 			rec.Status = statusCanceled
 		}
-		rec.Outcome, rec.Reason, rec.Output = "", "", nil
+		rec.Outcome, rec.Reason, rec.Output = "", nil, nil
 	}
 	if jerr := r.append("step", fmt.Sprintf("%s/step-%d", runID, req.Step), 1, rec.StartedAt, rec); jerr != nil {
 		err = errors.Join(err, jerr)

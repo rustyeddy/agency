@@ -76,7 +76,7 @@ func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog
 				}
 				o.Checkout, o.GitHub = r.Checkout, r.GitHub
 			}
-			if hasApproval(o.Catalog, o.Workflow) {
+			if needsTerminal(o.Catalog, o.Workflow) {
 				in, ok := terminal(stderr)
 				if !ok {
 					return fmt.Errorf("workflow %q has an approval step: standard input and standard error must be a terminal", o.Workflow)
@@ -127,20 +127,26 @@ func readInput(path string) (string, error) {
 	return string(data), nil
 }
 
-// hasApproval reports whether the workflow has an approval step. An unknown
-// workflow has none; the run refuses it.
-func hasApproval(c catalog.Catalog, id string) bool {
+// needsTerminal reports whether the workflow has an approval step to ask. An
+// unknown workflow and one with a worker step need none: the run refuses them,
+// and says why.
+func needsTerminal(c catalog.Catalog, id string) bool {
+	approval := false
 	for _, b := range c.Bundles {
 		if b.Workflow.ID != id {
 			continue
 		}
 		for _, s := range b.Workflow.States {
-			if s.Do != nil && s.Do.Approval != "" {
-				return true
+			if s.Do == nil {
+				continue
 			}
+			if s.Do.Worker != "" {
+				return false
+			}
+			approval = approval || s.Do.Approval != ""
 		}
 	}
-	return false
+	return approval
 }
 
 // askApproval shows what there is to approve and asks for an outcome, which

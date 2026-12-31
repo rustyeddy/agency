@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -227,13 +228,23 @@ func TestRunReviewAndApproval(t *testing.T) {
 	if got := records(t, o.Journal, "step"); len(got) != len(states) {
 		t.Fatalf("step records = %v", got)
 	}
+	// The reason and content of each step, as the models and operator gave them.
+	reasons := []string{"first", "too thin", "second", "good", "because 1", "third", "fine", "because 2"}
+	contents := []string{"DRAFT-ONE", "", "DRAFT-TWO", "", "", "DRAFT-<THREE>", "", ""}
 	sum := sha256.Sum256([]byte(skillText))
 	for i, state := range states {
 		p := payload(t, o.Journal, "step", fmt.Sprintf("%s/step-%d", res.RunID, i+1), 1)
 		if p["run_id"] != res.RunID || p["step"] != float64(i+1) || p["state"] != state || p["status"] != "succeeded" ||
-			p["outcome"] != outcomes[i] || p["output"].(map[string]any)["outcome"] != outcomes[i] || p["reason"] == "" ||
+			p["outcome"] != outcomes[i] || p["reason"] != reasons[i] ||
 			p["started_at"] == nil || p["finished_at"] == nil || p["elapsed_ns"] == nil || p["error"] != nil {
 			t.Errorf("step %d = %v", i+1, p)
+		}
+		output := map[string]any{"outcome": outcomes[i], "reason": reasons[i]}
+		if state != "approval" {
+			output["output"] = contents[i]
+		}
+		if !reflect.DeepEqual(p["output"], output) {
+			t.Errorf("step %d output = %v, want %v", i+1, p["output"], output)
 		}
 		switch state {
 		case "approval":
@@ -295,9 +306,14 @@ func TestRunReviewAndApproval(t *testing.T) {
 		t.Errorf("approval = %+v", a)
 	}
 
-	var out model.Answer
-	if err := json.Unmarshal(res.Outputs["drafting"], &out); err != nil || out.Output != "DRAFT-<THREE>" {
-		t.Errorf("drafting = %s, %v", res.Outputs["drafting"], err)
+	for state, want := range map[string]model.Answer{
+		"drafting":  {Outcome: "ready", Reason: "third", Output: "DRAFT-<THREE>"},
+		"reviewing": {Outcome: "passed", Reason: "fine"},
+	} {
+		var out model.Answer
+		if err := json.Unmarshal(res.Outputs[state], &out); err != nil || out != want {
+			t.Errorf("%s = %s, %v", state, res.Outputs[state], err)
+		}
 	}
 	var decided map[string]string
 	if err := json.Unmarshal(res.Outputs["approval"], &decided); err != nil || decided["outcome"] != "granted" || decided["reason"] != "because 2" {
@@ -323,8 +339,32 @@ func TestRunReviewAndApproval(t *testing.T) {
 	if last["status"] != "finished" || last["final_state"] != "done" || last["steps"] != float64(8) || last["elapsed_ns"] == nil || last["error"] != nil {
 		t.Errorf("last = %v", last)
 	}
-	if got := records(t, o.Journal, "model_call"); len(got) != 6 {
-		t.Errorf("model calls = %v", got)
+	calls := records(t, o.Journal, "model_call")
+	if len(calls) != 6 {
+		t.Fatalf("model calls = %v", calls)
+	}
+	// One call for each agent step, under the step and state its cost counts for.
+	called := map[float64]bool{}
+	for _, id := range calls {
+		p := payload(t, o.Journal, "model_call", id, 1)
+		step, _ := p["step"].(float64)
+		i := int(step) - 1
+		if i < 0 || i >= len(states) || states[i] == "approval" || called[step] {
+			t.Fatalf("model call %s = %v", id, p)
+		}
+		called[step] = true
+		agent, role := "writer", "Writer"
+		if states[i] == "reviewing" {
+			agent, role = "reviewer", "Reviewer"
+		}
+		if p["run_id"] != res.RunID || p["state"] != states[i] || p["agent_id"] != agent || p["role"] != role ||
+			p["provider"] != "claude" || p["model"] != "m" || p["status"] != "ok" || p["error"] != nil ||
+			p["input_tokens"] != float64(1) || p["output_tokens"] != float64(1) {
+			t.Errorf("model call %s = %v", id, p)
+		}
+	}
+	if got := records(t, o.Journal, "tool_call"); len(got) != 0 {
+		t.Errorf("tool calls = %v", got)
 	}
 
 	if len(events) != 16 {
@@ -369,6 +409,77 @@ func (f failing) Append(r journal.Record) error {
 		return errors.New("disk full")
 	}
 	return f.Journal.Append(r)
+}
+
+// failingStep is a journal that refuses the record of one step.
+type failingStep struct {
+	journal.Journal
+	step string
+}
+
+func (f failingStep) Append(r journal.Record) error {
+	if r.Kind == "step" && strings.HasSuffix(r.ID, "/step-"+f.step) {
+		return errors.New("disk full")
+	}
+	return f.Journal.Append(r)
+}
+
+// A journal that fails is a failed run, also of one that was being canceled.
+func TestJournalFailureOfACanceledStep(t *testing.T) {
+	for _, name := range []string{"not answered", "canceled context"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := newModels(t, answer("ready", "r", "d"), answer("passed", "r", ""))
+			o := options(t, load(t, spec{}), m)
+			o.wrapJournal = func(j journal.Journal) journal.Journal { return failingStep{j, "3"} }
+			o.Approve = func(context.Context, Approval) (Decision, error) {
+				if name == "canceled context" {
+					cancel()
+					return Decision{}, ctx.Err()
+				}
+				return Decision{}, ErrNotAnswered
+			}
+			res, err := Run(ctx, o)
+			ended(t, o, res, err, "failed", "succeeded", "succeeded")
+			if !strings.Contains(err.Error(), "disk full") {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+}
+
+func TestInputIsKeptInTheRunRecord(t *testing.T) {
+	for input, want := range map[string]string{
+		"": "", `"a topic"`: "a topic", "null": "null", ` { "a": 1 } `: `{"a":1}`,
+	} {
+		o := options(t, load(t, spec{}), newModels(t, answer("ready", "r", "d"), answer("passed", "r", "")))
+		o.Input = json.RawMessage(input)
+		res, err := Run(context.Background(), o)
+		if err != nil {
+			t.Fatalf("%q: %v", input, err)
+		}
+		for revision := 1; revision <= 2; revision++ {
+			if got, _ := payload(t, o.Journal, "run", res.RunID, revision)["objective"].(string); got != want {
+				t.Errorf("objective of %q = %q, want %q", input, got, want)
+			}
+		}
+	}
+}
+
+func TestEmptyReasonsAreRecorded(t *testing.T) {
+	o := options(t, load(t, spec{}), newModels(t, answer("ready", "", "d"), answer("passed", "", "")))
+	o.Approve = func(context.Context, Approval) (Decision, error) { return Decision{Outcome: "granted"}, nil }
+	res, err := Run(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for step := 1; step <= 3; step++ {
+		p := payload(t, o.Journal, "step", fmt.Sprintf("%s/step-%d", res.RunID, step), 1)
+		if reason, ok := p["reason"]; !ok || reason != "" {
+			t.Errorf("step %d = %v", step, p)
+		}
+	}
 }
 
 // ended checks a run that did not reach an end state: its result, run record and

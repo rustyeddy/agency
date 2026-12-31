@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"sync/atomic"
 
 	"github.com/rustyeddy/agency/engine"
 	"github.com/rustyeddy/agency/engine/flow"
@@ -98,8 +99,32 @@ type runner struct {
 	def     *engine.Definition[flow.Data]
 	runtime *model.Runtime
 	tools   map[string]workflow.ToolFunc
-	journal journal.Journal
+	journal *watched
 	session *repo.Session // Nil without a repository.
+}
+
+// watched is the run's journal. It remembers the first write that failed, which
+// fails the run whatever else went wrong, and whoever wrote the record.
+type watched struct {
+	journal.Journal
+	failed atomic.Pointer[error]
+}
+
+func (w *watched) Append(rec journal.Record) error {
+	err := w.Journal.Append(rec)
+	if err != nil {
+		first := err // Only a failed write puts an error on the heap.
+		w.failed.CompareAndSwap(nil, &first)
+	}
+	return err
+}
+
+// err is the first write that failed, or nil.
+func (w *watched) err() error {
+	if err := w.failed.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 // prepare does everything that can refuse a run, before anything is written to
@@ -183,9 +208,9 @@ func prepare(ctx context.Context, o Options) (_ *runner, cleanup func(), err err
 	if err != nil {
 		return nil, cleanup, err
 	}
-	r.journal = files
+	r.journal = &watched{Journal: files}
 	if o.wrapJournal != nil {
-		r.journal = o.wrapJournal(files)
+		r.journal.Journal = o.wrapJournal(files)
 	}
 	r.runtime.Journal = r.journal
 	if o.onRuntime != nil {
@@ -223,7 +248,7 @@ func (r *runner) run(ctx context.Context) (Result, error) {
 	switch {
 	case err == nil:
 		res.Status = statusFinished
-	case ctx.Err() != nil || errors.Is(err, ErrNotAnswered):
+	case r.journal.err() == nil && (ctx.Err() != nil || errors.Is(err, ErrNotAnswered)):
 		res.Status, res.Error = statusCanceled, err.Error()
 	default:
 		res.Status, res.Error = statusFailed, err.Error()
@@ -293,11 +318,15 @@ func (r *runner) runRecord(id string, sw workflow.Stopwatch) runRecord {
 	return rec
 }
 
-// objective is the input as text: a JSON string's own, else compact JSON.
+// objective is the input as text: a JSON string's own, else compact JSON. It is
+// empty without an input.
 func objective(input json.RawMessage) string {
-	var s string
-	if len(input) == 0 || json.Unmarshal(input, &s) == nil {
-		return s
+	if len(input) == 0 {
+		return ""
+	}
+	var s *string // Stays nil for null, which is not a string.
+	if json.Unmarshal(input, &s) == nil && s != nil {
+		return *s
 	}
 	var b bytes.Buffer
 	if json.Compact(&b, input) != nil {
