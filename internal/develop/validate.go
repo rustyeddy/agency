@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+
+	"github.com/rustyeddy/agency/internal/llm"
 )
 
 // ValidationState is what a validation came to.
@@ -89,7 +91,7 @@ func (d *delivery) validateRound(ctx context.Context, i int, head string, previo
 		Plan: d.plan, Commit: head, Branch: d.tree.wt.Branch, Path: d.tree.wt.Path, Token: s.Token,
 		Checks: slices.Clone(d.opts.Checks), Previous: previous, Rerun: r.Rerun,
 		Check: func(ctx context.Context) ([]CheckResult, error) {
-			if _, err := d.check(ctx, i, head, r); err != nil {
+			if err := d.check(ctx, i, head, r); err != nil {
 				return nil, keep(err)
 			}
 			return slices.Clone(r.Checks), nil
@@ -98,7 +100,7 @@ func (d *delivery) validateRound(ctx context.Context, i int, head string, previo
 			if !d.passed(head, r) {
 				return Verdict{}, keep(fmt.Errorf("commit %s is not reviewed: not every check has passed on it", head))
 			}
-			if _, err := d.review(ctx, i, head, previous, r); err != nil {
+			if err := d.review(ctx, i, head, previous, r); err != nil {
 				return Verdict{}, keep(err)
 			}
 			return *r.Verdict, nil
@@ -129,4 +131,142 @@ func (d *delivery) validateRound(ctx context.Context, i int, head string, previo
 		return "", errors.New("the validation of commit " + head + " ended " + strconv.Quote(string(state)) + ", which was not recorded")
 	}
 	return state, nil
+}
+
+// check records and runs the checks on head, the commit of round i. A failed
+// check, which the coder can be told about, is recorded as the round's stage; an
+// error ends the run.
+func (d *delivery) check(ctx context.Context, i int, head string, r *Round) error {
+	d.checkStarts++
+	if err := d.save(stepChecks); err != nil {
+		return err
+	}
+	failed, err := d.runChecks(ctx, head, r)
+	if failed {
+		d.stages[i] = stageCheckFailed
+	}
+	return d.saveResult(err)
+}
+
+func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, error) {
+	t := d.tree
+	// Looked at after each check: a later one could pass on what an earlier one
+	// changed, and put it back.
+	var changed error
+	opts := d.opts.CheckOptions
+	opts.afterEach = func(c Check) error {
+		if err := t.intact(ctx, head); err != nil {
+			changed = fmt.Errorf("after check %q: %w", c.Argv, err)
+		}
+		return changed
+	}
+	results, cerr := RunChecks(ctx, t.wt.Path, d.opts.Checks, opts)
+	r.Checks = results
+	// A check that ran because HEAD had moved says nothing about head, and is
+	// not recorded.
+	for i, res := range results {
+		if res.Commit != head {
+			r.Checks = results[:i]
+			return false, errors.Join(final(fmt.Errorf("check %q ran on commit %s, not %s", res.Argv, res.Commit, head)), cerr)
+		}
+	}
+	if ctx.Err() != nil {
+		return false, errors.Join(ctx.Err(), cerr)
+	}
+	if changed != nil {
+		return false, cerr // It wraps changed.
+	}
+	if cerr == nil {
+		return false, nil
+	}
+	if errors.Is(cerr, ErrCheckNotRun) || errors.Is(cerr, errCheckNotStarted) ||
+		len(results) == 0 || results[len(results)-1].Err == "" {
+		return false, fmt.Errorf("the checks could not be run: %w", cerr)
+	}
+	return true, nil
+}
+
+// review has head, the commit of round i, reviewed. A review with blocking
+// findings is recorded as the round's stage.
+func (d *delivery) review(ctx context.Context, i int, head string, previous []Finding, r *Round) error {
+	t := d.tree
+	diff, err := t.diff(ctx, head)
+	if err != nil {
+		return err
+	}
+	in := ReviewInput{Plan: d.plan, Base: d.plan.Base, Commit: head, Diff: diff, Checks: r.Checks, Previous: previous, Rerun: r.Rerun}
+	if d.revision != nil {
+		in.Amendments = d.revision.Amendments
+	}
+	var res ReviewResult
+	planErr := d.planOut["reviewer"]
+	if planErr == nil {
+		if err := d.allow(ctx); err != nil {
+			return err
+		}
+		if err := d.startCall(stepReview, "reviewer"); err != nil {
+			return err
+		}
+		var rerr error
+		res, rerr = d.reviewer.Review(ctx, in)
+		err = d.account("reviewer", res.Billing, res.CostUSD, res.Model, res.Served, rerr)
+		if d.fallsBack("reviewer", err) {
+			planErr = err
+			if serr := d.saveResult(nil); serr != nil {
+				return errors.Join(serr, err)
+			}
+		}
+	}
+	if planErr != nil {
+		res, err = d.paidReview(ctx, in, planErr)
+	}
+	if err == nil {
+		err = d.verdict(ctx, head, res.Answer, r)
+	}
+	if err == nil && len(blocking(r.Verdict.Findings)) > 0 {
+		d.stages[i] = stageBlocked
+	}
+	// The round workflow takes a recorded verdict as the review's result, so none
+	// is kept of a review that something failed after.
+	if err != nil && !isFinal(err) {
+		r.Verdict = nil
+	}
+	return d.saveResult(err)
+}
+
+// paidReview is the paid route's call of the reviewer. Its result is not yet
+// recorded.
+func (d *delivery) paidReview(ctx context.Context, in ReviewInput, planErr error) (ReviewResult, error) {
+	var none ReviewResult
+	if err := d.allow(ctx); err != nil {
+		return none, paidStop(planErr, err)
+	}
+	quote, err := d.opts.PaidReviewer.QuoteReview(ctx, in)
+	if err != nil {
+		return none, paidStop(planErr, err)
+	}
+	room, err := d.afford("reviewer", quote)
+	if err != nil {
+		return none, paidStop(planErr, err)
+	}
+	if err := d.startCall(stepReview, "reviewer"); err != nil {
+		return none, err
+	}
+	res, rerr := d.opts.PaidReviewer.ReviewPaid(ctx, in, room)
+	return res, d.account("reviewer", llm.BillingMetered, res.CostUSD, res.Model, res.Served, rerr)
+}
+
+// verdict reads the reviewer's answer about head into r.
+func (d *delivery) verdict(ctx context.Context, head, answer string, r *Round) error {
+	v, err := parseVerdict(answer, head)
+	if err != nil {
+		err = fmt.Errorf("the review is unusable: %w", err)
+	} else {
+		r.Verdict = &v
+	}
+	// Whatever the answer; also the last look before an approval is returned.
+	if ierr := d.tree.intact(ctx, head); ierr != nil {
+		err = errors.Join(err, fmt.Errorf("after the review: %w", ierr))
+	}
+	return err
 }
