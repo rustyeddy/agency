@@ -1,0 +1,79 @@
+#+Title: Web Content Workflow
+
+Develop and publish Markdown articles for Hugo websites. Use Google
+Sheets to track ideas, keyword research and track page views and
+analytics. GitHub to track article drafts, assets, and release
+approvals.
+
+* 1. Research and Select a Topic
+
+** Keyword Research
+- Capture article ideas and candidate keywords in Google Sheets.
+- Note the reader, what they are searching for, and the question the article
+  should answer. Check whether the site already covers the topic.
+*** TODO Create Keyword Research Guide
+See Keysearch.co SEO crash course and other materials.
+
+** Select a Topic
+- Choose a topic from the Sheet. Record its primary keyword and any supporting
+  keywords, along with a short description of what the article should cover.
+
+* 2. Prepare the Article
+
+- Choose a working title, URL slug, Hugo section, category, and tags. Decide
+  where the article belongs on the site and how readers will find it.
+- Create the Markdown file with the site's front matter and set =draft: true=.
+- Commit the draft to a GitHub branch. Preview it with Hugo drafts enabled to
+  verify that the front matter, section, and URL work as intended.
+
+* 3. Outline and Plan Visuals
+
+- Outline the article around the reader's question. Identify key points,
+  sources to verify, and useful links to related pages on the site.
+- Plan each visual: what it should explain, where it belongs, and whether to
+  find an existing image, generate one, or create a diagram or graphic.
+- Edit and approve the outline before drafting the full article.
+
+* 4. Draft and Edit
+
+- Write the article in Markdown from the approved outline. Add internal and
+  external links as needed and check factual claims against their sources.
+- Find, generate, or create the planned visuals. For externally sourced
+  images, record the source, usage rights, and any required credit.
+- Add the images to the draft with descriptive alt text and any needed captions.
+- Edit and proofread the article, then make a final editorial pass with the
+  text and visuals together.
+
+* 5. Verify and Release
+
+** Verify the Draft
+- Preview the article with Hugo drafts enabled. Check the page on desktop and
+  mobile, including image placement, cropping, and legibility.
+- Resize and compress images for their intended display sizes. Use a suitable
+  format for the asset: for example, WebP or JPEG for photos and SVG for vector
+  graphics. WebM is a video format.
+- Check that internal links resolve and that external links go to the intended
+  pages. Verify the title, URL, front matter, alt text, and image credits.
+- When the article is ready to publish, clear the draft flag and verify it
+  appears in a normal Hugo build.
+
+** Publish through GitHub
+- Open a pull request with the final article and its assets. Include a preview
+  or a way for the reviewer to build it locally.
+- Review and approve the pull request. Merge after the required checks pass.
+- Verify that the published article loads at its intended URL.
+
+* 6. Promote the Article
+
+** TODO How to promote
+
+* First Agency Implementation
+
+Start with article preparation only. Take one selected topic and its keywords
+from the Sheet by hand. Given that input and the target Hugo site, create the
+Markdown draft with front matter, commit it to a GitHub branch, and verify
+that Hugo renders it in draft mode.
+
+Reuse Agency's existing GitHub and run-recording capabilities. Add automated
+keyword research, outline approval, and image sourcing or generation later,
+one step at a time.

@@ -26,3 +26,6 @@ Applications control embedded lifecycles and can register native Go code.
 Remote clients select definitions installed on the server. We must maintain
 public API compatibility and test both implementations of the shared contract.
 Wire format, authentication and daemon packaging need separate decisions.
+
+[ADR 0008](0008-external-workflows.md) makes most of those decisions, and amends
+this one: remote clients may also register definitions, as data only.
