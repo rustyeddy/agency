@@ -256,6 +256,9 @@ func TestStepsOfOneAgentShareTheRunsLimits(t *testing.T) {
 		t.Fatalf("calls=%d err=%v", len(a.reqs), err)
 	}
 	r.FinishRun("run1")
+	// The released ledger numbers calls from 1 again, and the journal already
+	// holds those records of this run, so this call is not journaled.
+	r.Journal = nil
 	if _, err := r.Answer(context.Background(), second, callTool); err != nil {
 		t.Fatalf("after FinishRun: %v", err)
 	}
