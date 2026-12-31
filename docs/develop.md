@@ -380,6 +380,12 @@ nothing ends the run.
 A run with a dollar cap and a call of unknown cost cannot be resumed, whatever its
 outcome (see [Paid fallback](#paid-fallback)).
 
+While a run is going, `start` and `resume` print its progress on stderr: a line
+as each coder call, format command, check and review starts, for each commit and
+verdict, and, about once a minute during a long stage, one that it is still
+running. Stdout is unchanged and holds the report alone. Lines may be dropped if
+stderr is not being read, and they are not a stable interface for scripts.
+
 After a run you can resume, `start` and `resume` print the command on stderr.
 `resume` uses the recorded plan, checks, format commands and check image in a **new**
 worktree, on the run's branch with `-r2`, `-r3` and so on added; edits that were

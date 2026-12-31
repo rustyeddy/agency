@@ -70,11 +70,23 @@ func TestPaidCoderTakesOverOnceAndStays(t *testing.T) {
 		func(in ReviewInput) string { return blockedAnswer(in.Commit, "no") },
 		func(in ReviewInput) string { return approval(in.Commit) },
 	}
+	var events []Event
+	p.opts.Progress = gather(t, &events)
 	report, err := p.deliver(t, context.Background())
 	want(t, report, err, OutcomeApproved, "")
 	got := billings(report)
 	if !slices.Equal(got, []string{"coder:plan", "coder:metered", "reviewer:plan", "coder:metered", "reviewer:plan"}) || plan != 1 || p.paid != 0 {
 		t.Fatalf("calls %v, %d plan coder calls", got, plan)
+	}
+	for _, e := range []Event{
+		StageEnded{Round: 1, Stage: StageCoder, Failed: true},
+		StageStarted{Round: 1, Stage: StageCoder, Model: PaidCoderModel, Paid: true},
+		StageStarted{Round: 2, Stage: StageCoder, Model: PaidCoderModel, Paid: true},
+		StageEnded{Round: 2, Stage: StageCoder},
+	} {
+		if !reported(events, e) {
+			t.Errorf("no %#v in %#v", e, events)
+		}
 	}
 	if !p.tasks[0].Partial || p.tasks[1].Partial || p.tasks[1].Feedback == nil {
 		t.Errorf("tasks = %+v", p.tasks)
@@ -107,11 +119,17 @@ func TestPaidReviewerTakesOverOnceAndStays(t *testing.T) {
 		}
 		return ReviewResult{Answer: answer, CostUSD: usd(0.25)}, nil
 	}}
+	var events []Event
+	p.opts.Progress = gather(t, &events)
 	report, err := p.deliver(t, context.Background())
 	want(t, report, err, OutcomeApproved, "")
 	got := billings(report)
 	if !slices.Equal(got, []string{"coder:plan", "reviewer:plan", "reviewer:metered", "coder:plan", "reviewer:metered"}) || plan != 1 || p.paid != 2 {
 		t.Fatalf("calls %v, %d plan reviews, %d paid", got, plan, p.paid)
+	}
+	if !reported(events, StageStarted{Round: 1, Stage: StageReviewer, Model: PaidReviewerModel, Paid: true}) ||
+		!reported(events, Reviewed{Round: 1, Verdict: VerdictBlocked, Findings: 1}) {
+		t.Errorf("events: %#v", events)
 	}
 }
 

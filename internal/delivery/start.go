@@ -35,6 +35,8 @@ type RunOptions struct {
 	// Begun, if not nil, is called once, when all checks have passed and
 	// just before the work starts.
 	Begun func(Begun)
+	// Progress is as in develop.DeliverOptions.
+	Progress func(develop.Event)
 }
 
 // Begun is where a run that starts keeps its work.
@@ -365,7 +367,8 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	}
 	if start.Recover != nil {
 		opts := develop.ResumeOptions{Journal: j, MaxCalls: req.MaxCalls, Timeout: req.Timeout,
-			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate, Rounds: roundRunner{dir}}
+			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate, Rounds: roundRunner{dir},
+			Progress: req.Progress}
 		if req.Paid != nil {
 			opts.MaxUSD = req.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
 		}
@@ -375,6 +378,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		Dir: worktree, Checks: asChecks(start.Checks), Format: asChecks(start.Format), CheckOptions: start.CheckOptions, Journal: j,
 		MaxCalls: req.MaxCalls, Timeout: req.Timeout, MaxUSD: start.MaxUSD,
 		PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate, Rounds: roundRunner{dir},
+		Progress: req.Progress,
 	})
 }
 
@@ -435,7 +439,7 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 	resume := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: opts.MaxCalls, Timeout: opts.Timeout,
 		Validate: func(ctx context.Context, v develop.Validation) (develop.ValidationState, error) {
 			return Validate(ctx, dir, v)
-		}, Rounds: roundRunner{dir}}
+		}, Rounds: roundRunner{dir}, Progress: opts.Progress}
 	if opts.Paid != nil {
 		resume.MaxUSD = opts.Paid.MaxUSD // Zero, if not given, keeps the recorded cap.
 		resume.PaidCoder, resume.PaidReviewer = s.paidAgents(opts.CoderImage, opts.Paid.KeyEnv)

@@ -263,6 +263,7 @@ func (h *roundHost) Commit(ctx context.Context, s rounds.Step) (rounds.Committed
 	if serr := d.save(stepNone); serr != nil {
 		return res, h.keep(errors.Join(serr, err))
 	}
+	d.emit(Committed{Round: s.Round, Commit: sha})
 	if err == nil && live {
 		err = t.intact(ctx, sha)
 	}

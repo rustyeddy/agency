@@ -105,6 +105,11 @@ type DeliverOptions struct {
 	// workflow, which the run records before its first effect; see Resume. It is
 	// not recorded itself.
 	Rounds RoundRunner
+
+	// Progress, if not nil, is told what the run is doing. It is optional and
+	// not recorded. The run calls it synchronously, so it must return at once; it
+	// has no way to fail a run.
+	Progress func(Event)
 }
 
 // Round is what one round of a delivery did. Fields of steps it did not reach
@@ -581,7 +586,10 @@ func (d *delivery) implement(ctx context.Context, round int, head string, feedba
 		if err := d.startCall(stepCoder, "coder"); err != nil {
 			return "", "", err
 		}
+		d.emit(StageStarted{Round: round + 1, Stage: StageCoder, Model: modelOf(d.coder)})
+		began := time.Now()
 		res, cerr := d.coder.Code(ctx, t.wt.Path, task)
+		d.emit(StageEnded{Round: round + 1, Stage: StageCoder, Elapsed: time.Since(began), Failed: cerr != nil})
 		r.Summary = res.Summary
 		if err := d.saveResult(d.account("coder", res.Billing, res.CostUSD, res.Model, res.Served, cerr)); err != nil {
 			if !d.fallsBack("coder", err) {
@@ -595,7 +603,7 @@ func (d *delivery) implement(ctx context.Context, round int, head string, feedba
 		}
 	}
 	if planErr != nil {
-		if err := d.paidCode(ctx, task, planErr, r); err != nil {
+		if err := d.paidCode(ctx, round+1, task, planErr, r); err != nil {
 			return "", "", err
 		}
 	}
@@ -606,7 +614,7 @@ func (d *delivery) implement(ctx context.Context, round int, head string, feedba
 	if err := d.inspect(ctx, "the coder", head, nested, ignored); err != nil {
 		return "", "", err
 	}
-	if err := d.format(ctx, head, nested, ignored, r); err != nil {
+	if err := d.format(ctx, round+1, head, nested, ignored, r); err != nil {
 		return "", "", err
 	}
 	what := "round"
@@ -622,7 +630,7 @@ func (d *delivery) implement(ctx context.Context, round int, head string, feedba
 }
 
 // paidCode is the paid route's call of the coder.
-func (d *delivery) paidCode(ctx context.Context, task Task, planErr error, r *Round) error {
+func (d *delivery) paidCode(ctx context.Context, round int, task Task, planErr error, r *Round) error {
 	if err := d.allow(ctx); err != nil {
 		return paidStop(planErr, err)
 	}
@@ -637,7 +645,10 @@ func (d *delivery) paidCode(ctx context.Context, task Task, planErr error, r *Ro
 	if err := d.startCall(stepCoder, "coder"); err != nil {
 		return err
 	}
+	d.emit(StageStarted{Round: round, Stage: StageCoder, Model: PaidCoderModel, Paid: true})
+	began := time.Now()
 	res, cerr := d.opts.PaidCoder.CodePaid(ctx, d.tree.wt.Path, task, room)
+	d.emit(StageEnded{Round: round, Stage: StageCoder, Elapsed: time.Since(began), Failed: cerr != nil})
 	r.Summary = res.Summary
 	return d.saveResult(d.account("coder", llm.BillingMetered, res.CostUSD, res.Model, res.Served, cerr))
 }
@@ -647,7 +658,7 @@ func (d *delivery) paidCode(ctx context.Context, task Task, planErr error, r *Ro
 // a command failed. It fails if they did what inspect refuses, or changed more
 // than the content of files that this run has changed. nested and ignored are as
 // for inspect, which must have passed.
-func (d *delivery) format(ctx context.Context, head string, nested, ignored map[string]bool, r *Round) error {
+func (d *delivery) format(ctx context.Context, round int, head string, nested, ignored map[string]bool, r *Round) error {
 	if len(d.opts.Format) == 0 {
 		return nil
 	}
@@ -660,7 +671,7 @@ func (d *delivery) format(ctx context.Context, head string, nested, ignored map[
 	if err != nil || len(changed) == 0 {
 		return err
 	}
-	results, ferr := RunChecks(ctx, t.wt.Path, d.opts.Format, d.opts.CheckOptions)
+	results, ferr := RunChecks(ctx, t.wt.Path, d.opts.Format, d.observed(d.opts.CheckOptions, round, StageFormat))
 	if len(results) == 0 && ferr != nil {
 		results = []CheckResult{{Argv: slices.Clone(d.opts.Format[0].Argv), ExitCode: -1, Commit: head, Err: ferr.Error()}}
 	}

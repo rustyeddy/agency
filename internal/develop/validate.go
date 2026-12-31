@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/rustyeddy/agency/internal/llm"
 )
@@ -141,19 +142,19 @@ func (d *delivery) check(ctx context.Context, i int, head string, r *Round) erro
 	if err := d.save(stepChecks); err != nil {
 		return err
 	}
-	failed, err := d.runChecks(ctx, head, r)
+	failed, err := d.runChecks(ctx, i, head, r)
 	if failed {
 		d.stages[i] = stageCheckFailed
 	}
 	return d.saveResult(err)
 }
 
-func (d *delivery) runChecks(ctx context.Context, head string, r *Round) (bool, error) {
+func (d *delivery) runChecks(ctx context.Context, i int, head string, r *Round) (bool, error) {
 	t := d.tree
 	// Looked at after each check: a later one could pass on what an earlier one
 	// changed, and put it back.
 	var changed error
-	opts := d.opts.CheckOptions
+	opts := d.observed(d.opts.CheckOptions, i+1, StageCheck)
 	opts.afterEach = func(c Check) error {
 		if err := t.intact(ctx, head); err != nil {
 			changed = fmt.Errorf("after check %q: %w", c.Argv, err)
@@ -207,8 +208,11 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 		if err := d.startCall(stepReview, "reviewer"); err != nil {
 			return err
 		}
+		d.emit(StageStarted{Round: i + 1, Stage: StageReviewer, Model: modelOf(d.reviewer)})
+		began := time.Now()
 		var rerr error
 		res, rerr = d.reviewer.Review(ctx, in)
+		d.emit(StageEnded{Round: i + 1, Stage: StageReviewer, Elapsed: time.Since(began), Failed: rerr != nil})
 		err = d.account("reviewer", res.Billing, res.CostUSD, res.Model, res.Served, rerr)
 		if d.fallsBack("reviewer", err) {
 			planErr = err
@@ -218,7 +222,7 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 		}
 	}
 	if planErr != nil {
-		res, err = d.paidReview(ctx, in, planErr)
+		res, err = d.paidReview(ctx, i+1, in, planErr)
 	}
 	if err == nil {
 		err = d.verdict(ctx, head, res.Answer, r)
@@ -231,12 +235,19 @@ func (d *delivery) review(ctx context.Context, i int, head string, previous []Fi
 	if err != nil && !isFinal(err) {
 		r.Verdict = nil
 	}
-	return d.saveResult(err)
+	reviewed := err == nil && r.Verdict != nil
+	if serr := d.saveResult(err); serr != nil {
+		return serr
+	}
+	if reviewed {
+		d.emit(Reviewed{Round: i + 1, Verdict: r.Verdict.Verdict, Findings: len(r.Verdict.Findings)})
+	}
+	return nil
 }
 
 // paidReview is the paid route's call of the reviewer. Its result is not yet
 // recorded.
-func (d *delivery) paidReview(ctx context.Context, in ReviewInput, planErr error) (ReviewResult, error) {
+func (d *delivery) paidReview(ctx context.Context, round int, in ReviewInput, planErr error) (ReviewResult, error) {
 	var none ReviewResult
 	if err := d.allow(ctx); err != nil {
 		return none, paidStop(planErr, err)
@@ -252,7 +263,10 @@ func (d *delivery) paidReview(ctx context.Context, in ReviewInput, planErr error
 	if err := d.startCall(stepReview, "reviewer"); err != nil {
 		return none, err
 	}
+	d.emit(StageStarted{Round: round, Stage: StageReviewer, Model: PaidReviewerModel, Paid: true})
+	began := time.Now()
 	res, rerr := d.opts.PaidReviewer.ReviewPaid(ctx, in, room)
+	d.emit(StageEnded{Round: round, Stage: StageReviewer, Elapsed: time.Since(began), Failed: rerr != nil})
 	return res, d.account("reviewer", llm.BillingMetered, res.CostUSD, res.Model, res.Served, rerr)
 }
 

@@ -42,6 +42,9 @@ type ResumeOptions struct {
 
 	// Rounds is required, as in DeliverOptions.
 	Rounds RoundRunner
+
+	// Progress is as in DeliverOptions.
+	Progress func(Event)
 }
 
 // takesRounds fails if d, a restored run, cannot go on with the rounds of opts.
@@ -138,7 +141,7 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Validate = opts.Dir, opts.Journal, opts.Validate
-	d.opts.Rounds = opts.Rounds
+	d.opts.Rounds, d.opts.Progress = opts.Rounds, opts.Progress
 	if err := recordable(d.plan, d.approval, d.opts); err != nil {
 		return nil, err
 	}
@@ -296,7 +299,7 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 	}
 	d.opts.PaidCoder, d.opts.PaidReviewer = opts.PaidCoder, opts.PaidReviewer
 	d.opts.Dir, d.opts.Journal, d.opts.Admit = d.sessions[0].Path, opts.Journal, opts.Admit
-	d.opts.Validate, d.opts.Rounds = opts.Validate, opts.Rounds
+	d.opts.Validate, d.opts.Rounds, d.opts.Progress = opts.Validate, opts.Rounds, opts.Progress
 	if err := Verify(d.plan, d.approval); err != nil {
 		return nil, err
 	}
