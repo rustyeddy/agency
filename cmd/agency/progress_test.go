@@ -131,7 +131,9 @@ func TestProgressNeverStalls(t *testing.T) {
 		t.Errorf("sending took %s", took)
 	}
 	began = time.Now()
-	p.close()
+	if p.close() {
+		t.Error("close says that a stuck printer ended")
+	}
 	if took := time.Since(began); took > progressWait+5*time.Second {
 		t.Errorf("close took %s", took)
 	}

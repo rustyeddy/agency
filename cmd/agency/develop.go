@@ -253,15 +253,21 @@ func (f *developFlags) runOptions(paid *delivery.Paid, progress *progressPrinter
 }
 
 // withProgress runs a start or a resume with a printer of its progress on
-// stderr, which is done with when it returns.
-func withProgress(stderr io.Writer, run func(*progressPrinter) (develop.Report, error)) (develop.Report, error) {
+// stderr and, once the printer is done with, says how the run ended.
+func (f *developFlags) withProgress(stdout, stderr io.Writer, run func(*progressPrinter) (develop.Report, error)) error {
 	// Without this, writing to a closed pipe on stderr would kill the process.
 	pipe := make(chan os.Signal, 1)
 	signal.Notify(pipe, syscall.SIGPIPE)
 	defer signal.Stop(pipe)
 	progress := newProgressPrinter(stderr)
-	defer progress.close()
-	return run(progress)
+	report, err := run(progress)
+	// A printer that did not end is stuck writing stderr: nothing more can be
+	// said there, neither safely nor in order.
+	var after io.Writer = io.Discard
+	if progress.close() {
+		after = boundedWriter{stderr}
+	}
+	return f.ran(stdout, after, report, err)
 }
 
 // runError says, for the command, what an error of a start or a resume means.
@@ -366,11 +372,10 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 		}
 		approver = u.Username
 	}
-	report, err := withProgress(stderr, func(progress *progressPrinter) (develop.Report, error) {
+	return f.withProgress(stdout, stderr, func(progress *progressPrinter) (develop.Report, error) {
 		req.RunOptions = f.runOptions(paid, progress)
 		return f.service().ApplyStart(ctx, req, f.approve, approver)
 	})
-	return f.ran(stdout, stderr, report, err)
 }
 
 func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr io.Writer) error {
@@ -381,10 +386,9 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 	if err != nil {
 		return err
 	}
-	report, err := withProgress(stderr, func(progress *progressPrinter) (develop.Report, error) {
+	return f.withProgress(stdout, stderr, func(progress *progressPrinter) (develop.Report, error) {
 		return f.service().Resume(ctx, runID, f.runOptions(paid, progress))
 	})
-	return f.ran(stdout, stderr, report, err)
 }
 
 // ran says how a start or a resume ended.

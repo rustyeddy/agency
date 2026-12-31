@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rustyeddy/agency/internal/delivery"
@@ -39,6 +40,8 @@ type progressPrinter struct {
 	interval time.Duration
 	items    chan progressItem
 	done     chan struct{} // Closed when the goroutine has ended.
+
+	abandoned atomic.Bool // Set when close gave up: nothing more is written.
 
 	mu     sync.Mutex // Guards closed and the closing of items.
 	closed bool
@@ -87,8 +90,10 @@ func (p *progressPrinter) announce(b delivery.Begun) {
 	}
 }
 
-// close stops the printer, waiting a while for what was queued to be written.
-func (p *progressPrinter) close() {
+// close stops the printer, waiting a while for what was queued to be written. It
+// reports whether the printer ended, so that w is free for others. If not, what
+// is still queued is dropped.
+func (p *progressPrinter) close() bool {
 	p.mu.Lock()
 	if !p.closed {
 		p.closed = true
@@ -97,8 +102,28 @@ func (p *progressPrinter) close() {
 	p.mu.Unlock()
 	select {
 	case <-p.done:
+		return true
+	case <-time.After(progressWait):
+		p.abandoned.Store(true)
+		return false
+	}
+}
+
+// boundedWriter waits only a while for each write to w, and ignores its errors.
+// A write that takes longer is left behind.
+type boundedWriter struct{ w io.Writer }
+
+func (b boundedWriter) Write(p []byte) (int, error) {
+	text, written := string(p), make(chan struct{})
+	go func() {
+		defer close(written)
+		_, _ = io.WriteString(b.w, text)
+	}()
+	select {
+	case <-written:
 	case <-time.After(progressWait):
 	}
+	return len(p), nil
 }
 
 func (p *progressPrinter) run() {
@@ -135,13 +160,16 @@ func (p *progressPrinter) run() {
 			if item.event != nil {
 				text = progressLine(item.event)
 			}
-			if text != "" {
+			if text != "" && !p.abandoned.Load() {
 				_, _ = io.WriteString(p.w, text)
 			}
 			if item.written != nil {
 				close(item.written)
 			}
 		case <-tick:
+			if p.abandoned.Load() {
+				continue
+			}
 			_, _ = fmt.Fprintf(p.w, "round %d: %s still running (%s)\n",
 				open.Round, stageName(open.Stage, open.Argv), elapsed(time.Since(began)))
 		}
