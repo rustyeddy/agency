@@ -162,6 +162,35 @@ func TestUnknownOutcomeIsNotReplayed(t *testing.T) {
 	}
 }
 
+// cancellingHost cancels the request while its checks run, which still pass.
+type cancellingHost struct {
+	*validationTestHost
+	cancel context.CancelFunc
+}
+
+func (h cancellingHost) Check(ctx context.Context, p ValidationPins) (ValidationCheckResult, error) {
+	h.cancel()
+	return h.validationTestHost.Check(ctx, p)
+}
+
+func TestCancelledRequestKeepsCheckResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := passing()
+	w := validationTestOpen(t, t.TempDir(), cancellingHost{h, cancel})
+	s, err := w.Request(ctx, validationTestPins())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if s.State != ValidationReviewing || s.Check == nil || h.reviews != 0 {
+		t.Fatalf("%+v, %d reviews", s, h.reviews)
+	}
+	s, err = w.Request(t.Context(), validationTestPins())
+	if err != nil || s.State != ValidationApproved || h.checks != 1 || h.reviews != 1 {
+		t.Fatalf("%s, %d checks, %d reviews: %v", s.State, h.checks, h.reviews, err)
+	}
+}
+
 func TestValidationOtherPinsAreRefused(t *testing.T) {
 	h := passing()
 	w := validationTestOpen(t, t.TempDir(), h)
