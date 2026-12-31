@@ -1,7 +1,8 @@
 # Agency SDK architecture
 
 **Design direction:** [ADR 0001](adr/0001-sdk-first.md). Apart from the
-`engine` package, the package names and interfaces below are proposals. See
+packages listed as implemented, the package names and interfaces below are
+proposals. See
 [architecture](architecture.md) for what ships today and the
 [ADR index](adr/README.md) for decisions and their status.
 
@@ -51,6 +52,7 @@ These are the packages of the SDK described here that are implemented:
 | Package | Responsibility |
 | --- | --- |
 | `engine` | Typed transition tables, guards and staged decisions, with event envelopes and action descriptions; callable without a dispatcher ([ADR 0004](adr/0004-state-machine-api.md)) |
+| `engine/flow` | Workflows defined as JSON data, with agent, worker and approval steps: strict validation and compilation to an `engine.Definition` ([the format](event-state-engine.md#workflows-as-data)) |
 | `accounting` | Model-call accounting: count an attempted call, account its result, and total calls, tokens and metered cost for a caller's budget decisions |
 
 `accounting` imports only the standard library. It holds no limits, admission

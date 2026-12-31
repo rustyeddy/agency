@@ -1,0 +1,277 @@
+// Package flow defines a workflow as data: a JSON state machine whose steps
+// name agents, workers and approvals. A [Definition] is validated strictly and
+// compiled to an [engine.Definition]. See docs/adr/0008-external-workflows.md.
+//
+// Entering a state requests its one action, and the outcomes declared by the
+// state are the only events it accepts in reply. The package performs no I/O,
+// reads no clock and calls no model: the host executes the actions.
+//
+// The package does not check who sent an event. A host must accept the outcome
+// of an approval only from the operator: not from an agent, a worker or any
+// other source that could grant itself approval.
+package flow
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"regexp"
+	"slices"
+
+	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/internal/strictjson"
+)
+
+// Definition is a workflow as data.
+type Definition struct {
+	ID      string           `json:"id"`
+	Version string           `json:"version"`
+	Initial string           `json:"initial"`
+	States  map[string]State `json:"states"`
+}
+
+// State is one state of a workflow. An end state has only End set. Any other
+// state has a Do and at least one outcome in On.
+type State struct {
+	Do        *Do               `json:"do,omitempty"`
+	On        map[string]string `json:"on,omitempty"` // Outcome to next state.
+	End       bool              `json:"end,omitempty"`
+	MaxVisits int               `json:"max_visits,omitempty"`
+	Exhausted string            `json:"exhausted,omitempty"` // Entered instead, after MaxVisits.
+}
+
+// Do names who does the step. Exactly one field is set.
+type Do struct {
+	Agent    string `json:"agent,omitempty"`
+	Worker   string `json:"worker,omitempty"`
+	Approval string `json:"approval,omitempty"`
+}
+
+const (
+	maxDefinitionBytes = 1 << 20
+	maxNameBytes       = 63
+)
+
+var namePattern = regexp.MustCompile(`^[a-z][a-z0-9]*([._-][a-z0-9]+)*$`)
+
+// Decode reads and validates a definition of at most 1 MiB. It requires one
+// JSON object with no key given twice and no unknown field.
+func Decode(r io.Reader) (Definition, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxDefinitionBytes+1))
+	if err != nil {
+		return Definition{}, fmt.Errorf("flow: read definition: %w", err)
+	}
+	if len(data) > maxDefinitionBytes {
+		return Definition{}, fmt.Errorf("flow: definition is larger than %d bytes", maxDefinitionBytes)
+	}
+	if err := strictjson.CheckObject(data); err != nil {
+		return Definition{}, fmt.Errorf("flow: decode definition: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var d Definition
+	if err := dec.Decode(&d); err != nil {
+		return Definition{}, fmt.Errorf("flow: decode definition: %w", err)
+	}
+	if err := d.Validate(); err != nil {
+		return Definition{}, err
+	}
+	return d, nil
+}
+
+// Agents returns the names of the agents the steps name, sorted and without
+// duplicates.
+func (d Definition) Agents() []string {
+	var names []string
+	for _, s := range d.States {
+		if s.Do != nil && s.Do.Agent != "" {
+			names = append(names, s.Do.Agent)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// Validate reports the first thing wrong with the definition. States and
+// outcomes are checked in sorted order, so the same definition always gives the
+// same error.
+func (d Definition) Validate() error {
+	if !validName(d.ID) {
+		return fmt.Errorf("flow: id %q: not a valid name", d.ID)
+	}
+	if !validVersion(d.Version) {
+		return fmt.Errorf("flow: version %q: need 1 to %d bytes of printable ASCII without spaces", d.Version, maxNameBytes)
+	}
+	names := slices.Sorted(maps.Keys(d.States))
+	for _, name := range names {
+		if err := d.validateState(name); err != nil {
+			return fmt.Errorf("flow: state %q%w", name, err)
+		}
+	}
+	if _, ok := d.States[d.Initial]; !ok {
+		return fmt.Errorf("flow: initial state %q is not declared", d.Initial)
+	}
+	if err := d.checkReachable(names); err != nil {
+		return err
+	}
+	return d.checkCycles(names)
+}
+
+// validateState checks one state. The error continues a message that names it,
+// so it begins with ": " or with ", outcome".
+func (d Definition) validateState(name string) error {
+	s := d.States[name]
+	if !validName(name) {
+		return errors.New(": not a valid state name")
+	}
+	if name == string(StateNew) {
+		return errors.New(": the name is reserved")
+	}
+	if s.End {
+		if s.Do != nil || s.On != nil || s.MaxVisits != 0 || s.Exhausted != "" {
+			return errors.New(": an end state has nothing but end")
+		}
+		return nil
+	}
+
+	if s.Do == nil {
+		return errors.New(": no do")
+	}
+	var set []string
+	for _, n := range []string{s.Do.Agent, s.Do.Worker, s.Do.Approval} {
+		if n != "" {
+			set = append(set, n)
+		}
+	}
+	if len(set) != 1 {
+		return errors.New(": do needs exactly one of agent, worker and approval")
+	}
+	if !validName(set[0]) {
+		return fmt.Errorf(": do names %q, which is not a valid name", set[0])
+	}
+
+	if len(s.On) == 0 {
+		return errors.New(": no outcomes")
+	}
+	for _, outcome := range slices.Sorted(maps.Keys(s.On)) {
+		switch {
+		case !validName(outcome):
+			return fmt.Errorf(", outcome %q: not a valid name", outcome)
+		case outcome == string(EventStart) || outcome == string(engine.TimerExpired):
+			return fmt.Errorf(", outcome %q: the name is reserved", outcome)
+		}
+		if _, ok := d.States[s.On[outcome]]; !ok {
+			return fmt.Errorf(", outcome %q: target %q is not declared", outcome, s.On[outcome])
+		}
+	}
+
+	switch {
+	case s.MaxVisits < 0:
+		return errors.New(": max_visits is negative")
+	case s.MaxVisits > 0 && s.Exhausted == "":
+		return errors.New(": max_visits needs exhausted")
+	case s.MaxVisits == 0 && s.Exhausted != "":
+		return errors.New(": exhausted needs a positive max_visits")
+	case s.Exhausted == "":
+		return nil
+	}
+	exhausted, ok := d.States[s.Exhausted]
+	if !ok {
+		return fmt.Errorf(": exhausted state %q is not declared", s.Exhausted)
+	}
+	if exhausted.MaxVisits != 0 {
+		return fmt.Errorf(": exhausted state %q has a max_visits of its own", s.Exhausted)
+	}
+	return nil
+}
+
+// checkReachable requires every state to be reachable from the initial one.
+func (d Definition) checkReachable(names []string) error {
+	seen := map[string]bool{d.Initial: true}
+	queue := []string{d.Initial}
+	for len(queue) > 0 {
+		s := d.States[queue[0]]
+		queue = queue[1:]
+		next := slices.Collect(maps.Values(s.On))
+		if s.Exhausted != "" {
+			next = append(next, s.Exhausted)
+		}
+		for _, n := range next {
+			if !seen[n] {
+				seen[n] = true
+				queue = append(queue, n)
+			}
+		}
+	}
+	for _, name := range names {
+		if !seen[name] {
+			return fmt.Errorf("flow: state %q: not reachable from the initial state", name)
+		}
+	}
+	return nil
+}
+
+// checkCycles requires every cycle to go through a state with max_visits or an
+// approval. It searches the graph without those states for a cycle. An outcome
+// leads to its target and, if the target has max_visits, possibly to the
+// target's exhausted state instead.
+func (d Definition) checkCycles(names []string) error {
+	bounded := func(name string) bool {
+		s := d.States[name]
+		return s.MaxVisits > 0 || (s.Do != nil && s.Do.Approval != "")
+	}
+	const visiting, done = 1, 2
+	mark := make(map[string]int, len(names))
+	var visit func(string) error
+	visit = func(name string) error {
+		mark[name] = visiting
+		s := d.States[name]
+		for _, outcome := range slices.Sorted(maps.Keys(s.On)) {
+			target := s.On[outcome]
+			next := []string{target}
+			if t := d.States[target]; t.MaxVisits > 0 {
+				next = append(next, t.Exhausted)
+			}
+			for _, n := range next {
+				switch {
+				case bounded(n) || mark[n] == done:
+				case mark[n] == visiting:
+					return fmt.Errorf("flow: state %q, outcome %q: a cycle through %q has no max_visits and no approval", name, outcome, n)
+				default:
+					if err := visit(n); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		mark[name] = done
+		return nil
+	}
+	for _, name := range names {
+		if !bounded(name) && mark[name] == 0 {
+			if err := visit(name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validName(s string) bool {
+	return len(s) <= maxNameBytes && namePattern.MatchString(s)
+}
+
+func validVersion(s string) bool {
+	if len(s) == 0 || len(s) > maxNameBytes {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] <= ' ' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
+}

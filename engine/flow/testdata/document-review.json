@@ -1,0 +1,23 @@
+{
+  "id": "document-review",
+  "version": "1",
+  "initial": "drafting",
+  "states": {
+    "drafting": {
+      "do": {"agent": "writer"},
+      "on": {"ready": "checking", "blocked": "stopped"},
+      "max_visits": 3,
+      "exhausted": "stopped"
+    },
+    "checking": {
+      "do": {"worker": "check-links"},
+      "on": {"passed": "approval", "failed": "drafting"}
+    },
+    "approval": {
+      "do": {"approval": "release"},
+      "on": {"granted": "done", "changes": "drafting"}
+    },
+    "done": {"end": true},
+    "stopped": {"end": true}
+  }
+}

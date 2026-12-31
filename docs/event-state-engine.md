@@ -280,6 +280,56 @@ An expected operational failure, such as a refused connection, belongs in a
 result event. A callback error means the engine could not make a valid decision.
 A stale event can be recorded and consumed without changing the instance.
 
+### Workflows as data
+
+> **Implemented:** the [`engine/flow`](../engine/flow/flow.go) package reads a
+> workflow from JSON, validates it and compiles it to a `Definition`. It runs in
+> process; the host supplies the executors. See
+> [ADR 0008](adr/0008-external-workflows.md).
+
+```json
+{
+  "id": "document-review",
+  "version": "1",
+  "initial": "drafting",
+  "states": {
+    "drafting": {
+      "do": {"agent": "writer"},
+      "on": {"ready": "checking", "blocked": "stopped"},
+      "max_visits": 3,
+      "exhausted": "stopped"
+    },
+    "checking": {
+      "do": {"worker": "check-links"},
+      "on": {"passed": "approval", "failed": "drafting"}
+    },
+    "approval": {
+      "do": {"approval": "release"},
+      "on": {"granted": "done", "changes": "drafting"}
+    },
+    "done": {"end": true},
+    "stopped": {"end": true}
+  }
+}
+```
+
+Entering a state requests its one action, from an agent, a worker or an
+approval. The keys of `on` are the only outcomes it may report. Create an
+instance in the state `new` and send it `start`, with its input as the event
+data.
+
+Each entry to a state adds one to the instance's `step`. A request carries the
+step, and the event reporting an outcome must repeat it, so the late result of
+an earlier step matches no transition.
+
+`max_visits` limits how often a state is entered. Here the fourth transition to
+`drafting` goes to `stopped`, its `exhausted` state, instead. Every cycle must
+pass through a state with `max_visits` or an approval, so that agents cannot
+loop without limit.
+
+The package does not check who sent an event. A host must accept the outcome of
+an approval only from the operator.
+
 ## 5. Worked example — connection retries
 
 The application sets the address and retry limit when it creates the instance.
