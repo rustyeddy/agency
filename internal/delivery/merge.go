@@ -39,6 +39,9 @@ type Merge struct {
 	// Unowned says why the merge removes nothing: a worktree of the run has no
 	// ownership marker. Cleanup then has no items.
 	Unowned *develop.UnownedError
+	// Override is set if the commit is approved by an operator's override, not by
+	// its review. The digest need not cover it: it is of the commit, and final.
+	Override *develop.Override
 
 	name string // The repository as the map has it, for requests to GitHub.
 }
@@ -512,7 +515,7 @@ func candidateOf(l loadedRun) (mergeCandidate, error) {
 // It only reads.
 func readMerge(ctx context.Context, local *repo.Repo, name string, l loadedRun, pinned int) (Merge, error) {
 	run := l.run
-	m := Merge{name: name, Base: run.Plan.Base}
+	m := Merge{name: name, Base: run.Plan.Base, Override: run.Override}
 	branch := run.Worktree.Branch
 	// The name and the commit go into requests.
 	if !repo.ValidBranch(branch) {

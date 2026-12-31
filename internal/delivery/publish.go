@@ -21,7 +21,9 @@ type Publication struct {
 	Target   target.Target // The run's issue.
 	Proposal publish.Proposal
 	Remote   repo.OnRemote     // What GitHub has already.
-	Findings []develop.Finding // Of the approving review; no part of the proposal.
+	Findings []develop.Finding // Of the last review; no part of the proposal.
+	// Override is set if the review blocked the commit and an operator waived that.
+	Override *develop.Override
 
 	// Update is set if the run has a revision: it is what would be published
 	// then, and of the fields above only Findings and Proposal.Branch are set.
@@ -188,9 +190,9 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 		return none, nil, err
 	}
 	proposal := publish.New(run, baseBranch, commits, files)
-	// Evidence has seen that the last round has an approving verdict.
+	// Evidence has seen that the last round has a verdict that can be published.
 	findings := run.Rounds[len(run.Rounds)-1].Verdict.Findings
-	return Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings}, local, nil
+	return Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings, Override: run.Override}, local, nil
 }
 
 // publicationRange is what one publication would publish.

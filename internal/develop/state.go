@@ -70,6 +70,8 @@ type runState struct {
 	Moving string `json:"moving,omitempty"`
 	// CheckStarts counts, for a run with it, how often the checks were started.
 	CheckStarts int `json:"check_starts,omitempty"`
+	// Override is set if the outcome approved is an operator's, not the review's.
+	Override *Override `json:"override,omitempty"`
 }
 
 // The stored types below have the fields of the types they are named for, so
@@ -362,6 +364,9 @@ func (s *runState) validate() error {
 	}
 	if s.Outcome != "" && s.Step != stepNone {
 		return errors.New("an outcome with a pending step")
+	}
+	if s.Override != nil {
+		return s.validateOverride()
 	}
 	if s.Outcome == OutcomeApproved {
 		n := len(s.Rounds)

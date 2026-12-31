@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rustyeddy/agency/internal/develop"
 )
@@ -229,6 +230,57 @@ func TestTitle(t *testing.T) {
 		r.Plan.Body = c.plan
 		if got := New(r, "main", nil, nil).Title; got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// overriddenReport is a run whose review blocked and was overridden.
+func overriddenReport() develop.Report {
+	r := approved()
+	v := r.Rounds[0].Verdict
+	v.Verdict = develop.VerdictBlocked
+	v.Findings = append(v.Findings, develop.Finding{Blocking: true, Path: "secret.go", Problem: "private detail"})
+	r.Override = &develop.Override{Operator: "private-operator", Reason: "private rationale", At: time.Now(), Commit: head, Round: 1,
+		Findings: []develop.Finding{v.Findings[1]}}
+	return r
+}
+
+func TestEvidenceOfAnOverride(t *testing.T) {
+	r := overriddenReport()
+	if err := Evidence(r, required()); err != nil {
+		t.Fatal(err)
+	}
+	other := strings.Repeat("c", 40)
+	for name, change := range map[string]func(r *develop.Report){
+		"no override":       func(r *develop.Report) { r.Override = nil },
+		"not approved":      func(r *develop.Report) { r.Outcome = develop.OutcomeBlocked },
+		"failed check":      func(r *develop.Report) { r.Rounds[0].Checks[0].ExitCode = 1 },
+		"missing check":     func(r *develop.Report) { r.Rounds[0].Checks = r.Rounds[0].Checks[:1] },
+		"no operator":       func(r *develop.Report) { r.Override.Operator = " " },
+		"another commit":    func(r *develop.Report) { r.Override.Commit = other },
+		"another round":     func(r *develop.Report) { r.Override.Round = 2 },
+		"other findings":    func(r *develop.Report) { r.Override.Findings = nil },
+		"another verdict":   func(r *develop.Report) { r.Rounds[0].Verdict.Commit = other },
+		"an approving one":  func(r *develop.Report) { r.Rounds[0].Verdict.Verdict = develop.VerdictApprove },
+		"nothing to waive":  func(r *develop.Report) { r.Rounds[0].Verdict.Findings[1].Blocking, r.Override.Findings = false, nil },
+		"one more blocking": func(r *develop.Report) { r.Rounds[0].Verdict.Findings[0].Blocking = true },
+	} {
+		r := overriddenReport()
+		change(&r)
+		if err := Evidence(r, required()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+
+	body := New(r, "main", nil, nil).Body
+	for _, want := range []string{"## Operator override", "did **not** approve", "1 blocking and 1 non-blocking"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the body lacks %q:\n%s", want, body)
+		}
+	}
+	for _, not := range []string{"private", "secret.go", "review approved this exact commit", "No person has reviewed"} {
+		if strings.Contains(body, not) {
+			t.Errorf("the body holds %q:\n%s", not, body)
 		}
 	}
 }

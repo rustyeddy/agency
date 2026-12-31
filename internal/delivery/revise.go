@@ -252,6 +252,9 @@ func (s Service) loadRevised(runID string) (loadedRun, error) {
 	if run.Outcome != develop.OutcomeApproved {
 		return none, fmt.Errorf("run %s is not approved (outcome %q): only a published run can be revised", runID, run.Outcome)
 	}
+	if run.Override != nil {
+		return none, fmt.Errorf("run %s was approved by an operator override, which does not extend to revisions", runID)
+	}
 	attempts, err := revisions(dir, j, run)
 	if err != nil {
 		return none, err

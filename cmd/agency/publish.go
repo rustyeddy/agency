@@ -138,7 +138,19 @@ func printProposal(w io.Writer, plan delivery.Publication, shown *string) error 
 		fmt.Fprintf(&b, "| %s\n", line)
 	}
 	b.WriteString("----- end of body -----\n\n")
-	if len(findings) > 0 {
+	if o := plan.Override; o != nil {
+		fmt.Fprintf(&b, "OPERATOR OVERRIDE by %s: the model review blocked this commit.\n", escaped(o.Operator))
+		writeOverrideReason(&b, o.Reason)
+		b.WriteString("The last review left these findings, the blocking ones waived, shown here only:\n")
+		for _, f := range findings {
+			kind := "non-blocking"
+			if f.Blocking {
+				kind = "blocking"
+			}
+			fmt.Fprintf(&b, "  %s %q line %d: %q\n", kind, f.Path, f.Line, f.Problem)
+		}
+		b.WriteString("\n")
+	} else if len(findings) > 0 {
 		b.WriteString("The last review left these non-blocking findings, shown here only:\n")
 		for _, f := range findings {
 			fmt.Fprintf(&b, "  %q line %d: %q\n", f.Path, f.Line, f.Problem)

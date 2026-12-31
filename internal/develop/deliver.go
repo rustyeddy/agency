@@ -159,7 +159,7 @@ type Report struct {
 	CheckImage string    `json:"check_image"`
 	Sessions   []Session `json:"sessions"`
 	Outcome    Outcome   `json:"outcome"`
-	Reason     string    `json:"reason"` // Empty when approved.
+	Reason     string    `json:"reason"` // Empty when approved, unless by override: then why it was blocked.
 	Worktree   Worktree  `json:"worktree"`
 	PlanDigest string    `json:"plan_digest"`
 	// Commit is set only when approved: the commit that passed the checks and was
@@ -172,6 +172,9 @@ type Report struct {
 	// MeteredUSD is the total reported cost of the metered calls. Nil means it is
 	// unknown, because one of them reported none; it is not zero.
 	MeteredUSD *float64 `json:"metered_usd"`
+	// Override is set if the outcome approved is an operator's: the review
+	// blocked Commit, and stays as it was.
+	Override *Override `json:"operator_override,omitempty"`
 }
 
 // describe fills in what the run was asked to do.

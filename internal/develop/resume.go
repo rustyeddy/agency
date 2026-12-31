@@ -420,6 +420,7 @@ func loaded(runID string, s runState) Report {
 	if s.Outcome == OutcomeApproved {
 		r.Commit = r.Rounds[len(r.Rounds)-1].Commit
 	}
+	r.Override = s.Override
 	r.MeteredUSD = d.tally.Totals().MeteredUSD()
 	last := s.Sessions[len(s.Sessions)-1]
 	r.Worktree = Worktree{Path: last.Path, Branch: last.Branch, Base: last.Start}

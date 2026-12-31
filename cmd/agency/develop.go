@@ -72,7 +72,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			"`start`, `revise`, `publish`, `merge` and `cleanup` first show a preview; they act only after a\n" +
 			"yes in a terminal or with --approve. A run is named by its ID or by its issue, as\n" +
 			"SHORTCUT NUMBER. `status` tells where a run left off and why; `show` gives its full round\n" +
-			"history. `start`, `resume`, `status`, `show`, `list` and `abandon` print a readable summary;\n" +
+			"history. `override` records your waiver of the blocking review findings of a blocked run.\n" +
+			"`start`, `resume`, `status`, `show`, `list` and `abandon` print a readable summary;\n" +
 			"scripts should add --json. See docs/develop.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
@@ -197,7 +198,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		c.Flags().BoolVar(&f.jsonOutput, "json", false, "print JSON, for scripts")
 	}
 
-	group.AddCommand(start, resume, abandon, show, status, list, f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
+	group.AddCommand(start, resume, abandon, show, status, list, f.overrideCommand(stdout, stderr), f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
 	return group
 }
 
@@ -323,8 +324,12 @@ func (f *developFlags) hasRunText(run delivery.Run) string {
 	}
 	switch {
 	case r.Outcome == develop.OutcomeApproved:
-		return fmt.Sprintf("run %s is approved: publish it with `%s`, or, if it is published, merge it with `%s`",
-			run.ID, f.command("publish", run.ID), f.command("merge", run.ID))
+		how := "approved"
+		if r.Override != nil {
+			how = "approved by operator override"
+		}
+		return fmt.Sprintf("run %s is %s: publish it with `%s`, or, if it is published, merge it with `%s`",
+			run.ID, how, f.command("publish", run.ID), f.command("merge", run.ID))
 	// As hintResume: a cap cannot be kept with a call of unknown cost.
 	case !r.Outcome.Resumable() || r.MaxUSD > 0 && r.MeteredUSD == nil:
 		return fmt.Sprintf("run %s %s and cannot be resumed: see `%s`; to try again, change the plan",
@@ -449,6 +454,8 @@ type listed struct {
 	Reason         string          `json:"reason"`
 	Worktree       string          `json:"worktree"`
 	WorktreeExists bool            `json:"worktree_exists"`
+	// OperatorOverride says that "approved" is an operator's, not the review's.
+	OperatorOverride bool `json:"operator_override,omitempty"`
 }
 
 // unreadable is a run of `develop list` whose record cannot be used.
@@ -470,7 +477,7 @@ func (f *developFlags) list(stdout io.Writer) error {
 		}
 		r := run.Report
 		last := r.Sessions[len(r.Sessions)-1]
-		out = append(out, listed{run.ID, r.Plan.Repo, r.Plan.Issue, r.Outcome, r.Reason, last.Path, last.Exists})
+		out = append(out, listed{run.ID, r.Plan.Repo, r.Plan.Issue, r.Outcome, r.Reason, last.Path, last.Exists, r.Override != nil})
 	}
 	if f.jsonOutput {
 		return printJSON(stdout, out)
