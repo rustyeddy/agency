@@ -296,30 +296,12 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 	if !ok {
 		return "", fmt.Errorf("no llm configured for role %q", task.Agent.Role)
 	}
-	req := llm.Request{Instructions: r.instructions(task), Prompt: r.prompt(task)}
-	for _, id := range task.Agent.Tools {
-		def, ok := r.tools[id]
-		if !ok {
-			return "", fmt.Errorf("tool %q has no command definition", id)
-		}
-		req.Tools = append(req.Tools, def)
-	}
-	var res llm.Response
-	evidence := r.evidenceReader(task, e, req.Tools, callTool)
-	for {
-		var n int
-		var err error
-		if res, n, err = r.call(ctx, task, e, req, evidence); err != nil {
-			return "", err
-		}
-		if len(res.Calls) == 0 {
-			break
-		}
-		results, err := r.runTools(ctx, task, n, res.Calls, callTool, nil)
-		if err != nil {
-			return "", err
-		}
-		req.History = append(req.History, llm.Round{State: res.State, Results: results})
+	res, err := r.converse(ctx, job{Task: task,
+		instructions:  func(tools bool) string { return r.instructionsFor(task, tools) },
+		evidenceIntro: evidenceIntro,
+	}, e, r.prompt(task), callTool)
+	if err != nil {
+		return "", err
 	}
 	o, err := parseOutput(res.Text)
 	if err != nil {
@@ -338,12 +320,53 @@ func (r *Runtime) Execute(ctx context.Context, task workflow.Task, callTool work
 	return string(out), nil
 }
 
+// job is who model and tool calls are made for, and what differs between
+// Execute and Answer.
+type job struct {
+	workflow.Task // RunID, Agent and Skills; the rest is Execute's alone.
+
+	step  uint64 // Zero, and state empty, for Execute.
+	state string
+
+	// instructions builds them, with or without the paragraph about tools.
+	instructions  func(tools bool) string
+	evidenceIntro string // Precedes the reads made for a plan provider.
+}
+
+// converse calls the model and runs the tools it asks for until it answers
+// without asking for one, and returns that response.
+func (r *Runtime) converse(ctx context.Context, task job, e entry, prompt string, callTool workflow.CallTool) (llm.Response, error) {
+	req := llm.Request{Instructions: task.instructions(len(task.Agent.Tools) > 0), Prompt: prompt}
+	for _, id := range task.Agent.Tools {
+		def, ok := r.tools[id]
+		if !ok {
+			return llm.Response{}, fmt.Errorf("tool %q has no command definition", id)
+		}
+		req.Tools = append(req.Tools, def)
+	}
+	evidence := r.evidenceReader(task, e, req.Tools, callTool)
+	for {
+		res, n, err := r.call(ctx, task, e, req, evidence)
+		if err != nil {
+			return llm.Response{}, err
+		}
+		if len(res.Calls) == 0 {
+			return res, nil
+		}
+		results, err := r.runTools(ctx, task, n, res.Calls, callTool, nil)
+		if err != nil {
+			return llm.Response{}, err
+		}
+		req.History = append(req.History, llm.Round{State: res.State, Results: results})
+	}
+}
+
 // call makes one logical model call: bounded retries of transient provider
 // errors, each attempt with its own timeout and counted against the run's
 // limits. A plan entry first reads its quota and, when the plan is used up or
 // reports its limit reached (before or during the call), the call is served by
 // the entry's fallback, if it has one. The plan is never retried after that.
-func (r *Runtime) call(ctx context.Context, task workflow.Task, e entry, req llm.Request, evidence *evidenceReader) (llm.Response, int, error) {
+func (r *Runtime) call(ctx context.Context, task job, e entry, req llm.Request, evidence *evidenceReader) (llm.Response, int, error) {
 	cur, note, tries := &e, switchNote{}, 0
 	var qs quotaState
 	switch {
@@ -467,18 +490,18 @@ func (r *Runtime) checkQuota(ctx context.Context, e entry) (quotaState, string) 
 // requestFor is the request a given entry is sent. A plan entry's CLI uses its
 // own tools, so it gets neither agency's tool definitions nor the instructions
 // about them; the API fallback gets both.
-func (r *Runtime) requestFor(task workflow.Task, e entry, req llm.Request) llm.Request {
+func (r *Runtime) requestFor(task job, e entry, req llm.Request) llm.Request {
 	if !e.plan {
 		return req
 	}
 	req.Tools, req.History = nil, nil
-	req.Instructions = r.instructionsFor(task, false)
+	req.Instructions = task.instructions(false)
 	return req
 }
 
 // fallbackCapped fails when e is a fallback whose own per-run cap for this role
 // is already spent.
-func (r *Runtime) fallbackCapped(task workflow.Task, e entry) error {
+func (r *Runtime) fallbackCapped(task job, e entry) error {
 	if e.plan || e.costCap <= 0 {
 		return nil
 	}
@@ -517,7 +540,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 // reached. The call's own usage is only known afterwards (see record).
 // A plan call costs no dollars, so only metered calls are held to the cost cap,
 // which counts known spend only.
-func (r *Runtime) reserve(task workflow.Task, e entry) (call int, err error) {
+func (r *Runtime) reserve(task job, e entry) (call int, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	l := r.ledgerLocked(task.RunID)
@@ -557,7 +580,7 @@ func (e entry) billing(res llm.Response, callErr error) accounting.Billing {
 // returns the call's estimated cost, or nil when the role's prices do not cover
 // the tokens used. The run's cost limit counts the provider's trusted reported
 // cost when there is one (see llm.Usage.TrustedCost), otherwise the estimate.
-func (r *Runtime) record(task workflow.Task, e entry, n int, res llm.Response, callErr error, attempt int) *float64 {
+func (r *Runtime) record(task job, e entry, n int, res llm.Response, callErr error, attempt int) *float64 {
 	u := res.Usage
 	var cost *float64
 	// An estimate needs both counts: a missing count is unknown, not free.
@@ -612,16 +635,19 @@ func orUnknown[T int | int64 | float64](p *T) any {
 }
 
 // journalCall records one model call attempt, whether it succeeded or not.
-func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, kind string, timer workflow.Stopwatch, res llm.Response, cost *float64, invalid []string, callErr error, sw switchNote, qs quotaState) error {
+func (r *Runtime) journalCall(task job, e entry, call, attempt int, kind string, timer workflow.Stopwatch, res llm.Response, cost *float64, invalid []string, callErr error, sw switchNote, qs quotaState) error {
 	u := res.Usage
 	finished, elapsed := timer.Stop()
 	if r.Journal == nil {
 		return nil
 	}
 	p := struct {
-		RunID    string `json:"run_id"`
-		AgentID  string `json:"agent_id"`
-		Role     string `json:"role"`
+		RunID   string `json:"run_id"`
+		AgentID string `json:"agent_id"`
+		Role    string `json:"role"`
+		// Step and State are the workflow step of an Answer; absent otherwise.
+		Step     uint64 `json:"step,omitempty"`
+		State    string `json:"state,omitempty"`
 		Provider string `json:"provider"`
 		Model    string `json:"model"`
 		Call     int    `json:"call"`    // Nth call of the run.
@@ -679,7 +705,7 @@ func (r *Runtime) journalCall(task workflow.Task, e entry, call, attempt int, ki
 		QuotaReported *llm.Quota `json:"quota_reported,omitempty"`
 		// FallbackFrom is the plan this call replaced, and FallbackReason why.
 		switchNote
-	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Provider: e.llm.Provider, Model: e.llm.Model,
+	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Step: task.step, State: task.state, Provider: e.llm.Provider, Model: e.llm.Model,
 		Call: call, Attempt: attempt + 1, AttemptKind: kind, Status: "ok", UsageReported: u.Reported(), UsageComplete: u.Complete(), UsageInvalid: invalid, CostUSD: cost,
 		StartedAt: timer.Started, FinishedAt: finished, ElapsedNS: elapsed, switchNote: sw}
 	// The journal's convention differs from the tally's: an API entry's call has
@@ -744,19 +770,28 @@ func (r *Runtime) instructions(task workflow.Task) string {
 // provider that is actually offered the tools.
 func (r *Runtime) instructionsFor(task workflow.Task, tools bool) string {
 	var b strings.Builder
-	if r.team != "" {
-		fmt.Fprintf(&b, "You are the %s on %s.\n\n%s\n\n", task.Agent.Role, r.team, r.authority)
-	} else {
-		fmt.Fprintf(&b, "You are the %s.\n\n%s\n\n", task.Agent.Role, r.authority)
-	}
-	for _, s := range task.Skills {
-		fmt.Fprintf(&b, "## Skill: %s\n\n%s\n\n", s.ID, s.Instructions)
-	}
+	r.writeOpening(&b, task.Agent.Role)
+	writeSkills(&b, task.Skills)
 	if tools {
 		b.WriteString(toolInstructions)
 	}
 	b.WriteString(outputSchema)
 	return b.String()
+}
+
+// writeOpening writes who the model is and the shared authority.
+func (r *Runtime) writeOpening(b *strings.Builder, role string) {
+	if r.team != "" {
+		fmt.Fprintf(b, "You are the %s on %s.\n\n%s\n\n", role, r.team, r.authority)
+	} else {
+		fmt.Fprintf(b, "You are the %s.\n\n%s\n\n", role, r.authority)
+	}
+}
+
+func writeSkills(b *strings.Builder, skills []workflow.Skill) {
+	for _, s := range skills {
+		fmt.Fprintf(b, "## Skill: %s\n\n%s\n\n", s.ID, s.Instructions)
+	}
 }
 
 func (r *Runtime) prompt(task workflow.Task) string {
@@ -778,12 +813,7 @@ func (r *Runtime) prompt(task workflow.Task) string {
 // code fence is tolerated; anything else that is not exactly one valid object
 // is an error.
 func parseOutput(text string) (modelOutput, error) {
-	text = strings.TrimSpace(text)
-	if strings.HasPrefix(text, "```") {
-		if i := strings.Index(text, "\n"); i >= 0 {
-			text = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text[i+1:]), "```"))
-		}
-	}
+	text = unfence(text)
 	var a modelOutput
 	d := json.NewDecoder(strings.NewReader(text))
 	d.DisallowUnknownFields()
@@ -802,6 +832,29 @@ func parseOutput(text string) (modelOutput, error) {
 		return a, errors.New("findings is required")
 	}
 	return a, nil
+}
+
+// unfence trims space and removes a single surrounding Markdown code fence.
+func unfence(text string) string {
+	body, _ := cutFence(text)
+	return body
+}
+
+// cutFence is unfence, and reports false for a fence that is opened but not
+// closed on a line of its own. Execute tolerates that; Answer does not.
+func cutFence(text string) (body string, wellFormed bool) {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "```") {
+		return text, true
+	}
+	i := strings.Index(text, "\n")
+	if i < 0 {
+		return text, false
+	}
+	body, closed := strings.CutSuffix(strings.TrimSpace(text[i+1:]), "```")
+	ownLine := strings.HasSuffix(strings.TrimRight(body, " \t\r"), "\n")
+	// A longer opening fence is not closed by three backticks.
+	return strings.TrimSpace(body), closed && ownLine && !strings.HasPrefix(text, "````")
 }
 
 // AgentFor returns the agent a role runs on, or its fallback's. It exists so
