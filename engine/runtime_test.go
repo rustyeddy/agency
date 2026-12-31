@@ -156,6 +156,17 @@ func TestRuntimeRejectedDecisions(t *testing.T) {
 			if x.Err == nil || len(x.Actions) != 0 {
 				t.Errorf("handling = %+v", x)
 			}
+			// The observer can report before the dispatcher records the
+			// failure, so probe until Emit sees it. A first probe may fill
+			// the queue; a second then waits for the failure.
+			probe := engine.Event{ID: "probe", Type: "go", Target: "job", Timestamp: h.clock.Now()}
+			err := h.r.Emit(ctx, probe)
+			if err == nil {
+				err = h.r.Emit(ctx, probe)
+			}
+			if !errors.Is(err, engine.ErrTargetFailed) {
+				t.Fatalf("probe error = %v, want %v", err, engine.ErrTargetFailed)
+			}
 			report := stop()
 			if f := report.Dispatch.Failures["job"]; f.EventID != "e1" {
 				t.Errorf("failures = %+v", report.Dispatch.Failures)
