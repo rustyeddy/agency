@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"os/signal"
 	"os/user"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -236,13 +239,42 @@ func (f *developFlags) paid() (*delivery.Paid, error) {
 	return p, nil
 }
 
-// runOptions are those of the flags; what begins is announced on stderr.
-func (f *developFlags) runOptions(paid *delivery.Paid, stderr io.Writer) delivery.RunOptions {
-	return delivery.RunOptions{
+// runOptions are those of the flags. What begins and how it goes on is said by
+// progress, which is nil where nothing runs.
+func (f *developFlags) runOptions(paid *delivery.Paid, progress *progressPrinter) delivery.RunOptions {
+	opts := delivery.RunOptions{
 		MaxCalls: f.maxCalls, Timeout: f.timeout, CoderImage: f.coderImage, TokenEnv: f.tokenEnv,
 		WorktreeDir: f.worktreeDir, Paid: paid,
-		Begun: func(b delivery.Begun) { announce(stderr, b.Worktree, b.Journal, b.MaxUSD) },
 	}
+	if progress != nil {
+		opts.Begun, opts.Progress = progress.announce, progress.event
+	}
+	return opts
+}
+
+// withProgress runs a start or a resume with a printer of its progress on
+// stderr and, once the printer is done with, says how the run ended.
+func (f *developFlags) withProgress(stdout, stderr io.Writer, run func(*progressPrinter) (develop.Report, error)) error {
+	// Without this, writing to a closed pipe on stderr would kill the process.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	progress := newProgressPrinter(stderr)
+	report, err := run(progress)
+	// A printer that did not end is stuck writing stderr: nothing more can be
+	// said there, neither safely nor in order.
+	ended := progress.close()
+	bounded := &boundedWriter{w: stderr}
+	var after io.Writer = io.Discard
+	if ended {
+		after = bounded
+	}
+	err = f.ran(stdout, after, report, err)
+	// A write that was left behind would still kill the process if the pipe
+	// closed, so then the signal stays caught until the process ends.
+	if ended && !bounded.stuck {
+		signal.Stop(pipe)
+	}
+	return err
 }
 
 // runError says, for the command, what an error of a start or a resume means.
@@ -329,7 +361,7 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 		return err
 	}
 	req := delivery.StartRequest{Target: text, PlanFile: f.planFile, CheckImage: f.checkImage, HostChecks: f.hostChecks,
-		HostChecksSet: f.hostChecksSet, RunOptions: f.runOptions(paid, stderr)}
+		HostChecksSet: f.hostChecksSet, RunOptions: f.runOptions(paid, nil)}
 
 	if !approved {
 		start, err := f.service().PlanStart(ctx, req)
@@ -347,8 +379,10 @@ func (f *developFlags) start(ctx context.Context, text string, approved bool, st
 		}
 		approver = u.Username
 	}
-	report, err := f.service().ApplyStart(ctx, req, f.approve, approver)
-	return f.ran(stdout, stderr, report, err)
+	return f.withProgress(stdout, stderr, func(progress *progressPrinter) (develop.Report, error) {
+		req.RunOptions = f.runOptions(paid, progress)
+		return f.service().ApplyStart(ctx, req, f.approve, approver)
+	})
 }
 
 func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr io.Writer) error {
@@ -359,8 +393,9 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 	if err != nil {
 		return err
 	}
-	report, err := f.service().Resume(ctx, runID, f.runOptions(paid, stderr))
-	return f.ran(stdout, stderr, report, err)
+	return f.withProgress(stdout, stderr, func(progress *progressPrinter) (develop.Report, error) {
+		return f.service().Resume(ctx, runID, f.runOptions(paid, progress))
+	})
 }
 
 // ran says how a start or a resume ended.
@@ -398,10 +433,10 @@ func (f *developFlags) hintResume(stderr io.Writer, report develop.Report, err e
 	fmt.Fprintf(stderr, "to go on with this run: %s%s\n", command, note)
 }
 
-func announce(stderr io.Writer, worktree, journalDir string, limit float64) {
-	fmt.Fprintf(stderr, "worktree %s, journal %s; `agency develop list` shows runs\n", worktree, journalDir)
+func announce(w io.Writer, worktree, journalDir string, limit float64) {
+	fmt.Fprintf(w, "worktree %s, journal %s; `agency develop list` shows runs\n", worktree, journalDir)
 	if limit != 0 {
-		fmt.Fprintf(stderr, "paid fallback %s\n", paidNote(limit))
+		fmt.Fprintf(w, "paid fallback %s\n", paidNote(limit))
 	}
 }
 

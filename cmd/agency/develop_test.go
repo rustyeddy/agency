@@ -278,6 +278,14 @@ func TestDevelopPreviewAndStart(t *testing.T) {
 	if !strings.Contains(stderr.String(), got.Worktree.Path) || !strings.Contains(stderr.String(), "agency develop list") {
 		t.Errorf("stderr: %s", stderr.String())
 	}
+	rest := stderr.String()
+	for _, line := range []string{"worktree ", "round 1: coder running\n", "round 1: committed ", `round 1: check "true" running` + "\n",
+		`round 1: check "true" passed (`, "round 1: reviewer running\n", "round 1: reviewer APPROVE, 0 findings\n"} {
+		var found bool
+		if _, rest, found = strings.Cut(rest, line); !found {
+			t.Fatalf("stderr lacks %q, in order:\n%s", line, stderr.String())
+		}
+	}
 	// Nothing a terminal would act on.
 	if strings.ContainsAny(stdout.String(), "\u009b\u202e") || !strings.Contains(stdout.String(), `done \u009b2J\u202e`) ||
 		!strings.Contains(stdout.String(), `"cost_usd": null`) {
@@ -931,6 +939,73 @@ func TestDevelopStartOfARunWithoutAnAdmission(t *testing.T) {
 	r.refused("run " + first.RunID + " ended as \"stopped\": go on with `agency develop resume " + first.RunID + "`")
 }
 
+// A stderr that stops taking writes at the resume hint, or that takes none at
+// all, does not stall a run that prints one.
+func TestDevelopResumeHintWithAStuckStderr(t *testing.T) {
+	for name, from := range map[string]string{"all": "", "hint": "to go on with this run"} {
+		t.Run(name, func(t *testing.T) {
+			r := newDevRig(t)
+			digest := r.digest()
+			r.coder = func(context.Context, string) error { return errors.New("boom") }
+			stderr := stuckFrom{from: from, stuckWriter: stuckWriter{make(chan struct{})}}
+			t.Cleanup(func() { close(stderr.release) })
+			var stdout bytes.Buffer
+			done := make(chan error, 1)
+			go func() {
+				done <- execute(context.Background(), []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest, "--json"}, &stdout, stderr)
+			}()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("approved: %s", stdout.String())
+				}
+			case <-time.After(time.Minute):
+				t.Fatal("still running")
+			}
+			if got := decodeReport(t, stdout.String()); got.Outcome != "stopped" {
+				t.Errorf("%s", stdout.String())
+			}
+		})
+	}
+}
+
+// stuckFrom blocks the writes that hold from, until released.
+type stuckFrom struct {
+	stuckWriter
+	from string
+}
+
+func (w stuckFrom) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.from) {
+		return w.stuckWriter.Write(p)
+	}
+	return len(p), nil
+}
+
+// A stderr that takes nothing does not stall or fail a run.
+func TestDevelopStartWithAStuckStderr(t *testing.T) {
+	r := newDevRig(t)
+	digest := r.digest()
+	stderr := stuckWriter{make(chan struct{})}
+	t.Cleanup(func() { close(stderr.release) })
+	var stdout bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- execute(context.Background(), []string{"develop", "start", "tiny", "7", "--plan", r.plan, "--host-checks", "--approve", digest, "--json"}, &stdout, stderr)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("%v\n%s", err, stdout.String())
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("still running")
+	}
+	if got := decodeReport(t, stdout.String()); got.Outcome != "approved" {
+		t.Errorf("%s", stdout.String())
+	}
+}
+
 // The options reach the run, and the worktree is announced before the coder
 // starts, of a start and of a resume.
 func TestDevelopRunOptions(t *testing.T) {
@@ -945,7 +1020,8 @@ func TestDevelopRunOptions(t *testing.T) {
 	digest := r.digest()
 	run := func(dir string, coderErr error, args ...string) (devReport, error) {
 		t.Helper()
-		var stdout, stderr bytes.Buffer
+		var stdout bytes.Buffer
+		var stderr lockedBuffer // Read while the run is going.
 		announced := false
 		r.coder = func(ctx context.Context, wt string) error {
 			announced = strings.HasPrefix(stderr.String(), "worktree "+dir+", journal "+filepath.Join(r.state, "agency", "journal")+";")

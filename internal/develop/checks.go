@@ -68,6 +68,11 @@ type CheckOptions struct {
 	// Not used in Host mode.
 	GoCache string
 
+	// beforeEach, if set, is called just before each check is run, and ran once
+	// its result is known, before afterEach.
+	beforeEach func(Check)
+	ran        func(Check, CheckResult)
+
 	// afterEach, if set, is called after each check that ran, failed ones
 	// included. An error stops the run of checks.
 	afterEach func(Check) error
@@ -165,6 +170,9 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 		if c.Timeout == 0 {
 			c.Timeout = opts.Timeout
 		}
+		if opts.beforeEach != nil {
+			opts.beforeEach(c)
+		}
 		err = runCheck(ctx, dir, box, c, &res)
 		// Looked at even when ctx was cancelled during the check.
 		hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), headTimeout)
@@ -185,6 +193,9 @@ func RunChecks(ctx context.Context, dir string, checks []Check, opts CheckOption
 			res.Err = err.Error()
 		}
 		results = append(results, res)
+		if opts.ran != nil {
+			opts.ran(c, res)
+		}
 		if opts.afterEach != nil {
 			if aerr := opts.afterEach(c); aerr != nil {
 				return results, fmt.Errorf("run checks: %w", errors.Join(aerr, err))

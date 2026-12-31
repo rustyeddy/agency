@@ -411,10 +411,21 @@ func TestResumeAfterQuota(t *testing.T) {
 	report, err, _ := f.deliver(t, context.Background(), f.options(t, f.journal))
 	want(t, report, err, OutcomeLimit, "")
 	f.reviewer.Func = review
-	report, err = f.resume(t, context.Background(), report.RunID, ResumeOptions{})
+	var events []Event
+	report, err = f.resume(t, context.Background(), report.RunID, ResumeOptions{Progress: gather(t, &events)})
 	want(t, report, err, OutcomeApproved, "")
 	if len(report.Rounds) != 3 || len(report.Calls) != 6 {
-		t.Errorf("%d rounds, %d calls", len(report.Rounds), len(report.Calls))
+		t.Fatalf("%d rounds, %d calls", len(report.Rounds), len(report.Calls))
+	}
+	for _, e := range []Event{
+		StageStarted{Round: 2, Stage: StageReviewer},
+		Reviewed{Round: 2, Verdict: VerdictBlocked, Findings: 1},
+		Committed{Round: 3, Commit: report.Commit},
+		Reviewed{Round: 3, Verdict: VerdictApprove},
+	} {
+		if !reported(events, e) {
+			t.Errorf("no %#v in %#v", e, events)
+		}
 	}
 }
 
