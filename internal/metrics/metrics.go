@@ -26,10 +26,12 @@ const (
 	// API calls ("api", which includes every call written before plans) and from
 	// plan-provider calls whose plan billing was not confirmed ("unknown").
 	ByBilling = "billing"
+	// ByStep separates the workflow steps of each run.
+	ByStep = "step"
 )
 
 // Dimensions lists the valid values of Filter.By, in display order.
-var Dimensions = []string{ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed, ByBilling}
+var Dimensions = []string{ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed, ByBilling, ByStep}
 
 const unknown = "(unknown)"
 
@@ -167,6 +169,9 @@ type call struct {
 	StartedAt        time.Time `json:"started_at"`
 	FinishedAt       time.Time `json:"finished_at"`
 	ElapsedNS        *int64    `json:"elapsed_ns"` // Absent in older records.
+	// The workflow step; absent from calls not made for one.
+	Step  uint64 `json:"step"`
+	State string `json:"state"`
 }
 
 type tool struct {
@@ -182,6 +187,8 @@ type tool struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	Role     string `json:"role"`
+	Step     uint64 `json:"step"`
+	State    string `json:"state"`
 }
 
 // Collect reads j and summarizes it. It uses the latest revision of each
@@ -191,7 +198,7 @@ func Collect(j journal.Journal, f Filter) (Report, error) {
 		f.By = ByRun
 	}
 	switch f.By {
-	case ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed, ByBilling:
+	case ByRun, ByWorkflow, ByAgent, ByRole, ByModel, ByServed, ByBilling, ByStep:
 	default:
 		return Report{}, fmt.Errorf("unknown grouping %q (want one of %v)", f.By, Dimensions)
 	}
@@ -239,8 +246,11 @@ func Collect(j journal.Journal, f Filter) (Report, error) {
 		if !inScope(t.RunID, t.StartedAt) {
 			continue
 		}
-		c := byID[fmt.Sprintf("%s/%s/call-%d", t.RunID, t.AgentID, t.ModelCall)] // Zero call if unknown.
+		c, matched := byID[fmt.Sprintf("%s/%s/call-%d", t.RunID, t.AgentID, t.ModelCall)] // Zero call if unknown.
 		c.RunID, c.AgentID = t.RunID, t.AgentID
+		if !matched {
+			c.Step, c.State = t.Step, t.State
+		}
 		if c.Provider == "" && t.Provider != "" { // Not matched to a model call: use what it says it served.
 			c.Billing, c.Provider, c.Model, c.Role = t.Billing, t.Provider, t.Model, t.Role
 		}
@@ -333,6 +343,11 @@ func (b *builder) key(c call) string {
 			return "api"
 		}
 		return c.Billing
+	case ByStep:
+		if c.Step == 0 || c.State == "" {
+			return unknown
+		}
+		return fmt.Sprintf("%s / %d / %s", orUnknown(c.RunID), c.Step, c.State)
 	default:
 		return pair(c.ServedProvider, c.ServedModel)
 	}

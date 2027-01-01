@@ -47,6 +47,18 @@ revision, and old revisions are never rewritten.
   `stopped`, `failed` or `canceled`), `output`, `error`, the start and finish
   times, `elapsed_ns`, and `skills`: each skill's `id` and the `sha256` of the
   instructions the agent was given.
+- `run` and `step` of [`agency catalog run`](catalog.md#run), which records the
+  same kinds. Its `run` payload has `id`, `workflow`, `workflow_version`,
+  `objective` (the input), `mode` `catalog`, `status` (`running`, then
+  `finished`, `failed` or `canceled`), the times, `elapsed_ns`, an empty
+  `results` and `error`; revision 2 adds `final_state` and `steps` (agent and
+  approval steps begun). With `--repo` it has `repository`, `base_branch` and
+  `base_commit`. Its step ID is `<run id>/step-<n>`, one per step when it ends,
+  failed ones included, written before the workflow moves on. The payload has
+  `run_id`, `step`, `state`, `kind` (`agent` or `approval`), `name`, `role` and
+  `skills` for an agent, `status` (`succeeded`, `failed` or `canceled`),
+  `outcome`, `reason`, `output` (a JSON object), `error`, the times and
+  `elapsed_ns`.
 - `repo_check`, ID `<run id>/repo-check`: written by `agency run --repo` after
   the run: the repository (`host/owner/repo`), base branch and commit, pinned
   and current head, `stale`, the review `verdict`, why it is incomplete, and the
@@ -385,9 +397,12 @@ journals fails the tests.
 
 `agency metrics --journal DIR` summarizes a journal without writing, locking or
 creating anything (a missing directory is an error). Group with
-`--by run|workflow|agent|role|model|served|billing`; filter with `--run ID`, `--since`
+`--by run|workflow|agent|role|model|served|billing|step`; filter with `--run ID`, `--since`
 and `--until` (UTC dates, inclusive, by the run's start); `--json` (or
-`--format json`) prints JSON.
+`--format json`) prints JSON. A group of `--by step` is
+`<run id> / <step> / <state>`, from the `step` and `state` of the `model_call`
+and `tool_call` records; calls without them are `(unknown)`. A tool call takes
+those of its model call, or its own if it matches none.
 
 It reads the latest revision of each record, so revisions and `revisions/` links
 never count twice. Every attempt counts, failed, retried and refused ones

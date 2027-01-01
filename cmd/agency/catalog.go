@@ -1,8 +1,8 @@
 package main
 
-// Read-only commands over the workflow catalog. Bundle text comes from workflow
-// authors, so the readable output escapes every value of a bundle or of the
-// operator's file.
+// Commands over the workflow catalog. All but `run` (catalog_run.go) only read.
+// Bundle text comes from workflow authors, so the readable output escapes every
+// value of a bundle or of the operator's file.
 
 import (
 	"errors"
@@ -36,14 +36,17 @@ type roleCost struct {
 	ReportedCoverage metrics.Coverage   `json:"reported_cost_coverage"`
 }
 
-func newCatalogCommand(stdout io.Writer) *cobra.Command {
+func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 	var (
 		file, journalDir string
 		asJSON           bool
 	)
 	cmd := &cobra.Command{
 		Use:   "catalog",
-		Short: "List and show the workflow catalog (read-only)",
+		Short: "List, show and run the workflow catalog",
+		Long: "List, show and run the workflow catalog.\n\n" +
+			"The list and show commands only read. run does not: it calls the configured models,\n" +
+			"which can cost money.",
 	}
 	cmd.PersistentFlags().StringVar(&file, "catalog", "", "the operator's catalog file (required)")
 	cmd.PersistentFlags().BoolVar(&asJSON, "json", false, "print JSON")
@@ -191,6 +194,7 @@ func newCatalogCommand(stdout io.Writer) *cobra.Command {
 			return output(found, func(b *strings.Builder) error { writeSkills(b, found); return nil })
 		})
 
+	cmd.AddCommand(newCatalogRunCommand(stdout, stderr, load, &asJSON))
 	return cmd
 }
 
