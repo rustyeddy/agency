@@ -293,7 +293,10 @@ func (s Service) ApplyMerge(ctx context.Context, runID, digest string) (Merged, 
 	case status.State == sdlc.MergeDiverged && status.Divergence != nil:
 		return Merged{}, diverged(local, pins, status)
 	case status.State == sdlc.MergeApproved:
-		return Merged{}, fmt.Errorf("pull request %s is not merged, though it may now be marked ready: %s", pins.URL, status.Refused)
+		// This state is entered only without a merge request, and the digest does
+		// not cover whether the pull request is a draft.
+		return Merged{}, fmt.Errorf("pull request %s is not merged, though it may now be marked ready: %s. "+
+			"No merge request was sent: you can run the same command again", pins.URL, status.Refused)
 	case status.State != sdlc.MergeMerged || status.Evidence == nil || status.Evidence.Head != pins.Commit || pins.Digest != digest:
 		return Merged{}, fmt.Errorf("the merge of pull request %s is not verified (it is %s)", pins.URL, status.State)
 	}
