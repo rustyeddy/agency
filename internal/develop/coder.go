@@ -45,6 +45,9 @@ type RevisionComment struct {
 type Feedback struct {
 	Checks   []CheckResult
 	Findings []Finding
+	// Deletions are what became of the previous round's requests to delete
+	// files.
+	Deletions []Deletion `json:",omitempty"`
 }
 
 // Result is what a Coder reports about its work.

@@ -161,6 +161,17 @@ func TestSummaryKeepsTrailingEmptyLines(t *testing.T) {
 	}
 }
 
+func TestSummaryOfDeletions(t *testing.T) {
+	var b strings.Builder
+	writeRound(&b, "  ", develop.Round{Deletions: []develop.Deletion{
+		{Path: "extra.txt"}, {Path: "a\x1b", Refused: "there is no such file"},
+	}})
+	want := "  Deleted: extra.txt\n  Not deleted: a\\u001b (there is no such file)\n  Checks:  not run\n  Review:  not done\n"
+	if b.String() != want {
+		t.Errorf("%q, want %q", b.String(), want)
+	}
+}
+
 func TestDevelopSummaryOfNoRuns(t *testing.T) {
 	newDevRig(t)
 	if out, err := text(t, "list"); err != nil || out != "No runs.\n" {

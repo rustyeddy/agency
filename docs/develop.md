@@ -10,7 +10,9 @@ write to GitHub, each only after your [yes or `--approve`](#asking-and-naming-a-
 [`publish`](#publish) pushes the run's new branch and opens a draft pull request,
 and [`merge`](#merge) marks that pull request ready and merges it. **Nothing is
 merged except by `merge`, and nothing is deleted** except by it and
-[`cleanup`](#clean-up), again only after your yes or `--approve`. A model's
+[`cleanup`](#clean-up), again only after your yes or `--approve`. The one
+exception is a file of the run itself that its coder [asks to have
+deleted](#deleting-a-file). A model's
 `APPROVE` is advice about one commit, not permission to merge it: read the pull
 request first.
 
@@ -31,6 +33,29 @@ through the plan and every changed file. A later review is given the findings of
 the one before: it checks that the blocking ones are fixed and that fixing them
 broke nothing. Another problem it finds is reported, but blocks only if it gives
 wrong results in normal use, could lose data or money, or weakens security.
+
+### Deleting a file
+
+The coder has no tool that deletes files. It can ask for one to be deleted with
+a line of its final report that begins with `DELETE FILE:`; the rest of the line
+is the path, relative to the worktree, taken literally (no patterns). `agency`
+deletes the file after the coder call, before the format commands and the
+commit, only if all of this holds:
+
+- it is a plain relative path, not in `.git`, with no symlink, file or nested
+  repository above it;
+- it is a regular file, not a symlink or a directory;
+- the plan's base does not have it;
+- it was not there untracked, ignored or not, before that coder call;
+- it was committed by an earlier round of this run, also one before a `resume`,
+  or was made in that coder call.
+
+Everything else is refused, and left as it is; a file of the base cannot be
+deleted this way. At most 20 files are looked at for one report. Emptied
+directories stay, and git does not see them. `show` and `status` say `Deleted:`
+or `Not deleted:` with the reason for each request, and the next round's coder
+is told. A deletion that fails, for lack of permission say, ends the run as
+`stopped`.
 
 ## Asking, and naming a run
 

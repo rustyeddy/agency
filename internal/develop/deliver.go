@@ -131,11 +131,13 @@ type DeliverOptions struct {
 // Round is what one round of a delivery did. Fields of steps it did not reach
 // are empty.
 type Round struct {
-	Summary string        `json:"summary"` // The coder's.
-	Format  []CheckResult `json:"format,omitempty"`
-	Commit  string        `json:"commit"`
-	Checks  []CheckResult `json:"checks"`
-	Verdict *Verdict      `json:"verdict"`
+	Summary string `json:"summary"` // The coder's.
+	// Deletions are what became of the coder's requests to delete files.
+	Deletions []Deletion    `json:"deletions,omitempty"`
+	Format    []CheckResult `json:"format,omitempty"`
+	Commit    string        `json:"commit"`
+	Checks    []CheckResult `json:"checks"`
+	Verdict   *Verdict      `json:"verdict"`
 	// Rerun is set if the checks of Commit were run again. Checks holds the
 	// results of the second run.
 	Rerun *Rerun `json:"rerun,omitempty"`
@@ -209,7 +211,8 @@ var (
 )
 
 // Deliver takes an approved plan to a reviewed commit on a new branch in a new
-// worktree of checkout. It never pushes, merges or deletes anything.
+// worktree of checkout. It never pushes or merges, and the only thing it deletes
+// is a file of the run that the run's coder asks to have deleted.
 //
 // The run is recorded in opts.Journal, before and after the worktree is made,
 // each model call and the checks. A step whose record cannot be written is not
@@ -233,6 +236,12 @@ var (
 // dropped, so it takes no fix round, though its call counts. If they pass, the
 // commit is reviewed, and the reviewer is told of the failed run; if one fails
 // again, the coder is told as after any failed check.
+//
+// A coder has no tool that deletes files. After its call, and before the format
+// commands, agency deletes what lines of its report that begin with DeleteMarker
+// name, as far as each is a regular file that is not in the plan's base and was
+// committed by the run or made in that coder step. What became of each request
+// is in the round, and the next coder is told; see Deletion.
 //
 // The format commands of opts.Format run where checks do, in order, stopping at
 // the first that fails, and only if the coder changed something. They may only
@@ -528,6 +537,7 @@ func (d *delivery) rerun(i int) {
 	last := &d.report.Rounds[i-1]
 	last.Rerun = &Rerun{Checks: last.Checks, Reason: d.report.Rounds[i].Summary}
 	last.Checks = nil
+	last.Deletions = append(last.Deletions, d.report.Rounds[i].Deletions...)
 	d.stages[i-1] = stageCommitted
 	d.report.Rounds, d.stages = d.report.Rounds[:i], d.stages[:i]
 }
@@ -605,6 +615,16 @@ func (d *delivery) implement(ctx context.Context, round int, head string, feedba
 	if err != nil {
 		return "", "", err
 	}
+	// Now, while the worktree holds the run's last commit.
+	untracked, err := t.untracked(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if feedback != nil && round > 0 && len(d.report.Rounds[round-1].Deletions) > 0 {
+		told := *feedback
+		told.Deletions = slices.Clone(d.report.Rounds[round-1].Deletions)
+		feedback = &told
+	}
 	task := Task{Plan: d.plan, Feedback: feedback, Revision: d.revision}
 	if planErr == nil {
 		if err := d.startCall(stepCoder, "coder"); err != nil {
@@ -638,6 +658,10 @@ func (d *delivery) implement(ctx context.Context, round int, head string, feedba
 	if err := d.inspect(ctx, "the coder", head, nested, ignored); err != nil {
 		return "", "", err
 	}
+	r.Deletions, err = t.remove(ctx, head, r.Summary, untracked, nested)
+	if err != nil {
+		return "", "", fmt.Errorf("delete files for the coder: %w", err)
+	}
 	if err := d.format(ctx, round+1, head, nested, ignored, r); err != nil {
 		return "", "", err
 	}
@@ -648,6 +672,9 @@ func (d *delivery) implement(ctx context.Context, round int, head string, feedba
 	message := fmt.Sprintf("agency: issue #%d, %s %d\n\nPlan digest: %s", d.plan.Issue, what, round+1, d.report.PlanDigest)
 	tree, err := t.prepare(ctx, head, ignored)
 	if err != nil {
+		if why := refusals(r.Deletions); why != "" && errors.Is(err, errNoChange) {
+			err = fmt.Errorf("%w; not deleted: %s", err, why)
+		}
 		return "", "", fmt.Errorf("commit: %w", err)
 	}
 	return tree, message, nil

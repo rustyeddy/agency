@@ -13,10 +13,12 @@
 // out can be served by a PaidCoder or PaidReviewer, only if one is given. The
 // commits it makes
 // on the new branch are the only ones this package makes. Nothing here pushes or
-// merges, and a failed delivery deletes nothing: it reports what was left in
-// place, or may have been, for the operator to check and decide about.
+// merges, and a failed delivery removes no worktree or branch: it reports what
+// was left in place, or may have been, for the operator to check and decide
+// about. A delivery deletes only files of its own run that its coder asks to have
+// deleted; see Deletion.
 //
-// Only Cleanup deletes: PlanCleanup lists the worktrees and branches a run has
+// Only Cleanup removes worktrees and branches: PlanCleanup lists those a run has
 // left after its pull request was merged, and Cleanup.Remove removes them. It
 // can fail after it removed some of them; its error says which.
 //

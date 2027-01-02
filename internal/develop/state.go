@@ -134,13 +134,14 @@ type storedSession struct {
 }
 
 type storedRound struct {
-	Stage   string         `json:"stage"`
-	Summary string         `json:"summary"`
-	Format  []storedResult `json:"format,omitempty"`
-	Commit  string         `json:"commit"`
-	Checks  []storedResult `json:"checks"`
-	Verdict *Verdict       `json:"verdict"`
-	Rerun   *storedRerun   `json:"rerun,omitempty"`
+	Stage     string         `json:"stage"`
+	Summary   string         `json:"summary"`
+	Deletions []Deletion     `json:"deletions,omitempty"`
+	Format    []storedResult `json:"format,omitempty"`
+	Commit    string         `json:"commit"`
+	Checks    []storedResult `json:"checks"`
+	Verdict   *Verdict       `json:"verdict"`
+	Rerun     *storedRerun   `json:"rerun,omitempty"`
 }
 
 type storedRerun struct {
@@ -496,7 +497,7 @@ func (d *delivery) state(step string) runState {
 		s.Format = append(s.Format, storedCheck(c))
 	}
 	for i, r := range d.report.Rounds {
-		sr := storedRound{Stage: d.stages[i], Summary: r.Summary, Commit: r.Commit, Verdict: r.Verdict}
+		sr := storedRound{Stage: d.stages[i], Summary: r.Summary, Deletions: r.Deletions, Commit: r.Commit, Verdict: r.Verdict}
 		for _, f := range r.Format {
 			sr.Format = append(sr.Format, storedResult(f))
 		}
@@ -541,7 +542,7 @@ func (s runState) restore() *delivery {
 		d.opts.Format = append(d.opts.Format, Check(c))
 	}
 	for _, r := range s.Rounds {
-		round := Round{Summary: r.Summary, Commit: r.Commit, Verdict: r.Verdict}
+		round := Round{Summary: r.Summary, Deletions: r.Deletions, Commit: r.Commit, Verdict: r.Verdict}
 		for _, f := range r.Format {
 			round.Format = append(round.Format, CheckResult(f))
 		}

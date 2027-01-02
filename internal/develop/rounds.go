@@ -85,6 +85,12 @@ func (h *roundHost) Code(ctx context.Context, s rounds.Step) (rounds.Coded, erro
 		// mean that it did, though they undid it. The index can also hide a change,
 		// such as of line endings.
 		res.Rerunnable = i > 0 && r.Format == nil && d.tree.intact(ctx, s.Parent) == nil
+		// Recorded before the step counts as done, as after a change.
+		if len(r.Deletions) > 0 {
+			if serr := d.save(stepNone); serr != nil {
+				return res, h.keep(serr)
+			}
+		}
 	case err != nil:
 		h.keep(err)
 		res.Status = rounds.Failed

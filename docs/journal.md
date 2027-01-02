@@ -304,7 +304,7 @@ field, or a state this code could not have written is refused.
 | `author` | `name` and `email` of the commits. |
 | `limits` | `max_calls`, `max_usd` (0 is no cap), `timeout_ns`, and `max_rounds`, the rounds of the whole run, omitted if 3. |
 | `sessions` | One per worktree: `path`, `branch`, `start` commit, random `token`. |
-| `rounds` | `stage`, `summary`, `commit`, `checks` (`argv`, `exit_code`, `commit`, `stdout_tail`, `stderr_tail`, `error`) and `verdict`. |
+| `rounds` | `stage`, `summary`, `deletions`, `commit`, `checks` (`argv`, `exit_code`, `commit`, `stdout_tail`, `stderr_tail`, `error`) and `verdict`. |
 | `calls` | `role`, `billing` (`plan`, `metered`, or empty or other for unconfirmed), `cost_usd`, `model`, `served`. |
 | `step` | What was about to start: `worktree`, `coder`, `checks`, `review` or empty. |
 | `active_ns` | Running time of all sessions up to this record. |
@@ -332,6 +332,13 @@ the `commit` of each is the one the round started from. It and the top-level
 `format` are omitted when empty, so a run without format commands is recorded as
 before and the payload version is still 1. A build without these fields refuses
 a record that has them.
+
+A round's `deletions` are what became of its coder's [requests to delete
+files](develop.md#deleting-a-file): `path` as the coder wrote it and, if it was
+not deleted, `refused`, why. Those of a dropped round that changed nothing are
+added to the round before it. It is omitted when empty, so other records are as
+before and the payload version is still 1. A build without this field refuses a
+record that has it.
 
 A round's `rerun` is there if its checks were run again, after one failed and
 the coder changed nothing: `checks`, the results of the first run, the failed one
