@@ -221,6 +221,14 @@ func TestCatalogRunRefusals(t *testing.T) {
 		"worker":         {workThenApprove, nil, `state "building" needs worker "x"`},
 		"no journal":     {writeThenDone, []string{"--journal", ""}, "--journal is required"},
 		"unknown target": {writeThenDone, []string{"--repo", "nope"}, "unknown repository shortcut"},
+		"zero calls":     {writeThenDone, []string{"--max-calls", "0"}, "--max-calls must be positive"},
+		"negative calls": {writeThenDone, []string{"--max-calls=-1"}, "--max-calls must be positive"},
+		"zero tokens":    {writeThenDone, []string{"--max-tokens", "0"}, "--max-tokens must be positive"},
+		"minus tokens":   {writeThenDone, []string{"--max-tokens=-1"}, "--max-tokens must be positive"},
+		"zero cost":      {writeThenDone, []string{"--max-cost", "0"}, "--max-cost must be a positive amount"},
+		"negative cost":  {writeThenDone, []string{"--max-cost=-1"}, "--max-cost must be a positive amount"},
+		"NaN cost":       {writeThenDone, []string{"--max-cost", "NaN"}, "--max-cost must be a positive amount"},
+		"infinite cost":  {writeThenDone, []string{"--max-cost", "+Inf"}, "--max-cost must be a positive amount"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRunRig(t, tc.states, plainAnswer)
@@ -235,6 +243,88 @@ func TestCatalogRunRefusals(t *testing.T) {
 				t.Errorf("journal written or %d calls", r.calls())
 			}
 		})
+	}
+}
+
+const writeTwice = `{"work": {"do": {"agent": "writer"}, "on": {"ok": "again"}},
+	"again": {"do": {"agent": "writer"}, "on": {"ok": "done"}}, "done": {"end": true}}`
+
+// limited gives the rig's catalog file these limits, and returns its bytes.
+func (r *runRig) limited(limits string) []byte {
+	r.t.Helper()
+	writeFile(r.t, r.catalog, `{"version": 1, "authority": "Read only.", "llm": {"provider": "claude-code", "model": "m"},
+		"workflows": ["w"], "limits": `+limits+`}`)
+	data, err := os.ReadFile(r.catalog)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return data
+}
+
+// unchanged checks that the catalog file still has these bytes.
+func (r *runRig) unchanged(want []byte) {
+	r.t.Helper()
+	if got, err := os.ReadFile(r.catalog); err != nil || !bytes.Equal(got, want) {
+		r.t.Errorf("catalog file = %s, %v", got, err)
+	}
+}
+
+func TestCatalogRunRaisesALimit(t *testing.T) {
+	r := newRunRig(t, writeTwice, plainAnswer, plainAnswer)
+	file := r.limited(`{"max_calls_per_run": 1, "max_tokens_per_run": 5000, "max_tool_calls_per_run": 7, "max_cost_usd_per_run": 0.5}`)
+	stdout, stderr, err := r.run("--max-calls", "2")
+	if err != nil || r.calls() != 2 {
+		t.Fatalf("%v, %d calls\n%s", err, r.calls(), stderr)
+	}
+	wantAll(t, stdout, "Status: finished\n")
+	wantAll(t, stderr, "limits: 2 calls, 5000 tokens, 7 tool calls, $0.5 of metered calls\n")
+	r.unchanged(file)
+}
+
+func TestCatalogRunLowersALimit(t *testing.T) {
+	r := newRunRig(t, writeTwice, plainAnswer, plainAnswer)
+	file := r.limited(`{"max_calls_per_run": 5, "max_tokens_per_run": 5000, "max_tool_calls_per_run": 7}`)
+	stdout, stderr, err := r.run("--max-calls", "1")
+	if err == nil || !strings.Contains(err.Error(), "call limit of 1") || r.calls() != 1 {
+		t.Fatalf("%v, %d calls\n%s", err, r.calls(), stderr)
+	}
+	wantAll(t, stdout, "Status: failed\n")
+	wantAll(t, stderr, "limits: 1 calls, 5000 tokens, 7 tool calls, no cost limit\n")
+	r.unchanged(file)
+}
+
+func TestCatalogRunShowsTheLimits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"defaults": {nil, "limits: 25 calls, 200000 tokens, 20 tool calls, no cost limit\n"},
+		"flags": {[]string{"--max-calls", "9", "--max-tokens", "1000", "--max-cost", "2.5"},
+			"limits: 9 calls, 1000 tokens, 20 tool calls, $2.5 of metered calls\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRunRig(t, writeThenDone, plainAnswer)
+			stdout, stderr, err := r.run(tc.args...)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, stderr)
+			}
+			wantAll(t, stderr, "\n"+tc.want)
+			if strings.Contains(stdout, "limits:") {
+				t.Errorf("stdout:\n%s", stdout)
+			}
+		})
+	}
+}
+
+func TestCatalogRunCostLimitNeedsPrices(t *testing.T) {
+	r := newRunRig(t, writeThenDone, plainAnswer)
+	writeCatalog(t, filepath.Dir(r.catalog), testLLM, "w")
+	stdout, _, err := r.run("--max-cost", "1")
+	if err == nil || !strings.Contains(err.Error(), "input_usd_per_mtok") || stdout != "" {
+		t.Errorf("%q, %v", stdout, err)
+	}
+	if _, err := os.Stat(r.journal); err == nil || r.calls() != 0 {
+		t.Errorf("journal written or %d calls", r.calls())
 	}
 }
 

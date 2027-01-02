@@ -201,7 +201,10 @@ func NewIn(c workflow.Config, getenv func(string) string, workDir string) (*Runt
 	return r, nil
 }
 
-// newEntry builds the agent for one LLM, and its fallback if it names one.
+// Limits are the per-run limits in force, with the defaults filled in.
+func (r *Runtime) Limits() workflow.Limits { return r.limits }
+
+// newEntry builds the agent for one LLM,and its fallback if it names one.
 func newEntry(l workflow.LLM, limits workflow.Limits, getenv func(string) string, workDir string) (entry, error) {
 	timeout := defaultTimeout
 	if l.IsPlan() {
@@ -547,11 +550,11 @@ func (r *Runtime) reserve(task job, e entry) (call int, err error) {
 	used := l.models.Totals()
 	switch {
 	case used.Calls >= r.limits.MaxCallsPerRun:
-		return 0, fmt.Errorf("%w: %d calls", ErrBudgetExceeded, used.Calls)
+		return 0, fmt.Errorf("%w: call limit of %d", ErrBudgetExceeded, r.limits.MaxCallsPerRun)
 	case used.Tokens >= r.limits.MaxTokensPerRun:
-		return 0, fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, used.Tokens)
+		return 0, fmt.Errorf("%w: token limit of %d (%d used)", ErrBudgetExceeded, r.limits.MaxTokensPerRun, used.Tokens)
 	case !e.plan && r.limits.MaxCostUSDPerRun > 0 && used.SpentUSD >= r.limits.MaxCostUSDPerRun:
-		return 0, fmt.Errorf("%w: $%.4f", ErrBudgetExceeded, used.SpentUSD)
+		return 0, fmt.Errorf("%w: cost limit of $%.4f ($%.4f spent)", ErrBudgetExceeded, r.limits.MaxCostUSDPerRun, used.SpentUSD)
 	}
 	return l.models.Start(accounting.Call{Role: task.Agent.Role, Requested: e.route()}), nil
 }
