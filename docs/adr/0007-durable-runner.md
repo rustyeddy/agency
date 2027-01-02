@@ -58,6 +58,16 @@ different one is refused. Completions are compared byte for byte: a retry that
 changes only JSON whitespace is a different completion. Who may complete an
 action is for the host to decide.
 
+**Claims.** A worker may claim a waiting action for a limited time, at most an
+hour, and renews or completes it with a secret token until the claim expires.
+While it is claimed, `Complete` refuses it. An expired claim is handled by
+`Step`: the action waits again if the host allows another attempt, and is
+otherwise saved as `lost`. Without such a setting there is one attempt. While an
+action is lost, the runner is paused: `Step`, `Run` and `Claim` report it, and
+`Complete` refuses the action, while events are still accepted and other claims
+can still be renewed and completed. Unlike the other pauses, this one follows
+from the saved state, so it remains after a new `Open`.
+
 ## Consequences
 
 An instance resumes from its last commit, and an uncertain external write is
@@ -72,6 +82,10 @@ Known limits:
   if it has an adapter.
 - A waiting action cannot be withdrawn. It stays unfinished until completed, even
   if the instance has moved on.
+- Every claim and renewal stores a full snapshot.
+- A claim whose answer never reached the worker uses up an attempt.
+- Time passes for claims while the host is stopped or the computer sleeps.
+- A lost action cannot be settled yet.
 - Adapters must tolerate being called again after `NotDone`.
 - Supported only on the platforms with `flock`: Linux, macOS, FreeBSD, NetBSD,
   OpenBSD and DragonFly BSD.

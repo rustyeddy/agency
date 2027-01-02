@@ -6,7 +6,9 @@
 //
 // A host opens a [Store], opens one [Runner] per instance, submits events and
 // calls [Runner.Run]. An action is performed by an [Adapter], or, if its type is
-// declared external, finished by the host with [Runner.Complete]. See
+// declared external, finished by the host with [Runner.Complete]. A worker may
+// first take such an action for a limited time with [Runner.Claim], and then
+// finishes it with [Runner.CompleteClaim]. See
 // docs/adr/0007-durable-runner.md.
 package durable
 
@@ -48,6 +50,16 @@ var (
 
 	// ErrFinished reports another completion for a finished action.
 	ErrFinished = errors.New("durable: action is already finished with another result")
+
+	// ErrClaimed reports that an action has a claim.
+	ErrClaimed = errors.New("durable: action is claimed")
+
+	// ErrClaimEnded reports a token that is not that of a current claim.
+	ErrClaimEnded = errors.New("durable: claim has expired or was replaced")
+
+	// ErrLost is a cause of a pause: the last claim of an action expired and no
+	// attempt is left.
+	ErrLost = errors.New("durable: the claim of an action expired")
 )
 
 // Config describes the instance to open.
@@ -78,6 +90,11 @@ type Config[C any] struct {
 	// [Runner.Complete]. None of them has an adapter.
 	External []string
 
+	// Attempts returns how often an external action may be claimed in all. It is
+	// called when a claim expires, and must not call the runner. Nil, or a result
+	// below 1, means once: the action is never offered again by itself.
+	Attempts func(engine.ScheduledAction) int
+
 	// Clock runs the timers. Nil means [engine.SystemClock].
 	Clock engine.Clock
 }
@@ -88,7 +105,8 @@ type Config[C any] struct {
 //
 // Events are handled one at a time, in the order accepted. An unfinished action
 // that has an adapter is carried out before the next event is handled; a waiting
-// one holds up nothing. A pause is held in memory only.
+// one, claimed or not, holds up nothing. A pause is held in memory only, except
+// that of a lost action, which follows from the saved state.
 type Runner[C any] struct {
 	store    *Store
 	instance string
@@ -96,6 +114,7 @@ type Runner[C any] struct {
 	def      *engine.Definition[C]
 	adapters map[string]Adapter
 	external []string
+	attempts func(engine.ScheduledAction) int // may be nil
 	clock    engine.Clock
 
 	wake   chan struct{} // capacity 1: an event may have been accepted
@@ -120,9 +139,16 @@ type PendingAction struct {
 	// Started reports that execution may have begun.
 	Started bool
 
-	// Waiting reports that the action is to be finished with [Runner.Complete].
-	// Started is then false.
+	// Waiting reports that the action is to be finished with [Runner.Complete],
+	// or with [Runner.CompleteClaim] if it is claimed. Started is then false.
 	Waiting bool
+
+	// Claim is the claim of the action, without its token, or nil.
+	Claim *Claim
+
+	// Lost reports that the last claim expired and no attempt is left. Waiting
+	// is then false.
+	Lost bool
 }
 
 // Status describes an instance.
@@ -192,6 +218,7 @@ func Open[C any](cfg Config[C]) (*Runner[C], error) {
 		def:      cfg.Definition,
 		adapters: maps.Clone(cfg.Adapters),
 		external: slices.Clone(cfg.External),
+		attempts: cfg.Attempts,
 		clock:    cfg.Clock,
 		wake:     make(chan struct{}, 1),
 		closed:   make(chan struct{}),
@@ -362,6 +389,8 @@ func (r *Runner[C]) notify() {
 // same completion again does nothing; another one for a finished action is
 // refused with an error matching [ErrFinished]. Completions are compared byte for
 // byte. Complete works while an action is running and while the runner is paused.
+// A claimed action gives [ErrClaimed], and a lost one an error matching
+// [ErrLost].
 func (r *Runner[C]) Complete(ctx context.Context, actionID string, c Completion) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -385,8 +414,12 @@ func (r *Runner[C]) Complete(ctx context.Context, actionID string, c Completion)
 			return fmt.Errorf("%w: %q", ErrFinished, actionID)
 		}
 		return nil
+	case a.Status == statusLost:
+		return lostError(a)
 	case a.Status != statusWaiting:
 		return fmt.Errorf("durable: action %q is not finished from outside", actionID)
+	case a.Claim != nil:
+		return fmt.Errorf("%w: %q", ErrClaimed, actionID)
 	}
 	next, err := r.draft()
 	if err != nil {
@@ -415,11 +448,12 @@ func completionDigest(c Completion) []byte {
 }
 
 // Step does at most one unit of work and reports whether it did: it fires one
-// due timer, carries out the first unfinished action that is not waiting, or
-// handles the oldest event, in that order of preference.
+// due timer, handles one expired claim, carries out the first unfinished action
+// that has an adapter, or handles the oldest event, in that order of preference.
 //
-// A paused runner returns an error matching [ErrPaused]. If ctx is cancelled and
-// an adapter returns an error, Step returns ctx.Err() without pausing.
+// A paused runner returns an error matching [ErrPaused]; while an action is lost,
+// it also matches [ErrLost]. If ctx is cancelled and an adapter returns an error,
+// Step returns ctx.Err() without pausing.
 func (r *Runner[C]) Step(ctx context.Context) (progressed bool, err error) {
 	r.stepMu.Lock()
 	defer r.stepMu.Unlock()
@@ -446,6 +480,9 @@ func (r *Runner[C]) prepare(ctx context.Context) (action *storedAction, reconcil
 	case ctx.Err() != nil:
 		return nil, false, false, ctx.Err()
 	}
+	if err := r.lostPause(); err != nil {
+		return nil, false, false, err
+	}
 
 	now := r.clock.Now()
 	if name, t, ok := r.nextTimer(); ok && !t.Deadline.After(now) {
@@ -455,7 +492,16 @@ func (r *Runner[C]) prepare(ctx context.Context) (action *storedAction, reconcil
 		return nil, false, true, nil
 	}
 
-	runnable := func(a storedAction) bool { return a.Status != statusDone && a.Status != statusWaiting }
+	if i, expires, ok := r.nextExpiry(); ok && !expires.After(now) {
+		if err := r.lapse(i); err != nil {
+			return nil, false, false, r.failure(err)
+		}
+		return nil, false, true, nil
+	}
+
+	runnable := func(a storedAction) bool {
+		return a.Status != statusDone && a.Status != statusWaiting && a.Status != statusLost
+	}
 	if i := slices.IndexFunc(r.snap.Actions, runnable); i >= 0 {
 		a := r.snap.Actions[i]
 		if _, ok := r.adapters[string(a.Type)]; !ok {
@@ -711,8 +757,10 @@ func (r *Runner[C]) finish(next *snapshot, i int, c Completion) {
 }
 
 // Run calls [Runner.Step] while there is work, and then waits for a submitted
-// event, a completed action or a timer. It returns nil when ctx is cancelled, and otherwise the
-// error that stopped it, which matches [ErrPaused] if the runner paused.
+// event, a completed action, a claim or renewal, a timer or the expiry of a
+// claim. It returns nil when ctx is cancelled, and otherwise the error that
+// stopped it, which matches [ErrPaused] if the runner paused or an action is
+// lost.
 func (r *Runner[C]) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		progressed, err := r.Step(ctx)
@@ -735,11 +783,15 @@ func (r *Runner[C]) Run(ctx context.Context) error {
 func (r *Runner[C]) wait(ctx context.Context) {
 	r.mu.Lock()
 	_, timer, armed := r.nextTimer()
+	at := timer.Deadline
+	if _, expires, ok := r.nextExpiry(); ok && (!armed || expires.Before(at)) {
+		at, armed = expires, true
+	}
 	r.mu.Unlock()
 
 	var fired <-chan time.Time
 	if armed {
-		alarm, stop := r.clock.Alarm(timer.Deadline)
+		alarm, stop := r.clock.Alarm(at)
 		defer stop()
 		fired = alarm
 	}
@@ -756,6 +808,9 @@ func (r *Runner[C]) Status() Status[C] {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := Status[C]{State: engine.State(r.snap.State), Revision: r.snap.Revision, Err: r.paused}
+	if s.Err == nil {
+		s.Err = r.lostPause()
+	}
 	if r.machine != nil {
 		s.Data = r.machine.Snapshot().Data
 	}
@@ -766,7 +821,8 @@ func (r *Runner[C]) Status() Status[C] {
 	}
 	for _, a := range r.snap.Actions {
 		if a.Status != statusDone {
-			s.Actions = append(s.Actions, PendingAction{ScheduledAction: r.scheduled(a), Started: a.Status == statusStarted, Waiting: a.Status == statusWaiting})
+			s.Actions = append(s.Actions, PendingAction{ScheduledAction: r.scheduled(a), Started: a.Status == statusStarted, Waiting: a.Status == statusWaiting,
+				Claim: publicClaim(a), Lost: a.Status == statusLost})
 		}
 	}
 	return s
