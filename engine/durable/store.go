@@ -158,6 +158,7 @@ const (
 	statusPending actionStatus = "pending"
 	statusStarted actionStatus = "started"
 	statusDone    actionStatus = "done"
+	statusWaiting actionStatus = "waiting" // to be finished from outside
 )
 
 type storedAction struct {
@@ -167,6 +168,9 @@ type storedAction struct {
 	Data     []byte       `json:"data"`
 	Status   actionStatus `json:"status"`
 	Evidence []byte       `json:"evidence"`
+
+	// Digest identifies the completion given to [Runner.Complete].
+	Digest []byte `json:"digest,omitempty"`
 }
 
 type storedTimer struct {

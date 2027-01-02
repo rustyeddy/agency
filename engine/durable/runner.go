@@ -5,12 +5,16 @@
 // [engine.Machine.Decide], as in-memory execution does.
 //
 // A host opens a [Store], opens one [Runner] per instance, submits events and
-// calls [Runner.Run]. See docs/adr/0007-durable-runner.md.
+// calls [Runner.Run]. An action is performed by an [Adapter], or, if its type is
+// declared external, finished by the host with [Runner.Complete]. See
+// docs/adr/0007-durable-runner.md.
 package durable
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +42,12 @@ var (
 
 	// ErrClosed reports a call after [Runner.Close].
 	ErrClosed = errors.New("durable: runner closed")
+
+	// ErrUnknownAction reports that the instance has no action with an ID.
+	ErrUnknownAction = errors.New("durable: unknown action")
+
+	// ErrFinished reports another completion for a finished action.
+	ErrFinished = errors.New("durable: action is already finished with another result")
 )
 
 // Config describes the instance to open.
@@ -64,6 +74,10 @@ type Config[C any] struct {
 	// reserved.
 	Adapters map[string]Adapter
 
+	// External lists the action types that are finished from outside, with
+	// [Runner.Complete]. None of them has an adapter.
+	External []string
+
 	// Clock runs the timers. Nil means [engine.SystemClock].
 	Clock engine.Clock
 }
@@ -73,14 +87,15 @@ type Config[C any] struct {
 // one with [Open] and release it with [Runner.Close].
 //
 // Events are handled one at a time, in the order accepted. An unfinished action
-// is carried out before the next event is handled. A pause is held in memory
-// only.
+// that has an adapter is carried out before the next event is handled; a waiting
+// one holds up nothing. A pause is held in memory only.
 type Runner[C any] struct {
 	store    *Store
 	instance string
 	version  string
 	def      *engine.Definition[C]
 	adapters map[string]Adapter
+	external []string
 	clock    engine.Clock
 
 	wake   chan struct{} // capacity 1: an event may have been accepted
@@ -104,6 +119,10 @@ type PendingAction struct {
 
 	// Started reports that execution may have begun.
 	Started bool
+
+	// Waiting reports that the action is to be finished with [Runner.Complete].
+	// Started is then false.
+	Waiting bool
 }
 
 // Status describes an instance.
@@ -153,12 +172,26 @@ func Open[C any](cfg Config[C]) (*Runner[C], error) {
 			return nil, fmt.Errorf("durable: adapter %q: nil adapter", typ)
 		}
 	}
+	for i, typ := range cfg.External {
+		_, adapted := cfg.Adapters[typ]
+		switch {
+		case typ == "":
+			return nil, errors.New("durable: external action with empty action type")
+		case typ == engine.ActionStartTimer || typ == engine.ActionCancelTimer:
+			return nil, fmt.Errorf("durable: external action %q: reserved type", typ)
+		case slices.Contains(cfg.External[:i], typ):
+			return nil, fmt.Errorf("durable: external action %q: listed twice", typ)
+		case adapted:
+			return nil, fmt.Errorf("durable: external action %q: has an adapter", typ)
+		}
+	}
 	r := &Runner[C]{
 		store:    cfg.Store,
 		instance: cfg.Instance,
 		version:  cfg.Version,
 		def:      cfg.Definition,
 		adapters: maps.Clone(cfg.Adapters),
+		external: slices.Clone(cfg.External),
 		clock:    cfg.Clock,
 		wake:     make(chan struct{}, 1),
 		closed:   make(chan struct{}),
@@ -312,16 +345,78 @@ func (r *Runner[C]) Submit(ctx context.Context, event engine.Event) error {
 	if err := r.commit(next); err != nil {
 		return err
 	}
+	r.notify()
+	return nil
+}
+
+// notify wakes [Runner.Run], if it is waiting.
+func (r *Runner[C]) notify() {
 	select {
 	case r.wake <- struct{}{}:
 	default:
 	}
+}
+
+// Complete records the completion of a waiting action and accepts its result
+// event, in one commit. It returns nil only once that is saved. Submitting the
+// same completion again does nothing; another one for a finished action is
+// refused with an error matching [ErrFinished]. Completions are compared byte for
+// byte. Complete works while an action is running and while the runner is paused.
+func (r *Runner[C]) Complete(ctx context.Context, actionID string, c Completion) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.unlock == nil {
+		return ErrClosed
+	}
+	i := slices.IndexFunc(r.snap.Actions, func(a storedAction) bool { return string(a.ID) == actionID })
+	if i < 0 {
+		return fmt.Errorf("%w: %q", ErrUnknownAction, actionID)
+	}
+	// The saved action decides, not the configuration: only an action finished
+	// from outside is waiting or has a digest.
+	a := r.snap.Actions[i]
+	digest := completionDigest(c)
+	switch {
+	case a.Status == statusDone && a.Digest != nil:
+		if !bytes.Equal(a.Digest, digest) {
+			return fmt.Errorf("%w: %q", ErrFinished, actionID)
+		}
+		return nil
+	case a.Status != statusWaiting:
+		return fmt.Errorf("durable: action %q is not finished from outside", actionID)
+	}
+	next, err := r.draft()
+	if err != nil {
+		return err
+	}
+	next.Actions[i].Digest = digest
+	r.finish(&next, i, c)
+	if err := r.commit(next); err != nil {
+		return err
+	}
+	r.notify()
 	return nil
 }
 
+// completionDigest is the SHA-256 of the result's type, the result's data and the
+// evidence, each preceded by its length.
+func completionDigest(c Completion) []byte {
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte(c.Result.Type), c.Result.Data, c.Evidence} {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(part)))
+		h.Write(length[:])
+		h.Write(part)
+	}
+	return h.Sum(nil)
+}
+
 // Step does at most one unit of work and reports whether it did: it fires one
-// due timer, carries out the first unfinished action, or handles the oldest
-// event, in that order of preference.
+// due timer, carries out the first unfinished action that is not waiting, or
+// handles the oldest event, in that order of preference.
 //
 // A paused runner returns an error matching [ErrPaused]. If ctx is cancelled and
 // an adapter returns an error, Step returns ctx.Err() without pausing.
@@ -360,7 +455,8 @@ func (r *Runner[C]) prepare(ctx context.Context) (action *storedAction, reconcil
 		return nil, false, true, nil
 	}
 
-	if i := slices.IndexFunc(r.snap.Actions, func(a storedAction) bool { return a.Status != statusDone }); i >= 0 {
+	runnable := func(a storedAction) bool { return a.Status != statusDone && a.Status != statusWaiting }
+	if i := slices.IndexFunc(r.snap.Actions, runnable); i >= 0 {
 		a := r.snap.Actions[i]
 		if _, ok := r.adapters[string(a.Type)]; !ok {
 			return nil, false, false, r.pause(fmt.Errorf("durable: action %q: no adapter for type %q", a.ID, a.Type))
@@ -467,7 +563,10 @@ func (r *Runner[C]) handle() error {
 			}
 			next.applyTimer(a.Type, p)
 		default:
-			if _, ok := r.adapters[a.Type]; !ok {
+			status := statusPending
+			if slices.Contains(r.external, a.Type) {
+				status = statusWaiting
+			} else if _, ok := r.adapters[a.Type]; !ok {
 				return r.pause(fmt.Errorf("durable: event %q: action %d (%q): no adapter registered", event.ID, i, a.Type))
 			}
 			next.Actions = append(next.Actions, storedAction{
@@ -475,7 +574,7 @@ func (r *Runner[C]) handle() error {
 				CauseID: text(event.ID),
 				Type:    text(a.Type),
 				Data:    a.Data,
-				Status:  statusPending,
+				Status:  status,
 			})
 		}
 	}
@@ -585,6 +684,17 @@ func (r *Runner[C]) complete(id string, c Completion) (bool, error) {
 	if i < 0 {
 		return false, r.pause(fmt.Errorf("durable: action %q is missing", id))
 	}
+	r.finish(&next, i, c)
+	if err := r.commit(next); err != nil {
+		return false, r.failure(err)
+	}
+	return true, nil
+}
+
+// finish marks an action of next done and accepts its result event. r.mu must be
+// held.
+func (r *Runner[C]) finish(next *snapshot, i int, c Completion) {
+	id := string(next.Actions[i].ID)
 	next.Actions[i].Status = statusDone
 	next.Actions[i].Evidence = c.Evidence
 	if c.Result.Type != "" {
@@ -598,14 +708,10 @@ func (r *Runner[C]) complete(id string, c Completion) (bool, error) {
 			Data:      c.Result.Data,
 		})
 	}
-	if err := r.commit(next); err != nil {
-		return false, r.failure(err)
-	}
-	return true, nil
 }
 
 // Run calls [Runner.Step] while there is work, and then waits for a submitted
-// event or a timer. It returns nil when ctx is cancelled, and otherwise the
+// event, a completed action or a timer. It returns nil when ctx is cancelled, and otherwise the
 // error that stopped it, which matches [ErrPaused] if the runner paused.
 func (r *Runner[C]) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
@@ -660,7 +766,7 @@ func (r *Runner[C]) Status() Status[C] {
 	}
 	for _, a := range r.snap.Actions {
 		if a.Status != statusDone {
-			s.Actions = append(s.Actions, PendingAction{ScheduledAction: r.scheduled(a), Started: a.Status == statusStarted})
+			s.Actions = append(s.Actions, PendingAction{ScheduledAction: r.scheduled(a), Started: a.Status == statusStarted, Waiting: a.Status == statusWaiting})
 		}
 	}
 	return s
