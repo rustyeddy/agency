@@ -28,6 +28,10 @@ type ResumeOptions struct {
 	MaxUSD   float64
 	Timeout  time.Duration
 
+	// MaxRounds is as in DeliverOptions, and as the other limits here. A blocked
+	// run is taken up only if it is above the number of its rounds.
+	MaxRounds int
+
 	// PaidCoder and PaidReviewer are as in DeliverOptions. They are not
 	// recorded: without them here, a resumed run makes no paid call.
 	PaidCoder    PaidCoder
@@ -61,7 +65,10 @@ func (d *delivery) takesRounds(opts ResumeOptions) error {
 
 // Resume goes on with a run of Deliver that did not finish: one with no
 // recorded outcome, whose process died, or one that ended "interrupted",
-// "limit" or "stopped". Every other outcome is final. The plan, approval, checks, format
+// "limit" or "stopped". It also takes a run that ended "blocked", with a failed
+// check or a blocking review in its last round, if opts.MaxRounds is above the
+// number of its rounds and two model calls are left for the next one. Every
+// other outcome is final. The plan, approval, checks, format
 // commands, author and limits are the recorded ones; the coder and reviewer are not recorded and are
 // given again.
 //
@@ -109,20 +116,30 @@ func resume(ctx context.Context, began time.Time, checkout, runID string, coder 
 	switch {
 	case coder == nil || reviewer == nil:
 		return nil, errors.New("a coder and a reviewer are required")
-	case opts.MaxCalls < 0 || opts.Timeout < 0 || opts.MaxUSD < 0 || math.IsNaN(opts.MaxUSD) || math.IsInf(opts.MaxUSD, 0):
+	case opts.MaxCalls < 0 || opts.Timeout < 0 || opts.MaxRounds < 0 || opts.MaxUSD < 0 || math.IsNaN(opts.MaxUSD) || math.IsInf(opts.MaxUSD, 0):
 		return nil, errors.New("a limit is negative or not a number")
+	case opts.MaxRounds > MaxRoundsLimit:
+		return nil, fmt.Errorf("MaxRounds %d is above %d", opts.MaxRounds, MaxRoundsLimit)
 	}
 	s, rec, err := loadState(opts.Journal, runID)
 	if err != nil {
 		return nil, err
 	}
-	if err := resumable(s.Outcome); err != nil {
-		return nil, err
+	// A blocked run may be given another round; see anotherRound.
+	if s.Outcome != OutcomeBlocked {
+		if err := resumable(s.Outcome); err != nil {
+			return nil, err
+		}
 	}
 	d := s.restore()
 	d.coder, d.reviewer, d.began = coder, reviewer, began
 	if err := d.takesRounds(opts); err != nil {
 		return nil, err
+	}
+	if s.Outcome == OutcomeBlocked {
+		if err := d.anotherRound(opts); err != nil {
+			return nil, err
+		}
 	}
 	if err := d.raise(opts); err != nil {
 		return nil, err
@@ -234,16 +251,16 @@ func Commands(j journal.Journal, runID string) (checks, format [][]string, err e
 
 // Limits returns the limits that the run would have if it were taken up with
 // those of opts, or why it could not be. It writes nothing.
-func Limits(j journal.Journal, runID string, opts ResumeOptions) (maxCalls int, timeout time.Duration, maxUSD float64, err error) {
+func Limits(j journal.Journal, runID string, opts ResumeOptions) (maxCalls, maxRounds int, timeout time.Duration, maxUSD float64, err error) {
 	s, _, err := loadState(j, runID)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	d := s.restore()
 	if err := d.raise(opts); err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
-	return d.opts.MaxCalls, d.opts.Timeout, d.opts.MaxUSD, nil
+	return d.opts.MaxCalls, d.opts.MaxRounds, d.opts.Timeout, d.opts.MaxUSD, nil
 }
 
 // DeliverAdmitted takes up a run of Deliver with an Admit that did not get past
@@ -268,8 +285,10 @@ func admitted(ctx context.Context, began time.Time, checkout, runID string, code
 		return nil, errors.New("a coder and a reviewer are required")
 	case opts.Admit == nil:
 		return nil, errors.New("an admission is required")
-	case opts.MaxCalls < 0 || opts.Timeout < 0 || opts.MaxUSD < 0 || math.IsNaN(opts.MaxUSD) || math.IsInf(opts.MaxUSD, 0):
+	case opts.MaxCalls < 0 || opts.Timeout < 0 || opts.MaxRounds < 0 || opts.MaxUSD < 0 || math.IsNaN(opts.MaxUSD) || math.IsInf(opts.MaxUSD, 0):
 		return nil, errors.New("a limit is negative or not a number")
+	case opts.MaxRounds > MaxRoundsLimit:
+		return nil, fmt.Errorf("MaxRounds %d is above %d", opts.MaxRounds, MaxRoundsLimit)
 	}
 	s, rec, err := loadState(opts.Journal, runID)
 	if err != nil {
@@ -338,13 +357,76 @@ func onlyParent(ctx context.Context, dir, sha, prev string) error {
 	return parentIs(out, sha, prev)
 }
 
+// anotherRound fails unless d, a restored blocked run, can be given another
+// round with opts.
+func (d *delivery) anotherRound(opts ResumeOptions) error {
+	n := len(d.stages)
+	if !d.endedBlocked() {
+		return resumable(OutcomeBlocked)
+	}
+	if n >= MaxRoundsLimit {
+		return fmt.Errorf("the run is blocked after %d rounds, the most that --max-rounds allows, which is final", n)
+	}
+	if max(d.opts.MaxRounds, opts.MaxRounds) <= n {
+		return fmt.Errorf("the run is blocked after %d rounds; to give it another, raise MaxRounds with --max-rounds %d or more", n, n+1)
+	}
+	// The coder's and the reviewer's.
+	if used := d.tally.Totals().Calls; max(d.opts.MaxCalls, opts.MaxCalls)-used < 2 {
+		return fmt.Errorf("%w: %d model calls were made and a round needs two; raise MaxCalls with --max-calls %d or more", errLimit, used, used+2)
+	}
+	return nil
+}
+
+// endedBlocked reports whether the last round of d ended with a failed check or
+// a blocking review.
+func (d *delivery) endedBlocked() bool {
+	n := len(d.stages)
+	return n > 0 && (d.stages[n-1] == stageCheckFailed || d.stages[n-1] == stageBlocked)
+}
+
+// BlockedRun is what can be done about a blocked run.
+type BlockedRun struct {
+	// MaxRounds takes it up for one more round; zero if it can have none.
+	MaxRounds int
+	// MaxCalls is the limit to raise to as well; zero if the recorded one leaves
+	// enough for a round.
+	MaxCalls int
+	// Overridable is whether the blocking findings can be waived instead.
+	Overridable bool
+}
+
+// Blocked says what can be done about the run, which is nothing unless it is
+// blocked. It writes nothing.
+func Blocked(j journal.Journal, runID string) (BlockedRun, error) {
+	var b BlockedRun
+	s, _, err := loadState(j, runID)
+	if err != nil || s.Outcome != OutcomeBlocked {
+		return b, err
+	}
+	d := s.restore()
+	if n := len(d.stages); d.endedBlocked() && n < MaxRoundsLimit && d.roundWorkflow != "" {
+		b.MaxRounds = n + 1
+		// Room for the round and for one more after it.
+		if used := d.tally.Totals().Calls; d.opts.MaxCalls-used < 2 {
+			b.MaxCalls = used + 4
+		}
+	}
+	b.Overridable = s.overridable() == nil
+	return b, nil
+}
+
 // raise applies the limits of opts and fails if one is lower than recorded or a
 // limit is used up.
 func (d *delivery) raise(opts ResumeOptions) error {
 	o := &d.opts
 	switch {
+	case opts.MaxRounds > MaxRoundsLimit:
+		// Also here, as Limits takes options that nothing else has checked.
+		return fmt.Errorf("MaxRounds %d is above %d", opts.MaxRounds, MaxRoundsLimit)
 	case opts.MaxCalls != 0 && opts.MaxCalls < o.MaxCalls:
 		return fmt.Errorf("MaxCalls %d is lower than the run's %d", opts.MaxCalls, o.MaxCalls)
+	case opts.MaxRounds != 0 && opts.MaxRounds < o.MaxRounds:
+		return fmt.Errorf("MaxRounds %d is lower than the run's %d", opts.MaxRounds, o.MaxRounds)
 	case opts.Timeout != 0 && opts.Timeout < o.Timeout:
 		return fmt.Errorf("Timeout %s is lower than the run's %s", opts.Timeout, o.Timeout)
 	case opts.MaxUSD != 0 && o.MaxUSD != 0 && opts.MaxUSD < o.MaxUSD:
@@ -353,6 +435,7 @@ func (d *delivery) raise(opts ResumeOptions) error {
 		return errors.New("MaxUSD cannot be given to a run with a call not known to be billed to a plan")
 	}
 	o.MaxCalls, o.Timeout, o.MaxUSD = max(o.MaxCalls, opts.MaxCalls), max(o.Timeout, opts.Timeout), max(o.MaxUSD, opts.MaxUSD)
+	o.MaxRounds = max(o.MaxRounds, opts.MaxRounds)
 	used := d.tally.Totals()
 	switch {
 	case used.Calls >= o.MaxCalls:

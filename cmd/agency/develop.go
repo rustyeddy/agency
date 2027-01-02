@@ -42,7 +42,7 @@ type developFlags struct {
 	planFrom                                      string // The file that `plan --from` posts.
 	coderImage, tokenEnv, worktreeDir, journalDir string
 	hostChecks                                    bool
-	maxCalls                                      int
+	maxCalls, maxRounds                           int
 	timeout                                       time.Duration
 	wait                                          bool
 	paidFallback                                  bool
@@ -109,7 +109,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	resume := &cobra.Command{
 		Use:   "resume {RUN_ID | SHORTCUT NUMBER}",
 		Short: "Go on with a run that was interrupted, hit a limit or stopped",
-		Long: "Go on with a run that was interrupted, hit a limit or stopped.\n" +
+		Long: "Go on with a run that was interrupted, hit a limit or stopped, or, with --max-rounds, give\n" +
+			"a blocked run another round.\n" +
 			"How the run ended is printed as a readable summary; scripts should add --json.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -123,6 +124,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 	}
 	for _, c := range []*cobra.Command{start, resume} {
 		c.Flags().IntVar(&f.maxCalls, "max-calls", 0, fmt.Sprintf("model calls of the whole run (start: %d if not set; resume: as recorded)", develop.DefaultMaxCalls))
+		c.Flags().IntVar(&f.maxRounds, "max-rounds", 0, fmt.Sprintf("rounds of the whole run, the first included, at most %d (start: %d if not set; resume: as recorded)", develop.MaxRoundsLimit, develop.DefaultMaxRounds))
 		c.Flags().DurationVar(&f.timeout, "timeout", 0, fmt.Sprintf("running time of the whole run (start: %s if not set; resume: as recorded)", develop.DefaultTimeout))
 		c.Flags().StringVar(&f.coderImage, "coder-image", "", "local container image for the coder")
 		c.Flags().StringVar(&f.tokenEnv, "claude-token-env", "", "name of the variable holding a 'claude setup-token' token")
@@ -208,8 +210,11 @@ func (f *developFlags) service() delivery.Service {
 }
 
 func (f *developFlags) checkLimits() error {
-	if f.maxCalls < 0 || f.timeout < 0 {
-		return errors.New("--max-calls and --timeout must not be negative")
+	if f.maxCalls < 0 || f.maxRounds < 0 || f.timeout < 0 {
+		return errors.New("--max-calls, --max-rounds and --timeout must not be negative")
+	}
+	if f.maxRounds > develop.MaxRoundsLimit {
+		return fmt.Errorf("--max-rounds must be at most %d", develop.MaxRoundsLimit)
 	}
 	return nil
 }
@@ -244,7 +249,7 @@ func (f *developFlags) paid() (*delivery.Paid, error) {
 // progress, which is nil where nothing runs.
 func (f *developFlags) runOptions(paid *delivery.Paid, progress *progressPrinter) delivery.RunOptions {
 	opts := delivery.RunOptions{
-		MaxCalls: f.maxCalls, Timeout: f.timeout, CoderImage: f.coderImage, TokenEnv: f.tokenEnv,
+		MaxCalls: f.maxCalls, MaxRounds: f.maxRounds, Timeout: f.timeout, CoderImage: f.coderImage, TokenEnv: f.tokenEnv,
 		WorktreeDir: f.worktreeDir, Paid: paid,
 	}
 	if progress != nil {
@@ -407,7 +412,31 @@ func (f *developFlags) resume(ctx context.Context, runID string, stdout, stderr 
 func (f *developFlags) ran(stdout, stderr io.Writer, report develop.Report, err error) error {
 	err = f.printReport(stdout, report, f.runError(err))
 	f.hintResume(stderr, report, err)
+	f.hintBlocked(stderr, report)
 	return err
+}
+
+// hintBlocked says how to go on with a blocked run.
+func (f *developFlags) hintBlocked(stderr io.Writer, report develop.Report) {
+	if report.RunID == "" || report.Outcome != develop.OutcomeBlocked {
+		return
+	}
+	// A hint only: a record that cannot be read gives none.
+	b, err := f.service().Blocked(report.RunID)
+	if err != nil {
+		return
+	}
+	// As hintResume: a cap cannot be kept with a call of unknown cost.
+	if b.MaxRounds != 0 && (report.MaxUSD == 0 || report.MeteredUSD != nil) {
+		command := fmt.Sprintf("%s --max-rounds %d", f.command("resume", report.RunID), b.MaxRounds)
+		if b.MaxCalls != 0 {
+			command += fmt.Sprintf(" --max-calls %d", b.MaxCalls)
+		}
+		fmt.Fprintf(stderr, "to give it another round: %s\n", command)
+	}
+	if b.Overridable {
+		fmt.Fprintf(stderr, "to waive the findings instead: %s --reason \"...\"\n", f.command("override", report.RunID))
+	}
 }
 
 // hintResume says how to go on with a run that can be resumed; err is how it
@@ -514,7 +543,11 @@ func preview(w io.Writer, start delivery.Start, shown *string) error {
 	} else {
 		fmt.Fprintf(&b, "Checks run: in Podman, image %q, no network\n", start.CheckOptions.Image)
 	}
-	fmt.Fprintf(&b, "Limits:     %d model calls, %s\n", start.MaxCalls, start.Timeout)
+	rounds := ""
+	if start.MaxRounds != develop.DefaultMaxRounds {
+		rounds = fmt.Sprintf("%d rounds, ", start.MaxRounds)
+	}
+	fmt.Fprintf(&b, "Limits:     %d model calls, %s%s\n", start.MaxCalls, rounds, start.Timeout)
 	paid := paidNote(start.MaxUSD)
 	if r := start.Recover; r != nil && !r.Paid && start.MaxUSD != 0 {
 		paid = fmt.Sprintf("%s; the run keeps its cap of $%g of metered calls", paidNote(0), start.MaxUSD)

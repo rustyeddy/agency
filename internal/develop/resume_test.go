@@ -624,7 +624,11 @@ func TestResumeAndAbandonRefuseFinalOutcomes(t *testing.T) {
 			}
 			rev := revision(t, f.journal, id)
 			final := "is " + string(outcome) + ", which is final"
-			refused(t, f, id, ResumeOptions{MaxCalls: 50}, final)
+			resumed := final
+			if outcome == OutcomeBlocked {
+				resumed = "the run is blocked" // It could be given another round.
+			}
+			refused(t, f, id, ResumeOptions{MaxCalls: 50}, resumed)
 			if _, err := Abandon(f.journal, id); err == nil || !strings.Contains(err.Error(), final) {
 				t.Errorf("abandon: %v", err)
 			}

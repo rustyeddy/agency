@@ -19,8 +19,19 @@ import (
 
 const (
 	// maxFixRounds is how many times failed checks or blocking findings, taken
-	// together, go back to the coder.
+	// together, go back to the coder, unless a run is given more rounds.
 	maxFixRounds = 2
+)
+
+const (
+	// DefaultMaxRounds is the rounds of a run that names none, the first
+	// included. A revision always has that many.
+	DefaultMaxRounds = 1 + maxFixRounds
+	// MaxRoundsLimit is the most rounds a run can be given.
+	MaxRoundsLimit = 10
+)
+
+const (
 	// DefaultMaxCalls and DefaultTimeout are the limits of a run that names none.
 	DefaultMaxCalls = 6             // Coder and reviewer calls of every round.
 	DefaultTimeout  = 2 * time.Hour // Of the whole run.
@@ -74,6 +85,11 @@ type DeliverOptions struct {
 	// after it) still run.
 	Timeout  time.Duration
 	MaxCalls int // Model calls, coder's and reviewer's. Zero means 6.
+
+	// MaxRounds is the rounds of the whole run, the first included. Zero means
+	// DefaultMaxRounds; it is at most MaxRoundsLimit.
+	MaxRounds int
+
 	// MaxUSD caps what metered calls (those not billed to a plan) may cost
 	// together; zero means no cap. With a cap, a metered call of unknown cost
 	// ends the run. Once the cap is reached no paid call is started, and no other
@@ -206,7 +222,7 @@ var (
 //
 // A partial clone is refused before anything is written.
 //
-// It does what Start does, then, for at most 1 + 2 rounds: the coder changes
+// It does what Start does, then, for at most opts.MaxRounds rounds: the coder changes
 // the worktree; the format commands, if any, run on what it changed; agency
 // commits every change on top of the previous head; the checks run on that
 // commit; and, only if all passed, the reviewer reviews it. A failed check or a
@@ -259,6 +275,9 @@ func Deliver(ctx context.Context, checkout string, plan Plan, approval Approval,
 	}
 	if d.opts.MaxCalls == 0 {
 		d.opts.MaxCalls = DefaultMaxCalls
+	}
+	if d.opts.MaxRounds == 0 {
+		d.opts.MaxRounds = DefaultMaxRounds
 	}
 	return d.drive(ctx, "deliver", checkout, func(ctx context.Context) error {
 		return d.begin(ctx, checkout)
@@ -393,8 +412,10 @@ func (d *delivery) validate() error {
 		return errors.New("checks are required")
 	case !o.CheckOptions.Host && o.CheckOptions.Image == "":
 		return errors.New("a check image is required unless host execution is asked for")
-	case o.Timeout < 0 || o.MaxCalls < 0 || o.MaxUSD < 0 || math.IsNaN(o.MaxUSD) || math.IsInf(o.MaxUSD, 0):
+	case o.Timeout < 0 || o.MaxCalls < 0 || o.MaxRounds < 0 || o.MaxUSD < 0 || math.IsNaN(o.MaxUSD) || math.IsInf(o.MaxUSD, 0):
 		return errors.New("a limit is negative or not a number")
+	case o.MaxRounds > MaxRoundsLimit:
+		return fmt.Errorf("MaxRounds %d is above %d", o.MaxRounds, MaxRoundsLimit)
 	case (o.PaidCoder != nil || o.PaidReviewer != nil) && o.MaxUSD == 0:
 		return errors.New("a paid fallback needs a dollar cap")
 	}

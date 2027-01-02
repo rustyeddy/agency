@@ -71,6 +71,8 @@ func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder
 	d := &delivery{plan: recorded.plan, approval: recorded.approval, opts: recorded.opts, coder: coder, reviewer: reviewer,
 		began: began, revision: &revision}
 	d.opts.Journal, d.opts.Rounds = j, runner
+	// More rounds given to the run do not extend to its revisions.
+	d.opts.MaxRounds = DefaultMaxRounds
 	return d.drive(ctx, "revise", checkout, func(ctx context.Context) error {
 		if err := Verify(d.plan, d.approval); err != nil {
 			return err
@@ -125,7 +127,9 @@ func LoadRevision(j journal.Journal, id string) (Report, bool, error) {
 	if err := decodeStored(rec.Payload, &s); err != nil {
 		return Report{}, false, fmt.Errorf("read revision %s: %w", id, err)
 	}
-	if rec.ID != id || len(s.Sessions) == 0 || s.Override != nil {
+	// A revision always has the default limit of rounds, which is not recorded.
+	if rec.ID != id || len(s.Sessions) == 0 || s.Override != nil ||
+		s.Limits.MaxRounds != 0 || len(s.Rounds) > DefaultMaxRounds {
 		return Report{}, false, fmt.Errorf("read revision %s: the record is unusable", id)
 	}
 	if s.Outcome == OutcomeApproved {

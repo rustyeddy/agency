@@ -253,6 +253,8 @@ func roundDefinition() (*engine.Definition[roundData], error) {
 	take := func(d *roundData, e engine.Event) (session, error) {
 		s, err := decodeEvent[session](e)
 		d.Session, d.Calls, d.CheckRuns = s.Session, s.Calls, s.CheckRuns
+		// The one pin that a later session may raise.
+		d.Pins.MaxFixes = s.Pins.MaxFixes
 		return s, err
 	}
 	// again takes up the step that did not finish.
@@ -266,6 +268,11 @@ func roundDefinition() (*engine.Definition[roundData], error) {
 	}
 	has := func(want bool) engine.Guard[roundData] {
 		return func(d roundData, _ engine.Event) bool { return (d.Commit != "") == want }
+	}
+	// allows is whether the session's limit allows a round after the current one.
+	allows := func(d roundData, e engine.Event) bool {
+		s, err := decodeEvent[session](e)
+		return err == nil && s.Pins.MaxFixes >= d.Round
 	}
 	isCoded := func(class int) engine.Guard[roundData] {
 		return func(d roundData, e engine.Event) bool { _, c := coded(d, e); return c == class }
@@ -311,6 +318,9 @@ func roundDefinition() (*engine.Definition[roundData], error) {
 		}},
 		{From: rounds.Halted, Event: eventSession, Guard: has(false), To: rounds.Coding, Callback: again(actionCode)},
 		{From: rounds.Halted, Event: eventSession, Guard: has(true), To: rounds.Validating, Callback: again(actionValidate)},
+		// With a raised limit, the host's recorded result of the candidate now
+		// leads to a fix round.
+		{From: rounds.Blocked, Event: eventSession, Guard: allows, To: rounds.Validating, Callback: again(actionValidate)},
 
 		{From: rounds.Coding, Event: eventCoded, Guard: isCoded(toCommit), To: rounds.Committing, Callback: func(d *roundData, e engine.Event) ([]engine.Action, error) {
 			r, _ := coded(*d, e)
@@ -412,6 +422,7 @@ func (w *Rounds) Settle(ctx context.Context, p rounds.Pins) (rounds.Position, er
 }
 
 // pinned fails if what is saved, processed or not, is pinned to other than p.
+// Only MaxFixes may differ, and only by being higher in p.
 func (w *Rounds) pinned(p rounds.Pins) error {
 	status := w.runner.Status()
 	saved := status.Data.Pins
@@ -425,8 +436,12 @@ func (w *Rounds) pinned(p rounds.Pins) error {
 		}
 		saved = s.Pins
 	}
-	if saved.RunID != "" && !reflect.DeepEqual(saved, p) {
-		return errors.New("sdlc: the saved rounds are not those of this run, so they are not taken up")
+	if saved.RunID != "" {
+		limit := saved.MaxFixes
+		saved.MaxFixes = p.MaxFixes
+		if p.MaxFixes < limit || !reflect.DeepEqual(saved, p) {
+			return errors.New("sdlc: the saved rounds are not those of this run, so they are not taken up")
+		}
 	}
 	return nil
 }
@@ -434,8 +449,9 @@ func (w *Rounds) pinned(p rounds.Pins) error {
 // Run finishes what was saved and then has the rounds go on in the session s,
 // with calls model calls and checks runs of the checks recorded so far, until
 // they are approved, blocked or halted. What is saved is taken up only if it is
-// pinned to p. Rounds that are approved or blocked stay so: no session is taken
-// up. An error means that the outcome of a step is not known.
+// pinned to p. Rounds that are approved stay so, as do blocked ones unless
+// p.MaxFixes allows another round: no session is taken up. An error means that
+// the outcome of a step is not known.
 func (w *Rounds) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls, checks int) (rounds.Position, error) {
 	if p.RunID == "" || p.Repo == "" || p.PlanDigest == "" || p.Base == "" || len(p.Checks) == 0 || p.MaxFixes < 0 ||
 		len(s.Path) == 0 || s.Branch == "" || s.Token == "" {
@@ -449,7 +465,7 @@ func (w *Rounds) Run(ctx context.Context, p rounds.Pins, s rounds.Session, calls
 	if err := drainWithCancellation(ctx, w.runner); err != nil {
 		return w.position(), err
 	}
-	if state := w.runner.Status().State; state == rounds.Approved || state == rounds.Blocked {
+	if now := w.runner.Status(); now.State == rounds.Approved || now.State == rounds.Blocked && p.MaxFixes < now.Data.Round {
 		return w.position(), nil
 	}
 	encoded, err := json.Marshal(session{Pins: p, Session: s, Calls: calls, CheckRuns: checks})

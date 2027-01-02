@@ -4,6 +4,15 @@ import (
 	"github.com/rustyeddy/agency/internal/develop"
 )
 
+// Blocked says what can be done about a blocked run. It only reads.
+func (s Service) Blocked(runID string) (develop.BlockedRun, error) {
+	_, j, err := s.ExistingJournal()
+	if err != nil {
+		return develop.BlockedRun{}, err
+	}
+	return develop.Blocked(j, runID)
+}
+
 // PlanOverride returns what an operator's override of the blocked run would
 // record. It only reads.
 func (s Service) PlanOverride(runID, operator, reason string) (develop.OverridePlan, error) {
