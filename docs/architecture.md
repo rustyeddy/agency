@@ -357,12 +357,14 @@ Only with the operator's token:
   the name the workflow gives.
 - `seconds`, for how long the claim holds, is optional: a whole number from 1 to
   3600, by default 300.
-- `output` is optional and any JSON value, of at most 10 MiB; it is kept with the
-  outcome and reason, which count towards that limit. `reason` of `report` and
-  `decide` is optional. `reason` of `offer` and `settle` must not be blank, and
-  that of `settle` is also the reason of the result.
+- `output` is optional and any JSON value, of at most 10 MiB. `reason` of
+  `report` and `decide` is optional. `reason` of `offer` and `settle` must not be
+  blank, and that of `settle` is also the reason of the result.
 - A body is one JSON object with no other field and no key twice, of at most
   64 KiB, and for `report` and `settle` as much as a start.
+- Apart from those two limits, a result is stored as one
+  [value](catalog.md#large-content) of outcome, reason and output, which is at most
+  10 MiB too: an output that nearly fills its limit is refused with 413.
 - `claim` is the secret of the claim. Only the answer to `claim` holds it.
 
 The same report, decision or settlement again is a 200, so a worker that got no
@@ -421,10 +423,10 @@ Errors are `{"error":"..."}`:
 | --- | --- |
 | 400 | A body or field is not as expected. |
 | 401 | The token is missing or wrong. |
-| 403 | The `Host` header is not local, there is an `Origin` header, or the request is the operator's. |
+| 403 | The `Host` header is not local, there is an `Origin` header, or a request of the operator was made with the client and worker token. |
 | 404 | No such workflow, version, run or path; a step that is not a plain number. |
 | 405 | Wrong method. |
-| 409 | The ID is the catalog's, the version is registered with other content, or the request ID was used for another request. Or the present state does not allow it: the step is not offered or not a waiting approval, the run is not carried out or not failed, the step is claimed, lost or not lost, the claim ended, or it was decided or finished otherwise. |
+| 409 | The ID is the catalog's, the version is registered with other content, or the request ID was used for another request. Or the present state does not allow it: the step is not offered or not a waiting approval, the run is not carried out or not failed, the step is claimed, paused, lost or not lost, the claim ended, or it was decided or finished otherwise. |
 | 413 | The body, input or output is too large. |
 | 422 | Refused by the rules, or an outcome that the step does not declare. |
 | 429 | Too many streams of events. |
@@ -448,9 +450,10 @@ agency runs resume RUN
   it only to a loopback address, through no proxy and after no redirect. It sends
   it to whatever listens there: on a computer with other users, check that the
   port is your server's.
-- `decide` in a terminal shows the outputs and asks. Otherwise `--step` and
-  `--outcome` are both required, so that nothing is decided that was not looked
-  at.
+- `decide` in a terminal shows the outputs and asks, and refuses `--outcome`.
+  Otherwise `--step` and `--outcome` are both required, so that nothing is
+  decided that was not looked at.
+- `--step` is a plain decimal number: `010` is refused.
 - `settle` and `offer` act on the lost step, and fail if there is none or
   `--step` is another one. `--output-file` holds one JSON value. **`offer` may
   repeat what the lost worker did.**

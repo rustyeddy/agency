@@ -33,6 +33,14 @@ func TestTokenMadeAndKept(t *testing.T) {
 	if again, _, err := LoadTokens(dir); err != nil || again != tokens {
 		t.Errorf("%v, %v", again, err)
 	}
+}
+
+func TestOperatorTokenRead(t *testing.T) {
+	dir := t.TempDir()
+	tokens, _, err := LoadTokens(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got, err := ReadOperatorToken(dir); err != nil || got != tokens.Operator {
 		t.Errorf("%q, %v", got, err)
 	}

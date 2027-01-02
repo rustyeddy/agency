@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -13,6 +14,8 @@ const (
 	maxStreams = 64
 	// writeTime is what each write of a stream has.
 	writeTime = 10 * time.Second
+	// stopTime is what is left to a write once the server stops.
+	stopTime = 100 * time.Millisecond
 )
 
 // quietTime is the time without a change after which a comment line is sent. A
@@ -46,15 +49,45 @@ func (a api) events(w http.ResponseWriter, r *http.Request) {
 	// deadlines, as in a test, needs none.
 	conn := http.NewResponseController(w)
 	_ = conn.SetReadDeadline(time.Time{})
+
+	stopping, _ := r.Context().Value(stoppingKey{}).(<-chan struct{}) // Nil without ServeExecute.
+	// A write that waits for its reader does not see stopping, so the deadline
+	// is cut short from another goroutine, and not extended after that.
+	var mu sync.Mutex
+	stopped := false
+	extend := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !stopped {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTime))
+		}
+	}
+	finished, cutter := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(cutter)
+		select {
+		case <-stopping:
+			mu.Lock()
+			defer mu.Unlock()
+			stopped = true
+			_ = conn.SetWriteDeadline(time.Now().Add(stopTime))
+		case <-finished:
+		}
+	}()
+	// The writer must not be used after the return.
+	defer func() {
+		close(finished)
+		<-cutter
+		// The end of the answer is written after the return, and has its own time.
+		extend()
+	}()
 	send := func(text string) bool {
-		_ = conn.SetWriteDeadline(time.Now().Add(writeTime))
+		extend()
 		if _, err := io.WriteString(w, text); err != nil {
 			return false
 		}
 		return conn.Flush() == nil
 	}
-	// The end of the answer is written after the return, and has its own time.
-	defer func() { _ = conn.SetWriteDeadline(time.Now().Add(writeTime)) }()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	changes := make(chan []string)
@@ -78,7 +111,6 @@ func (a api) events(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	stopping, _ := r.Context().Value(stoppingKey{}).(<-chan struct{}) // Nil without ServeExecute.
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

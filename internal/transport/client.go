@@ -74,13 +74,12 @@ func (c *Client) Run(ctx context.Context, runID string) (RunView, error) {
 
 // Decide decides the approval that waits at a step.
 func (c *Client) Decide(ctx context.Context, runID string, step uint64, d flowrun.Decision) error {
-	return c.do(ctx, http.MethodPost, stepPath(runID, step, "decide"),
-		map[string]any{"outcome": d.Outcome, "reason": d.Reason}, nil)
+	return c.act(ctx, stepPath(runID, step, "decide"), map[string]any{"outcome": d.Outcome, "reason": d.Reason})
 }
 
 // OfferAgain lets a lost step be claimed once more.
 func (c *Client) OfferAgain(ctx context.Context, runID string, step uint64, by, reason string) error {
-	return c.do(ctx, http.MethodPost, stepPath(runID, step, "offer"), map[string]any{"by": by, "reason": reason}, nil)
+	return c.act(ctx, stepPath(runID, step, "offer"), map[string]any{"by": by, "reason": reason})
 }
 
 // Settle finishes a lost step. The reason of result is not used: it is reason.
@@ -89,12 +88,24 @@ func (c *Client) Settle(ctx context.Context, runID string, step uint64, by, reas
 	if len(result.Output) > 0 {
 		body["output"] = result.Output
 	}
-	return c.do(ctx, http.MethodPost, stepPath(runID, step, "settle"), body, nil)
+	return c.act(ctx, stepPath(runID, step, "settle"), body)
 }
 
 // Resume takes up a failed run again.
 func (c *Client) Resume(ctx context.Context, runID string) error {
-	return c.do(ctx, http.MethodPost, runPath(runID)+"/resume", nil, nil)
+	return c.act(ctx, runPath(runID)+"/resume", nil)
+}
+
+// act sends a request of the operator, which is done only if the answer says so.
+func (c *Client) act(ctx context.Context, path string, body any) error {
+	var answer map[string]any
+	if err := c.do(ctx, http.MethodPost, path, body, &answer); err != nil {
+		return err
+	}
+	if len(answer) != 1 || answer["ok"] != true {
+		return errors.New("the answer of the server does not say that it was done")
+	}
+	return nil
 }
 
 func runPath(runID string) string { return "/runs/" + url.PathEscape(runID) }
@@ -103,8 +114,8 @@ func stepPath(runID string, step uint64, action string) string {
 	return runPath(runID) + "/steps/" + strconv.FormatUint(step, 10) + "/" + action
 }
 
-// do sends a request, with body as JSON unless it is nil, and decodes the answer
-// into into unless that is nil.
+// do sends a request, with body as JSON unless it is nil, and decodes the answer,
+// which must be a 200 and one JSON value, into into.
 func (c *Client) do(ctx context.Context, method, path string, body, into any) error {
 	var reader io.Reader
 	if body != nil {
@@ -130,17 +141,18 @@ func (c *Client) do(ctx context.Context, method, path string, body, into any) er
 		return fmt.Errorf("no answer from %s: is `agency serve --execute` running? %w", c.address, err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
+	if res.StatusCode != http.StatusOK {
 		var told struct{ Error string }
 		if json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&told) != nil || told.Error == "" {
 			told.Error = http.StatusText(res.StatusCode)
 		}
 		return fmt.Errorf("the server answered %d: %w", res.StatusCode, errors.New(told.Error))
 	}
-	if into == nil {
-		return nil
+	data, err := io.ReadAll(res.Body)
+	if err == nil {
+		err = json.Unmarshal(data, into)
 	}
-	if err := json.NewDecoder(res.Body).Decode(into); err != nil {
+	if err != nil {
 		return fmt.Errorf("the answer of the server cannot be read: %w", err)
 	}
 	return nil

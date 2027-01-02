@@ -112,16 +112,20 @@ func newRunsCommand(stdout, stderr io.Writer) *cobra.Command {
 	decide := &cobra.Command{
 		Use:   "decide RUN",
 		Short: "Decide the approval a run waits for",
-		Long: "Decide the approval a run waits for. In a terminal it shows the outputs and asks.\n" +
-			"Otherwise --step and --outcome are both required, so that nothing is decided that\n" +
-			"was not looked at. What follows can call real models, which can cost money.",
+		Long: "Decide the approval a run waits for. In a terminal it shows the outputs and asks,\n" +
+			"and --outcome is refused. Otherwise --step and --outcome are both required, so that\n" +
+			"nothing is decided that was not looked at. What follows can call real models, which\n" +
+			"can cost money.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			given := cmd.Flags().Changed
-			direct := given("step") && given("outcome")
 			in, ok := terminal(stderr)
-			if !direct && (!ok || given("outcome")) {
-				return errors.New("--step and --outcome are both required, or neither in a terminal")
+			direct := !ok
+			switch {
+			case ok && given("outcome"):
+				return errors.New("--outcome is not accepted in a terminal: the outputs are shown and you are asked")
+			case direct && !(given("step") && given("outcome")):
+				return errors.New("--step and --outcome are both required outside a terminal")
 			}
 			id := args[0]
 			d := flowrun.Decision{Outcome: outcome, Reason: reason}
@@ -160,7 +164,7 @@ func newRunsCommand(stdout, stderr io.Writer) *cobra.Command {
 			return done("Decided run %s, step %d: %s\n", escaped(id), at, escaped(d.Outcome))
 		},
 	}
-	decide.Flags().Uint64Var(&step, "step", 0, "number of the step of the approval")
+	decide.Flags().Var(stepFlag{&step}, "step", "number of the step of the approval")
 	decide.Flags().StringVar(&outcome, "outcome", "", "the decision")
 	decide.Flags().StringVar(&reason, "reason", "", "why")
 
@@ -236,7 +240,7 @@ func newRunsCommand(stdout, stderr io.Writer) *cobra.Command {
 		},
 	}
 	for _, c := range []*cobra.Command{settle, offer} {
-		c.Flags().Uint64Var(&step, "step", 0, "number of the lost step; refused if it is another one")
+		c.Flags().Var(stepFlag{&step}, "step", "number of the lost step; refused if it is another one")
 		c.Flags().StringVar(&reason, "reason", "", "why (required)")
 	}
 
@@ -262,6 +266,23 @@ func newRunsCommand(stdout, stderr io.Writer) *cobra.Command {
 
 	cmd.AddCommand(list, show, decide, settle, offer, resume)
 	return cmd
+}
+
+// stepFlag is the number of a step in its plain decimal form. The flags of
+// numbers of pflag take a leading 0 for octal, which would name another step.
+type stepFlag struct{ n *uint64 }
+
+func (f stepFlag) String() string { return strconv.FormatUint(*f.n, 10) }
+
+func (stepFlag) Type() string { return "uint" }
+
+func (f stepFlag) Set(text string) error {
+	n, err := strconv.ParseUint(text, 10, 64)
+	if err != nil || strconv.FormatUint(n, 10) != text {
+		return errors.New("a step is a plain decimal number, such as 2")
+	}
+	*f.n = n
+	return nil
 }
 
 // readOutput reads the output of a step, one JSON value.

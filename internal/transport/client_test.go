@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/rustyeddy/agency/internal/flowrun"
 )
 
 func tokenDir(t *testing.T) string {
@@ -73,6 +75,53 @@ func TestClientNoRedirectNoProxy(t *testing.T) {
 	}
 	if n := elsewhere.Load(); n != 0 {
 		t.Errorf("%d requests elsewhere", n)
+	}
+}
+
+func TestClientDoneOnlyIfSaid(t *testing.T) {
+	var status atomic.Int32
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+		_, _ = w.Write([]byte(body.Load().(string)))
+	}))
+	t.Cleanup(server.Close)
+	c, err := NewClient(strings.TrimPrefix(server.URL, "http://"), tokenDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	requests := map[string]func() error{
+		"decide": func() error { return c.Decide(ctx, "R", 2, flowrun.Decision{Outcome: "o"}) },
+		"offer":  func() error { return c.OfferAgain(ctx, "R", 2, "me", "why") },
+		"settle": func() error { return c.Settle(ctx, "R", 2, "me", "why", flowrun.WorkerResult{Outcome: "o"}) },
+		"resume": func() error { return c.Resume(ctx, "R") },
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+		done   bool
+	}{
+		{200, `{"ok":true}` + "\n", true},
+		{200, "", false},
+		{200, `{"ok":`, false},
+		{200, `{"ok":true} more`, false},
+		{200, `{}`, false},
+		{200, `null`, false},
+		{200, `{"ok":false}`, false},
+		{200, `{"ok":"true"}`, false},
+		{200, `{"runs":[]}`, false},
+		{200, `{"ok":true,"other":1}`, false},
+		{201, `{"ok":true}`, false},
+		{204, "", false},
+	} {
+		status.Store(int32(tc.status))
+		body.Store(tc.body)
+		for name, request := range requests {
+			if err := request(); (err == nil) != tc.done {
+				t.Errorf("%s, %d %q: %v", name, tc.status, tc.body, err)
+			}
+		}
 	}
 }
 

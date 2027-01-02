@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -87,8 +88,20 @@ func TestWorkOverHTTP(t *testing.T) {
 		t.Fatalf("%d %v", code, out)
 	}
 	step := "/api/v1/runs/" + first + "/steps/2/"
+	stream := s.events() // Before the claim, so that all it causes is told.
 	got := s.post(step+"claim", `{"worker":"process-1","seconds":60}`, 200)
 	claim, _ := got["claim"].(string)
+	// No answer but that of the claim holds its secret.
+	unseen := func() {
+		t.Helper()
+		for _, path := range []string{"/api/v1/runs/" + first, "/api/v1/runs", "/api/v1/offers", "/api/v1/offers?worker=x"} {
+			code, out := s.call("GET", path, "")
+			if code != 200 || claim == "" || strings.Contains(fmt.Sprint(out), claim) {
+				t.Errorf("%s: %d %v", path, code, out)
+			}
+		}
+	}
+	unseen()
 	outputs, _ := got["outputs"].(map[string]any)
 	if claim == "" || got["run_id"] != first || got["workflow_version"] != "1" || got["worker"] != "x" ||
 		got["attempt"] != float64(1) || got["input"] != "the topic" || outputs["work"] == nil || got["expires"] == nil {
@@ -116,6 +129,19 @@ func TestWorkOverHTTP(t *testing.T) {
 	s.post(other+"report", `{"claim":"`+theirs+`","outcome":"ok"}`, 409)
 
 	s.await(first, "waiting_for", "approval")
+	unseen()
+	for {
+		line, err := stream.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(line, claim) {
+			t.Fatalf("an event holds the claim: %q", line)
+		}
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, first) {
+			break
+		}
+	}
 	approval := "/api/v1/runs/" + first + "/steps/3/"
 	s.post(approval+"claim", `{"worker":"process-1"}`, 409)
 	s.post(approval+"report", `{"claim":"`+claim+`","outcome":"granted"}`, 409)
@@ -213,8 +239,19 @@ func TestServeWorkToTheEnd(t *testing.T) {
 	refused("both required", "decide", id)
 	refused("both required", "decide", id, "--outcome", "granted")
 	refused("409", "decide", id, "--step", "2", "--outcome", "granted")
+	for _, spelled := range []string{"010", "03", "0x3", "+3", "0_3"} {
+		for _, args := range [][]string{{"decide", id, "--outcome", "granted"}, {"offer", id, "--reason", "why"},
+			{"settle", id, "--outcome", "ok", "--reason", "why"}} {
+			refused("plain decimal number", append(args, "--step", spelled)...)
+		}
+	}
+	// In a terminal the flags do not stand in for the question.
+	piped := terminal
 	answers(t, strings.NewReader("granted\nfine\n"))
+	refused("not accepted in a terminal", "decide", id, "--step", "3", "--outcome", "granted")
+	refused("not 2", "decide", id, "--step", "2")
 	wantAll(t, runs("decide", id), "Decided run "+id+", step 3: granted")
+	terminal = piped
 	// The same again.
 	runs("decide", id, "--step", "3", "--outcome", "granted", "--reason", "fine")
 	s.await(id, "status", "finished")

@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -25,6 +26,16 @@ func as(token string) func(*http.Request) {
 	return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+token) }
 }
 
+func noToken(r *http.Request) { r.Header.Del("Authorization") }
+
+// with is the Authorization of a token, and without one no header.
+func with(token string) func(*http.Request) {
+	if token == "" {
+		return noToken
+	}
+	return as(token)
+}
+
 func TestExecuteWorkTokens(t *testing.T) {
 	h := ExecuteHandler(&fakeHost{}, testTokens)
 	operators := map[string]bool{stepsPath + "decide": true, stepsPath + "offer": true,
@@ -35,7 +46,7 @@ func TestExecuteWorkTokens(t *testing.T) {
 			client = 403
 		}
 		for token, status := range map[string]int{testToken: client, operatorToken: 200, "": 401} {
-			w := call(h, "POST", path, body, as(token))
+			w := call(h, "POST", path, body, with(token))
 			if w.Code != status {
 				t.Errorf("%s with %q: %d %s", path, token, w.Code, w.Body)
 			}
@@ -57,14 +68,32 @@ func TestExecuteWorkTokens(t *testing.T) {
 	}
 	for _, path := range []string{"/api/v1/workflows", "/api/v1/runs", "/api/v1/runs/R", "/api/v1/usage"} {
 		for token, status := range map[string]int{testToken: 200, operatorToken: 200, "": 401} {
-			if w := call(h, "GET", path, "", as(token)); w.Code != status {
+			if w := call(h, "GET", path, "", with(token)); w.Code != status {
 				t.Errorf("%s with %q: %d %s", path, token, w.Code, w.Body)
 			}
 		}
 	}
-	for _, path := range []string{"/api/v1/offers", "/api/v1/events"} {
-		if w := call(h, "GET", path, "", as("")); w.Code != 401 {
-			t.Errorf("%s: %d", path, w.Code)
+	for path, body := range map[string]string{"/api/v1/workflows": "{}", "/api/v1/runs": goodStart} {
+		for token, status := range map[string]int{testToken: 200, operatorToken: 200, "": 401} {
+			if w := call(h, "POST", path, body, with(token)); w.Code != status {
+				t.Errorf("POST %s with %q: %d %s", path, token, w.Code, w.Body)
+			}
+		}
+	}
+	if w := call(h, "GET", "/api/v1/offers", "", noToken); w.Code != 401 {
+		t.Errorf("offers: %d", w.Code)
+	}
+	// The client is gone at once, so the stream ends after ready.
+	gone := func(r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		cancel()
+		*r = *r.WithContext(ctx)
+	}
+	events := watching(make(chan []string))
+	for token, status := range map[string]int{testToken: 200, operatorToken: 200, "": 401} {
+		w := call(events, "GET", "/api/v1/events", "", with(token), gone)
+		if w.Code != status || strings.HasPrefix(w.Body.String(), "event: ready\n") != (status == 200) {
+			t.Errorf("events with %q: %d %s", token, w.Code, w.Body)
 		}
 	}
 	// The body is not read before the 403.
@@ -131,7 +160,8 @@ func TestExecuteWorkBodies(t *testing.T) {
 		{"report", `{"claim":"c","outcome":"o"}`, 200},
 		{"report", report(largest), 200},
 		{"report", report(tooLarge), 413},
-		{"report", report(`"` + strings.Repeat("a", int(maxStartBytes)) + `"`), 413},
+		// A body over its limit, with no output that is over its own.
+		{"report", `{"claim":"c","outcome":"o"}` + strings.Repeat(" ", int(maxStartBytes)), 413},
 		{"decide", `{}`, 400},
 		{"decide", `{"outcome":"o","reason":1}`, 400},
 		{"decide", `{"outcome":"o"}` + strings.Repeat(" ", maxSmallBytes), 413},
@@ -144,6 +174,15 @@ func TestExecuteWorkBodies(t *testing.T) {
 		{"settle", `{"reason":"r","outcome":"o"}`, 400},
 		{"settle", settle(largest), 200},
 		{"settle", settle(tooLarge), 413},
+		{"settle", `{"by":"b","reason":"r","outcome":"o"}` + strings.Repeat(" ", int(maxStartBytes)), 413},
+		{"offer", `{"by":"","reason":"r"}`, 400},
+		{"offer", `{"by":"a\nb","reason":"r"}`, 400},
+		{"offer", `{"by":"a\u007f","reason":"r"}`, 400},
+		{"offer", `{"by":"` + strings.Repeat("é", 200) + `","reason":"r"}`, 200},
+		{"offer", `{"by":"` + strings.Repeat("é", 201) + `","reason":"r"}`, 400},
+		{"settle", `{"by":"a\tb","reason":"r","outcome":"o"}`, 400},
+		{"settle", `{"by":"` + strings.Repeat("é", 200) + `","reason":"r","outcome":"o"}`, 200},
+		{"settle", `{"by":"` + strings.Repeat("é", 201) + `","reason":"r","outcome":"o"}`, 400},
 	} {
 		if w := call(h, "POST", stepsPath+tc.action, tc.body, as(operatorToken)); w.Code != tc.status {
 			t.Errorf("%s %.100q: %d %s", tc.action, tc.body, w.Code, w.Body)

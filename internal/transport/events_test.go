@@ -3,8 +3,11 @@ package transport
 import (
 	"bufio"
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -84,6 +87,45 @@ func TestEventsCommentWhileQuiet(t *testing.T) {
 	t.Cleanup(server.Close)
 	_, in := stream(t, server.URL)
 	lines(t, in, "event: ready", "data: {}", "", ":", "", ":", "")
+}
+
+// A reader that takes nothing leaves the stream in a write.
+func TestEventsShutdownWhileWriting(t *testing.T) {
+	listener, err := ListenLoopback("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	changes := make(chan []string)
+	done := make(chan error, 1)
+	go func() { done <- ServeExecute(ctx, listener, watching(changes), TokenFiles{}) }()
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.(*net.TCPConn).SetReadBuffer(4 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n"+
+		"Authorization: Bearer "+testToken+"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Far more than the buffers of a connection hold.
+	changes <- []string{strings.Repeat("a", 64<<20)}
+	time.Sleep(500 * time.Millisecond)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the server did not end")
+	}
 }
 
 func TestEventsTooManyAndShutdown(t *testing.T) {
