@@ -54,8 +54,8 @@ keeps its own limits and persistence:
 
 | | `internal/model` (`agency run`) | `internal/develop` (`agency develop`) |
 | --- | --- | --- |
-| Tally | One per run, in memory, under the runtime's lock; dropped by `FinishRun`. | One per delivery, rebuilt on resume from the recorded calls. |
-| Persistence | A `model_call` journal record after each attempt, for reports. Nothing is read back: `run` has no resume. | The calls in the run's `delivery` record, the only persisted source: appended before a call is dispatched and again with its result. |
+| Tally | One per run, in memory, under the runtime's lock; dropped by `FinishRun`. `RestoreRun` can rebuild it from the journal's records. | One per delivery, rebuilt on resume from the recorded calls. |
+| Persistence | A `model_call` journal record after each attempt, for reports and for `RestoreRun`. `agency run` has no resume and does not use it. A call cut off before its record was written is not counted. | The calls in the run's `delivery` record, the only persisted source: appended before a call is dispatched and again with its result. |
 | Admission | Call and token limits; a cap on known metered spend, which does not stop plan calls; a fallback's own cap per role. | A call limit; a dollar cap that refuses metered calls of unknown cost; a quote before each paid call, held to 110% of the cap. |
 
 Tool calls are counted apart from model calls, by `internal/model` alone.
