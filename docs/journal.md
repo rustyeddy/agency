@@ -290,7 +290,7 @@ field, or a state this code could not have written is refused.
 | `checks`, `check_options` | `argv` and `timeout_ns` of each; `image`, `timeout_ns`, `host`, `podman_path`, `go_cache`. |
 | `format` | The format commands, as `checks`. Omitted if there are none. |
 | `author` | `name` and `email` of the commits. |
-| `limits` | `max_calls`, `max_usd` (0 is no cap), `timeout_ns`. |
+| `limits` | `max_calls`, `max_usd` (0 is no cap), `timeout_ns`, and `max_rounds`, the rounds of the whole run, omitted if 3. |
 | `sessions` | One per worktree: `path`, `branch`, `start` commit, random `token`. |
 | `rounds` | `stage`, `summary`, `commit`, `checks` (`argv`, `exit_code`, `commit`, `stdout_tail`, `stderr_tail`, `error`) and `verdict`. |
 | `calls` | `role`, `billing` (`plan`, `metered`, or empty or other for unconfirmed), `cost_usd`, `model`, `served`. |
@@ -356,7 +356,9 @@ whose first process is still alive is safe for the result, but may cost an extra
 model call. `Abandon` stops a live process the same way, at its next record.
 
 **Outcomes.** `approved`, `blocked`, `failed` and `abandoned` are final, except
-that an operator override appends `approved` to a `blocked` run. A run
+that an operator override appends `approved` to a `blocked` run, and that
+`Resume` takes up a `blocked` run that is given [more
+rounds](develop.md#more-rounds-for-a-blocked-run). A run
 with no outcome (its process died, or the journal failed), `interrupted`,
 `limit` or `stopped` can be resumed or abandoned. `stopped` is an error that may
 be temporary; `failed` is one that is evidence the result or its billing cannot
@@ -374,9 +376,11 @@ checked out. A symlink that differs from the base is not made by `agency`: if
 checkout did not make it as committed (with `core.symlinks=false`, say), the run
 stops before any check or review. A committed round without a result is
 checked and reviewed again; a round that was not committed is done again.
-Calls, cost and running time carry over. `MaxCalls`, `MaxUSD` and `Timeout` may
-be raised, never lowered (a run without a dollar cap may be given one if every
-recorded call is `plan`); the two fix rounds are fixed. Time while a run was
+Calls, cost and running time carry over. `MaxCalls`, `MaxRounds`, `MaxUSD` and
+`Timeout` may be raised, never lowered (a run without a dollar cap may be given
+one if every recorded call is `plan`); `MaxRounds` is at most 10, and a
+revision always has two fix rounds. A record with more than 3 rounds is refused
+by a build without `max_rounds`. Time while a run was
 stopped does not count, and neither does the time between the last record and a
 crash. The time it takes to check a run before going on counts; if it uses up
 what is left, nothing is written. If the `agency` process is killed, a model

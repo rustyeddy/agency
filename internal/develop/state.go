@@ -113,6 +113,17 @@ type storedLimits struct {
 	MaxCalls int           `json:"max_calls"`
 	MaxUSD   float64       `json:"max_usd"`
 	Timeout  time.Duration `json:"timeout_ns"`
+
+	// MaxRounds is left out if it is DefaultMaxRounds.
+	MaxRounds int `json:"max_rounds,omitempty"`
+}
+
+// rounds is the limit of rounds that l has.
+func (l storedLimits) rounds() int {
+	if l.MaxRounds == 0 {
+		return DefaultMaxRounds
+	}
+	return l.MaxRounds
 }
 
 type storedSession struct {
@@ -262,11 +273,11 @@ func (s *runState) validate() error {
 		return errors.New("no checks")
 	case !s.CheckOptions.Host && s.CheckOptions.Image == "":
 		return errors.New("neither a check image nor host execution")
-	case l.MaxCalls <= 0 || l.Timeout <= 0 || l.MaxUSD < 0 || s.ActiveNS < 0:
+	case l.MaxCalls <= 0 || l.Timeout <= 0 || l.MaxUSD < 0 || s.ActiveNS < 0 || l.MaxRounds < 0 || l.MaxRounds > MaxRoundsLimit:
 		return errors.New("a limit or the running time is out of range")
 	case len(s.Sessions) == 0:
 		return errors.New("no session")
-	case len(s.Rounds) > maxFixRounds+1:
+	case len(s.Rounds) > s.Limits.rounds():
 		return errors.New("too many rounds")
 	case len(s.Calls) > l.MaxCalls:
 		return errors.New("more calls than the limit")
@@ -475,6 +486,9 @@ func (d *delivery) state(step string) runState {
 		Moving:        d.moving,
 		CheckStarts:   d.checkStarts,
 	}
+	if o.MaxRounds != DefaultMaxRounds {
+		s.Limits.MaxRounds = o.MaxRounds
+	}
 	for _, c := range o.Checks {
 		s.Checks = append(s.Checks, storedCheck(c))
 	}
@@ -515,6 +529,7 @@ func (s runState) restore() *delivery {
 			CheckOptions: CheckOptions{Image: o.Image, Timeout: o.Timeout, Host: o.Host, PodmanPath: o.PodmanPath, GoCache: o.GoCache},
 			Author:       Identity(s.Author),
 			Timeout:      s.Limits.Timeout, MaxCalls: s.Limits.MaxCalls, MaxUSD: s.Limits.MaxUSD,
+			MaxRounds: s.Limits.rounds(),
 		},
 	}
 	d.report.PlanDigest = d.plan.Digest()

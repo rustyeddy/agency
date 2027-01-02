@@ -28,6 +28,7 @@ type Paid struct {
 type RunOptions struct {
 	MaxCalls    int           // Zero means the default, or as recorded.
 	Timeout     time.Duration // As MaxCalls.
+	MaxRounds   int           // As MaxCalls.
 	CoderImage  string
 	TokenEnv    string // The name of the variable holding a Claude token.
 	WorktreeDir string // Empty means a new name in the state directory.
@@ -68,6 +69,7 @@ type Start struct {
 	CheckOptions develop.CheckOptions
 	MaxCalls     int // The defaults filled in, as Timeout.
 	Timeout      time.Duration
+	MaxRounds    int
 	MaxUSD       float64      // The cap of the paid fallback; zero without one.
 	Comment      *PlanComment // Where the plan is; nil for a file.
 	// Recover is set if starting goes on with an unfinished run of the plan
@@ -260,11 +262,11 @@ func (s Service) recovery(start *Start, req StartRequest, trusted bool, run Run)
 	if err != nil {
 		return err
 	}
-	opts := develop.ResumeOptions{MaxCalls: req.MaxCalls, Timeout: req.Timeout}
+	opts := develop.ResumeOptions{MaxCalls: req.MaxCalls, MaxRounds: req.MaxRounds, Timeout: req.Timeout}
 	if req.Paid != nil {
 		opts.MaxUSD = req.Paid.MaxUSD
 	}
-	calls, timeout, usd, err := develop.Limits(j, run.ID, opts)
+	calls, maxRounds, timeout, usd, err := develop.Limits(j, run.ID, opts)
 	if err != nil {
 		return refuse(err.Error())
 	}
@@ -274,7 +276,7 @@ func (s Service) recovery(start *Start, req StartRequest, trusted bool, run Run)
 	}
 	start.Checks, start.ChecksFrom, start.Format = checks, "", format
 	start.CheckOptions = develop.CheckOptions{Host: r.HostChecks, Image: r.CheckImage}
-	start.MaxCalls, start.Timeout, start.MaxUSD = calls, timeout, usd
+	start.MaxCalls, start.MaxRounds, start.Timeout, start.MaxUSD = calls, maxRounds, timeout, usd
 	start.Recover = &Recovery{RunID: run.ID, Branch: first.Branch, Worktree: first.Path, Paid: req.Paid != nil}
 	return nil
 }
@@ -366,7 +368,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 		req.Begun(Begun{Worktree: worktree, Journal: dir, MaxUSD: limit})
 	}
 	if start.Recover != nil {
-		opts := develop.ResumeOptions{Journal: j, MaxCalls: req.MaxCalls, Timeout: req.Timeout,
+		opts := develop.ResumeOptions{Journal: j, MaxCalls: req.MaxCalls, MaxRounds: req.MaxRounds, Timeout: req.Timeout,
 			PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate, Rounds: roundRunner{dir},
 			Progress: req.Progress}
 		if req.Paid != nil {
@@ -376,7 +378,7 @@ func (s Service) ApplyStart(ctx context.Context, req StartRequest, digest, appro
 	}
 	return develop.Deliver(ctx, t.Checkout, plan, approval, coder, reviewer, develop.DeliverOptions{
 		Dir: worktree, Checks: asChecks(start.Checks), Format: asChecks(start.Format), CheckOptions: start.CheckOptions, Journal: j,
-		MaxCalls: req.MaxCalls, Timeout: req.Timeout, MaxUSD: start.MaxUSD,
+		MaxCalls: req.MaxCalls, MaxRounds: req.MaxRounds, Timeout: req.Timeout, MaxUSD: start.MaxUSD,
 		PaidCoder: paidCoder, PaidReviewer: paidReviewer, Admit: admit, Validate: validate, Rounds: roundRunner{dir},
 		Progress: req.Progress,
 	})
@@ -436,7 +438,7 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 		return none, err
 	}
 	coder, reviewer := s.agents(opts.CoderImage, opts.TokenEnv)
-	resume := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: opts.MaxCalls, Timeout: opts.Timeout,
+	resume := develop.ResumeOptions{Dir: worktree, Journal: j, MaxCalls: opts.MaxCalls, MaxRounds: opts.MaxRounds, Timeout: opts.Timeout,
 		Validate: func(ctx context.Context, v develop.Validation) (develop.ValidationState, error) {
 			return Validate(ctx, dir, v)
 		}, Rounds: roundRunner{dir}, Progress: opts.Progress}
@@ -518,8 +520,12 @@ func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.
 	if timeout == 0 {
 		timeout = develop.DefaultTimeout
 	}
+	maxRounds := req.MaxRounds
+	if maxRounds == 0 {
+		maxRounds = develop.DefaultMaxRounds
+	}
 	start := Start{Target: t, Plan: plan, BaseBranch: branch, Checks: commands, ChecksFrom: source, Format: formats,
-		CheckOptions: options, MaxCalls: calls, Timeout: timeout, MaxUSD: limit, Comment: comment}
+		CheckOptions: options, MaxCalls: calls, MaxRounds: maxRounds, Timeout: timeout, MaxUSD: limit, Comment: comment}
 	run, err := s.recoverable(local, plan)
 	if err != nil {
 		return none, nil, err

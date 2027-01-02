@@ -480,7 +480,7 @@ func uncertain(pos rounds.Position, err error) error {
 // pins is what the rounds of the run are bound to.
 func (d *delivery) pins() rounds.Pins {
 	p := rounds.Pins{RunID: d.log.id, Repo: d.plan.Repo, PlanDigest: d.report.PlanDigest,
-		Approver: d.approval.Approver, Base: d.first(), MaxFixes: maxFixRounds}
+		Approver: d.approval.Approver, Base: d.first(), MaxFixes: d.opts.MaxRounds - 1}
 	for _, c := range d.opts.Checks {
 		p.Checks = append(p.Checks, c.Argv)
 	}
@@ -549,7 +549,7 @@ func (d *delivery) durableRounds(ctx context.Context) error {
 		return nil
 	case rounds.Blocked:
 		if n > 0 && (d.stages[n-1] == stageCheckFailed || d.stages[n-1] == stageBlocked) {
-			return fmt.Errorf("%w after %d fix rounds: %s", errBlocked, maxFixRounds, d.remains(n-1))
+			return fmt.Errorf("%w after %d fix rounds: %s", errBlocked, d.opts.MaxRounds-1, d.remains(n-1))
 		}
 	}
 	if h.unchanged != nil {

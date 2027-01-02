@@ -71,6 +71,8 @@ func Revise(ctx context.Context, checkout string, req ReviseRequest, coder Coder
 	d := &delivery{plan: recorded.plan, approval: recorded.approval, opts: recorded.opts, coder: coder, reviewer: reviewer,
 		began: began, revision: &revision}
 	d.opts.Journal, d.opts.Rounds = j, runner
+	// More rounds given to the run do not extend to its revisions.
+	d.opts.MaxRounds = DefaultMaxRounds
 	return d.drive(ctx, "revise", checkout, func(ctx context.Context) error {
 		if err := Verify(d.plan, d.approval); err != nil {
 			return err

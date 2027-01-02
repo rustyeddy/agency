@@ -2,7 +2,8 @@
 
 Takes a plan you approved for an open issue to a reviewed commit on a new
 branch: a model writes the code in a new git worktree, the repository's checks
-run, and another model reviews the commit, with at most two fix rounds.
+run, and another model reviews the commit, with at most two fix rounds unless
+you [give a run more](#more-rounds-for-a-blocked-run).
 `start` and `resume` push nothing. Only three commands, which you run yourself,
 write to GitHub, each only after your [yes or `--approve`](#asking-and-naming-a-run):
 [`agency plan`](#writing-and-posting-a-plan) posts a plan as a comment on the issue,
@@ -239,9 +240,12 @@ writable. `--coder-image` names another image for the coder.
 
 ## Limits
 
-`--max-calls` (default 6, coder and reviewer together) and `--timeout` (default
+`--max-calls` (default 6, coder and reviewer together), `--max-rounds` (default
+3: the first round and two fix rounds; at most 10) and `--timeout` (default
 2h) are of the whole run, resumed sessions included. A plan that reaches its
-quota ends the run as `limit`, unless you turned the paid fallback on.
+quota ends the run as `limit`, unless you turned the paid fallback on. The
+preview of `start` shows the rounds if they are not 3. A
+[revision](#revise-a-published-run) always has two fix rounds.
 
 ## Paid fallback
 
@@ -320,7 +324,7 @@ follows it.
 agency develop list
 agency develop status example 72
 agency develop show example 72
-agency develop resume example 72 [--max-calls N] [--timeout D] [--paid-fallback --max-usd N]
+agency develop resume example 72 [--max-calls N] [--max-rounds N] [--timeout D] [--paid-fallback --max-usd N]
 agency develop abandon example 72
 ```
 
@@ -353,7 +357,7 @@ estimate; nothing was charged. `"billing": "metered"` is a finished paid call.
 | Outcome | Meaning | Can be resumed or abandoned |
 | --- | --- | --- |
 | `approved` | The checks passed and the review approved, or you [overrode](#override-a-blocked-review) the review, which is shown as such. | No |
-| `blocked` | A check or a blocking finding remains after the fix rounds. | No |
+| `blocked` | A check or a blocking finding remains after the fix rounds. | Resumed only with [more rounds](#more-rounds-for-a-blocked-run); not abandoned |
 | `failed` | The result or its billing cannot be trusted, or trying again must end the same way. | No |
 | `abandoned` | You gave the run up. | No |
 | `stopped` | Any other error, which may be temporary. | Yes |
@@ -464,6 +468,29 @@ them, and `abandon` the run to give it up. An approval that was recorded stands:
 a `resume` that finds one makes no model call and runs no check. `resume` is also
 refused while another process is working on the run's rounds.
 
+### More rounds for a blocked run
+
+```sh
+agency develop resume example 72 --max-rounds 4 --max-calls 12
+```
+
+A run that is `blocked` because its last round ended with a failed check or a
+blocking review can be given another round. `--max-rounds` is the number of
+rounds of the whole run, the first included; it must be above the number the run
+has had, is at most 10 and, as the other limits, is never lowered. The run goes
+on as any resumed one, in a new worktree at its last commit, with the same plan,
+checks and approval. The failed check or the findings of the last round go to
+the coder; the checks and the review of that commit are not made again.
+
+Each extra round costs up to two calls, and `--max-calls` must leave two of them,
+or `resume` refuses and names the lowest number that will do. After a run is
+blocked, `start` and `resume` print the command on stderr, and the `override`
+command if [that](#override-a-blocked-review) would take the run.
+
+You decide whether it is worth it: a review that still blocks after two fixes
+can also mean that the plan is wrong. A run that was overridden is approved and
+gets no more rounds.
+
 ## Override a blocked review
 
 ```sh
@@ -496,7 +523,8 @@ operator waived that, without your name, reason or the findings.
 [`merge`](#merge) says so too in its preview.
 
 Its limits: such a run cannot be [revised](#revise-a-published-run), and the
-override does not give a blocked run more fix rounds. An older build of `agency`
+override gives no more fix rounds: for those, [resume the blocked
+run](#more-rounds-for-a-blocked-run) instead. An older build of `agency`
 refuses to read a record with an override.
 
 ## Revise a published run
