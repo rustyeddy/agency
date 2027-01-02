@@ -155,8 +155,11 @@ func (r *Repo) ReadGitHub(ctx context.Context, path string, v any) error {
 	for try := 1; ; try++ {
 		tctx, cancel := context.WithTimeout(ctx, githubReadTimeout)
 		// A child of a killed gh can hold its output open.
-		out, err = r.gh(tctx, proc.WaitDelay, "api", "--hostname", "github.com", path)
-		timedOut := tctx.Err() != nil // Before cancel sets it.
+		var killed bool
+		out, killed, err = r.gh(tctx, proc.WaitDelay, "api", "--hostname", "github.com", path)
+		// The limit may also pass while the output of a gh that failed by itself
+		// is still waited for; that failure is its own. Read before cancel.
+		timedOut := killed && errors.Is(tctx.Err(), context.DeadlineExceeded)
 		cancel()
 		if err == nil {
 			break

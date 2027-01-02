@@ -94,6 +94,20 @@ func TestReadGitHubFinalFailures(t *testing.T) {
 	}
 }
 
+// gh fails by itself, and the limit of the try passes only while its output,
+// which a child holds, is still waited for.
+func TestReadGitHubFailureOutlivesLimit(t *testing.T) {
+	shortReads(t, time.Second)
+	r, calls := countingGH(t, `sleep 20 &
+echo "gh: Forbidden (HTTP 403)" >&2
+exit 1`)
+	var got any
+	err := r.ReadGitHub(context.Background(), "repos/a/b", &got)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || calls() != 1 {
+		t.Fatalf("%d calls: %v", calls(), err)
+	}
+}
+
 func TestReadGitHubCallerEnds(t *testing.T) {
 	t.Run("cancel", func(t *testing.T) {
 		r, calls := countingGH(t, hang)

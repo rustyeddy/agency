@@ -98,14 +98,16 @@ func (r *Repo) OnlyOrigin(ctx context.Context, want string) error {
 // made through it are those of CreateDraft, MarkReady, MergePull and
 // PostComment.
 func (r *Repo) GitHub(ctx context.Context, args ...string) (string, error) {
-	return r.gh(ctx, 0, args...)
+	out, _, err := r.gh(ctx, 0, args...)
+	return out, err
 }
 
-// gh is GitHub with the WaitDelay of its process; zero is none.
-func (r *Repo) gh(ctx context.Context, waitDelay time.Duration, args ...string) (string, error) {
+// gh is GitHub with the WaitDelay of its process, zero being none. It also
+// reports what runWaiting does of how gh ended.
+func (r *Repo) gh(ctx context.Context, waitDelay time.Duration, args ...string) (string, bool, error) {
 	gh, err := exec.LookPath("gh")
 	if err != nil {
-		return "", errNoGH
+		return "", false, errNoGH
 	}
 	return runWaiting(ctx, waitDelay, r.Root, gh, r.ghEnv(), args...)
 }
@@ -219,23 +221,32 @@ func (r *Repo) gitRaw(ctx context.Context, args ...string) (string, error) {
 }
 
 func run(ctx context.Context, dir, exe string, env []string, args ...string) (string, error) {
-	return runWaiting(ctx, 0, dir, exe, env, args...)
+	out, _, err := runWaiting(ctx, 0, dir, exe, env, args...)
+	return out, err
 }
 
 // runWaiting is run with a limit, if waitDelay is not zero, on the wait for the
-// output of a process that has ended or been killed.
-func runWaiting(ctx context.Context, waitDelay time.Duration, dir, exe string, env []string, args ...string) (string, error) {
+// output of a process that has ended or been killed. killed reports that the
+// process did not exit by itself: a signal ended it, or the deadline of ctx
+// passed before it started. It is false for one that exited and whose output was
+// then waited for past that deadline.
+func runWaiting(ctx context.Context, waitDelay time.Duration, dir, exe string, env []string, args ...string) (output string, killed bool, err error) {
 	var out, errb bytes.Buffer
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, &out, &errb
 	cmd.WaitDelay = waitDelay
 	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(errb.String()); msg != "" {
-			return "", fmt.Errorf("%s %s: %s", exe, args[0], firstLine(msg))
+		if state := cmd.ProcessState; state != nil {
+			killed = !state.Exited()
+		} else {
+			killed = errors.Is(err, context.DeadlineExceeded)
 		}
-		return "", fmt.Errorf("%s %s: %w", exe, args[0], err)
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return "", killed, fmt.Errorf("%s %s: %s", exe, args[0], firstLine(msg))
+		}
+		return "", killed, fmt.Errorf("%s %s: %w", exe, args[0], err)
 	}
-	return out.String(), nil
+	return out.String(), false, nil
 }
 
 func firstLine(s string) string {
