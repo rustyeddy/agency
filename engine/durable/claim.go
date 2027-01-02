@@ -28,9 +28,6 @@ type Claim struct {
 // zero. It returns only once the claim is saved. An action that has a claim
 // gives [ErrClaimed]. A paused runner refuses with its pause error.
 func (r *Runner[C]) Claim(ctx context.Context, actionID, worker string, d time.Duration) (Claim, error) {
-	if err := ctx.Err(); err != nil {
-		return Claim{}, err
-	}
 	d, err := claimDuration(d)
 	if err != nil {
 		return Claim{}, err
@@ -40,6 +37,10 @@ func (r *Runner[C]) Claim(ctx context.Context, actionID, worker string, d time.D
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Checked with the lock held, as ctx may be cancelled while waiting for it.
+	if err := ctx.Err(); err != nil {
+		return Claim{}, err
+	}
 	i, err := r.outside(actionID)
 	if err != nil {
 		return Claim{}, err
@@ -70,27 +71,29 @@ func (r *Runner[C]) Claim(ctx context.Context, actionID, worker string, d time.D
 // [ErrClaimEnded] unless token is that of the current claim and the claim has not
 // expired. Renew works while the runner is paused.
 func (r *Runner[C]) Renew(ctx context.Context, actionID, token string, d time.Duration) (Claim, error) {
-	if err := ctx.Err(); err != nil {
-		return Claim{}, err
-	}
 	d, err := claimDuration(d)
 	if err != nil {
 		return Claim{}, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Claim{}, err
+	}
 	i, err := r.outside(actionID)
 	if err != nil {
 		return Claim{}, err
 	}
-	if !r.holds(r.snap.Actions[i], token) {
+	// One instant, so that a claim is never extended from its expiry or later.
+	now := r.clock.Now()
+	if !holds(r.snap.Actions[i], token, now) {
 		return Claim{}, fmt.Errorf("%w: %q", ErrClaimEnded, actionID)
 	}
 	next, err := r.draft()
 	if err != nil {
 		return Claim{}, err
 	}
-	next.Actions[i].Claim.Expires = r.clock.Now().Add(d)
+	next.Actions[i].Claim.Expires = now.Add(d)
 	return r.commitClaim(next, i)
 }
 
@@ -100,11 +103,11 @@ func (r *Runner[C]) Renew(ctx context.Context, actionID, token string, d time.Du
 // of the current claim and the claim has not expired. CompleteClaim works while
 // the runner is paused.
 func (r *Runner[C]) CompleteClaim(ctx context.Context, actionID, token string, c Completion) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	i, err := r.outside(actionID)
 	if err != nil {
 		return err
@@ -118,7 +121,7 @@ func (r *Runner[C]) CompleteClaim(ctx context.Context, actionID, token string, c
 		}
 		return nil
 	}
-	if !r.holds(a, token) {
+	if !holds(a, token, r.clock.Now()) {
 		return fmt.Errorf("%w: %q", ErrClaimEnded, actionID)
 	}
 	next, err := r.draft()
@@ -161,10 +164,10 @@ func (r *Runner[C]) outside(actionID string) (int, error) {
 	return 0, fmt.Errorf("durable: action %q is not finished from outside", actionID)
 }
 
-// holds reports whether token is that of the current, unexpired claim of a.
-// r.mu must be held.
-func (r *Runner[C]) holds(a storedAction, token string) bool {
-	return a.Status == statusWaiting && a.Claim != nil && a.Claim.Token == token && a.Claim.Expires.After(r.clock.Now())
+// holds reports whether token is that of the claim of a, and that claim is
+// current and has not expired at now.
+func holds(a storedAction, token string, now time.Time) bool {
+	return a.Status == statusWaiting && a.Claim != nil && a.Claim.Token == token && a.Claim.Expires.After(now)
 }
 
 // commitClaim saves next, wakes [Runner.Run] and returns the claim of action i.

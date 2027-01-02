@@ -58,9 +58,13 @@ different one is refused. Completions are compared byte for byte: a retry that
 changes only JSON whitespace is a different completion. Who may complete an
 action is for the host to decide.
 
-**Claims.** A worker may claim a waiting action for a limited time, at most an
-hour, and renews or completes it with a secret token until the claim expires.
-While it is claimed, `Complete` refuses it. An expired claim is handled by
+**Claims.** A worker may claim a waiting action for a limited time, five minutes
+if none is given and at most an hour, and renews or completes it with a secret
+token until the claim expires. A renewal sets the expiry to now plus the
+duration, so it may also shorten the claim. After a successful completion, its
+holder may repeat the same one with the same token, however late, without
+effect. While an action is claimed, `Complete` refuses it. An expired claim is
+handled by
 `Step`: the action waits again if the host allows another attempt, and is
 otherwise saved as `lost`. Without such a setting there is one attempt. While an
 action is lost, the runner is paused: `Step`, `Run` and `Claim` report it, and

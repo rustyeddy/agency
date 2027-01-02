@@ -537,6 +537,66 @@ func TestClaimRejects(t *testing.T) {
 	all(ctx, claimed, matches(ErrClosed))
 }
 
+// cancelledOnceLocked is a context that is cancelled as soon as the runner's
+// lock is taken, as by a caller that gives up while waiting for it.
+type cancelledOnceLocked struct {
+	context.Context
+	r *Runner[document]
+}
+
+func (c cancelledOnceLocked) Err() error {
+	if c.r.mu.TryLock() {
+		c.r.mu.Unlock()
+		return nil
+	}
+	return context.Canceled
+}
+
+func TestClaimCancelledWaitingForLock(t *testing.T) {
+	h := newWaiting(t)
+	ctx := cancelledOnceLocked{context.Background(), h.r}
+	before := h.r.pos
+	_, err := h.r.Claim(ctx, claimed, "worker", 0)
+	h.refused(before, err, context.Canceled)
+
+	c := h.claim(claimed, 0)
+	before = h.r.pos
+	_, err = h.r.Renew(ctx, claimed, c.Token, 0)
+	h.refused(before, err, context.Canceled)
+	h.refused(before, h.r.CompleteClaim(ctx, claimed, c.Token, review()), context.Canceled)
+}
+
+// passingClock runs pass after each reading of the time.
+type passingClock struct {
+	engine.Clock
+	pass func()
+}
+
+func (c passingClock) Now() time.Time {
+	now := c.Clock.Now()
+	c.pass()
+	return now
+}
+
+func TestRenewReadsTheTimeOnce(t *testing.T) {
+	h := newWaiting(t)
+	passing := false
+	cfg := externalConfig(h)
+	cfg.Clock = passingClock{Clock: h.clock, pass: func() {
+		if passing {
+			h.clock.Advance(time.Minute)
+		}
+	}}
+	reopen(h, cfg)
+	c := h.claim(claimed, time.Minute)
+	now := h.clock.Now()
+	passing = true
+	renewed, err := h.r.Renew(context.Background(), claimed, c.Token, 10*time.Minute)
+	if err != nil || !renewed.Expires.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("Renew = %+v, %v; want expiry %v", renewed, err, now.Add(10*time.Minute))
+	}
+}
+
 func TestStatusAndPeekHaveNoToken(t *testing.T) {
 	h := newWaiting(t)
 	c := h.claim(claimed, 0)
