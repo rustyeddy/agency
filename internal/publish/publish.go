@@ -238,6 +238,7 @@ func body(r develop.Report) string {
 	}
 	fmt.Fprintf(&b, "\n## Not checked\n\n%s Nothing here is permission to merge it.\n", unreviewed)
 	b.WriteString("Each commit was searched for well-known secret formats and unexpected files, which does not prove that there are none.\n")
+	b.WriteString("The checks and the review were of this commit on the base above, not of what was merged into the default branch since.\n")
 	return b.String()
 }
 

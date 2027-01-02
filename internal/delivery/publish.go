@@ -24,6 +24,9 @@ type Publication struct {
 	Findings []develop.Finding // Of the last review; no part of the proposal.
 	// Override is set if the review blocked the commit and an operator waived that.
 	Override *develop.Override
+	// Moved is the tip of the default branch if it is no longer the run's base; a
+	// recheck is then needed before the merge. It is no part of the proposal.
+	Moved string
 
 	// Update is set if the run has a revision: it is what would be published
 	// then, and of the fields above only Findings and Proposal.Branch are set.
@@ -123,12 +126,8 @@ func (s Service) ApplyPublish(ctx context.Context, runID, digest string) (Publis
 	// A context of its own, so that the reads' time cannot cut a write short.
 	wctx, wcancel := context.WithTimeout(ctx, publishTimeout)
 	defer wcancel()
-	now, err := baseStill(wctx, local, t.GitHub, proposal.Base)
-	if err != nil {
+	if err := sameDefault(wctx, local, t.GitHub, proposal.BaseBranch); err != nil {
 		return Published{}, err
-	}
-	if now != proposal.BaseBranch {
-		return Published{}, fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, proposal.BaseBranch)
 	}
 	pushed, err := s.publishTopic(wctx, local, t.GitHub, proposal)
 	if err != nil {
@@ -173,7 +172,7 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	if err != nil {
 		return none, nil, err
 	}
-	baseBranch, err := baseStill(rctx, local, t.GitHub, run.Plan.Base)
+	baseBranch, tip, err := defaultNow(rctx, local, t.GitHub)
 	if err != nil {
 		return none, nil, err
 	}
@@ -192,7 +191,11 @@ func (s Service) planPublish(ctx context.Context, runID string) (Publication, *r
 	proposal := publish.New(run, baseBranch, commits, files)
 	// Evidence has seen that the last round has a verdict that can be published.
 	findings := run.Rounds[len(run.Rounds)-1].Verdict.Findings
-	return Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings, Override: run.Override}, local, nil
+	out := Publication{Target: t, Proposal: proposal, Remote: remote, Findings: findings, Override: run.Override}
+	if tip != run.Plan.Base {
+		out.Moved = tip
+	}
+	return out, local, nil
 }
 
 // publicationRange is what one publication would publish.
@@ -243,23 +246,28 @@ func publicationEvidence(ctx context.Context, local *repo.Repo, report develop.R
 	return commits, files, nil
 }
 
-// baseStill returns the name of the default branch of the repository, and fails
-// unless it is still at base.
-func baseStill(ctx context.Context, local *repo.Repo, name, base string) (string, error) {
-	branch, tip, err := local.DefaultTip(ctx, name)
-	// A moved default branch is said as such, whether or not it was fetched.
+// defaultNow returns the name of the default branch of the repository and its
+// commit, as GitHub has them now, whether or not they were fetched. A
+// publication merges nothing, so the branch may have moved from the run's base.
+func defaultNow(ctx context.Context, local *repo.Repo, name string) (branch, tip string, err error) {
+	branch, tip, err = local.DefaultTip(ctx, name)
 	var stale *repo.OriginError
-	if errors.As(err, &stale) && stale.GitHubTip != base {
-		branch, tip, err = stale.Branch, stale.GitHubTip, nil
+	if errors.As(err, &stale) {
+		return stale.Branch, stale.GitHubTip, nil
 	}
+	return branch, tip, err
+}
+
+// sameDefault fails unless the default branch still has the name branch.
+func sameDefault(ctx context.Context, local *repo.Repo, name, branch string) error {
+	now, _, err := defaultNow(ctx, local, name)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if tip != base {
-		return "", fmt.Errorf("the default branch %q has moved from %s to %q: the change was checked and reviewed on an older base and must be developed again on the new one",
-			branch, base, tip)
+	if now != branch {
+		return fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, branch)
 	}
-	return branch, nil
+	return nil
 }
 
 // usable fails, naming the pull request's URL, unless pr can stand for the

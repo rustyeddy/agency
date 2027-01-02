@@ -114,7 +114,11 @@ func printProposal(w io.Writer, plan delivery.Publication, shown *string) error 
 	t, p, remote, findings := plan.Target, plan.Proposal, plan.Remote, plan.Findings
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %q\nIssue:     #%d %q\n            %q\n", p.Repo, p.Issue, t.Title, t.URL)
-	fmt.Fprintf(&b, "Base:       %q at %s\nBranch:     %s at %s\nCommits:\n", p.BaseBranch, p.Base, p.Branch, p.Commit)
+	fmt.Fprintf(&b, "Base:       %q at %s\n", p.BaseBranch, p.Base)
+	if plan.Moved != "" {
+		fmt.Fprintf(&b, "Moved:      %q is now at %s; `agency develop recheck %s` is needed before the merge\n", p.BaseBranch, plan.Moved, p.RunID)
+	}
+	fmt.Fprintf(&b, "Branch:     %s at %s\nCommits:\n", p.Branch, p.Commit)
 	for _, c := range p.Commits {
 		fmt.Fprintf(&b, "  %s %q\n", c.SHA, c.Subject)
 	}

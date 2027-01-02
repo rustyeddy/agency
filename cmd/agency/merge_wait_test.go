@@ -112,7 +112,7 @@ func TestDevelopMergeWaitEnds(t *testing.T) {
 		"another head": {func(p *publishRig) {
 			p.has(strings.Replace(p.openPR(), p.head, p.run.Plan.Base, 1))
 		}, "its head is at"},
-		"moved base": {func(p *publishRig) { p.commit("other.txt", "x") }, "developed again"},
+		"moved base": {func(p *publishRig) { p.commit("other.txt", "x") }, "agency develop recheck"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newMergeRig(t)

@@ -86,8 +86,14 @@ func (f *developFlags) mergeError(runID string, err error) error {
 		noPull  *delivery.NoPullError
 		head    *delivery.OtherHeadError
 		inside  *delivery.JournalInsideError
+		moved   *delivery.MovedError
 	)
 	switch {
+	case errors.As(err, &moved) && moved.Why != "":
+		// A record is written once, so another recheck cannot replace it.
+		return fmt.Errorf("%w: develop the issue again on the new base", err)
+	case errors.As(err, &moved):
+		return fmt.Errorf("%w: run `git fetch origin` in the checkout and then `%s`", err, f.command("recheck", runID))
 	case errors.Is(err, delivery.ErrNotApproved):
 		return errors.New("what would be merged is not what was approved: the digest given is not that of the preview; look at the preview again, without --approve")
 	case errors.As(err, &already):
@@ -191,6 +197,10 @@ func printMerge(w io.Writer, m delivery.Merge, shown *string) error {
 		m.Cleanup.Repo, m.Cleanup.RunID, m.Pull.Number, m.Pull.Title, m.Pull.URL, draft)
 	fmt.Fprintf(&b, "Commit:       %s\nBase:         %q at %s\nMethod:       %s\nChecks:       %s\n",
 		m.Commit, m.Branch, m.Base, m.Method, checks)
+	if r := m.Recheck; r != nil {
+		fmt.Fprintf(&b, "Rechecked:    %s: the commit and the base above were checked together; no model reviewed them together\n",
+			r.FinishedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	}
 	if o := m.Override; o != nil {
 		fmt.Fprintf(&b, "Approval:     OPERATOR OVERRIDE by %s of %d blocking finding(s); the model review blocked this commit\n",
 			escaped(o.Operator), len(o.Findings))

@@ -68,7 +68,8 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 			"`start` and `resume` push and merge nothing. `publish` pushes an approved run's new\n" +
 			"branch and opens a draft pull request. `revise` addresses selected review comments of it\n" +
 			"locally, for `publish` to send. `merge` merges it, updates the checkout and cleans\n" +
-			"up. `cleanup` removes a merged run's local worktrees and branches. Without --approve,\n" +
+			"up; if the default branch has moved, `recheck` first checks the two together.\n" +
+			"`cleanup` removes a merged run's local worktrees and branches. Without --approve,\n" +
 			"`start`, `revise`, `publish`, `merge` and `cleanup` first show a preview; they act only after a\n" +
 			"yes in a terminal or with --approve. A run is named by its ID or by its issue, as\n" +
 			"SHORTCUT NUMBER. `status` tells where a run left off and why; `show` gives its full round\n" +
@@ -200,7 +201,7 @@ func newDevelopCommand(stdout, stderr io.Writer) *cobra.Command {
 		c.Flags().BoolVar(&f.jsonOutput, "json", false, "print JSON, for scripts")
 	}
 
-	group.AddCommand(start, resume, abandon, show, status, list, f.overrideCommand(stdout, stderr), f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
+	group.AddCommand(start, resume, abandon, show, status, list, f.overrideCommand(stdout, stderr), f.reviseCommand(stdout, stderr), f.publishCommand(stdout, stderr), f.recheckCommand(stdout, stderr), f.mergeCommand(stdout, stderr), f.cleanupCommand(stdout, stderr))
 	return group
 }
 

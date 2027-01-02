@@ -29,10 +29,15 @@ const mergeStore = "sdlc-merge"
 
 // Merge is what would be, or was, done to merge an approved run.
 type Merge struct {
-	Pull    *repo.PullRecord
-	Commit  string
-	Base    string // The base commit.
-	Branch  string // The default branch.
+	Pull   *repo.PullRecord
+	Commit string
+	// Base is the default branch's tip that the commit is merged into: the run's
+	// base, or, if the branch has moved, that of Recheck.
+	Base   string
+	Branch string // The default branch.
+	// Recheck is the check of the commit together with Base, if that is not the
+	// run's base.
+	Recheck *RecheckRecord
 	Method  string
 	Passed  int // How many checks passed; zero means none were reported.
 	Cleanup develop.Cleanup
@@ -513,6 +518,51 @@ func candidateOf(l loadedRun) (mergeCandidate, error) {
 	return c, nil
 }
 
+// mergeBase sets the default branch of m and its tip. The tip must be the run's
+// base, or one that m.Commit has passed a recheck with; else the error is a
+// *MovedError.
+func mergeBase(ctx context.Context, local *repo.Repo, name string, l loadedRun, m *Merge) error {
+	run := l.run
+	base := run.Plan.Base
+	branch, tip, err := local.DefaultTip(ctx, name)
+	// A moved default branch is said as such, whether or not it was fetched.
+	var stale *repo.OriginError
+	if errors.As(err, &stale) && stale.GitHubTip != base {
+		_, found, rerr := recordedRecheck(l.journal, run, m.Commit, stale.GitHubTip)
+		if rerr != nil {
+			return rerr
+		}
+		if !found {
+			return &MovedError{Branch: stale.Branch, Base: base, Tip: stale.GitHubTip}
+		}
+		// It was rechecked with that tip: what is wrong is the checkout's origin.
+		return fmt.Errorf("the default branch %q has moved from %s to %q: %w", stale.Branch, base, stale.GitHubTip, err)
+	}
+	if err != nil {
+		return err
+	}
+	m.Branch, m.Base = branch, tip
+	if tip == base {
+		return nil
+	}
+	record, found, err := recordedRecheck(l.journal, run, m.Commit, tip)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return &MovedError{Branch: branch, Base: base, Tip: tip}
+	}
+	required, _, err := local.ChecksAt(ctx, tip, branch)
+	if err != nil {
+		return err
+	}
+	if why := passedRecheck(record, branch, required); why != "" {
+		return &MovedError{Branch: branch, Base: base, Tip: tip, Why: why}
+	}
+	m.Recheck = &record
+	return nil
+}
+
 // readMerge checks that the run can be merged, and returns what that would do.
 // pinned is the number of the pull request that was approved, or 0 to select it.
 // It only reads.
@@ -559,7 +609,7 @@ func readMerge(ctx context.Context, local *repo.Repo, name string, l loadedRun, 
 			return m, &MergedAlreadyError{URL: m.Pull.URL}
 		}
 	}
-	if m.Branch, err = baseStill(ctx, local, name, m.Base); err != nil {
+	if err := mergeBase(ctx, local, name, l, &m); err != nil {
 		return m, err
 	}
 	if m.Pull == nil {

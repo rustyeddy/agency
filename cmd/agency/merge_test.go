@@ -219,7 +219,7 @@ func TestDevelopMergeRefuses(t *testing.T) {
 		"another head": {change: func(p *publishRig) {
 			p.has(strings.Replace(p.openPR(), p.head, p.run.Plan.Base, 1))
 		}, want: "its head is at"},
-		"moved base":      {change: func(p *publishRig) { p.commit("other.txt", "x") }, want: "developed again"},
+		"moved base":      {change: func(p *publishRig) { p.commit("other.txt", "x") }, want: "agency develop recheck"},
 		"mergeable false": {change: pull(`"mergeable":true`, `"mergeable":false`), want: "not mergeable"},
 		"mergeable null":  {change: pull(`"mergeable":true`, `"mergeable":null`), want: "try again shortly"},
 		"check failed": {change: func(p *publishRig) {

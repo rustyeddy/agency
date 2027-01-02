@@ -273,6 +273,13 @@ revision, and old revisions are never rewritten.
   revision is all that `Resume`, `Abandon` and `Load` read. See below.
   [`agency develop`](develop.md) writes and reads it.
 
+- `recheck`, ID `<run id>/<commit>/<tip>`: written once by [`agency develop
+  recheck`](develop.md#when-the-default-branch-has-moved), only when every check
+  passed on the commit merged with the default branch's tip. The payload has
+  `run_id`, `repo`, `commit`, `branch` (the default branch), `tip`, `tree` (of
+  the two merged), `checks` (as a delivery round's, including the output tails,
+  so keep it as private), `host_checks`, `check_image` and `finished_at`.
+
 Records of other kinds are unchanged, and journals written before `tool_call`
 existed remain readable.
 

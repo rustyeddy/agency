@@ -150,14 +150,7 @@ func (h pullHost) Preflight(ctx context.Context, pins sdlc.PullPins) error {
 	if err != nil {
 		return err
 	}
-	now, err := baseStill(ctx, h.local, h.name, pins.Base)
-	if err != nil {
-		return err
-	}
-	if now != pins.BaseBranch {
-		return fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, pins.BaseBranch)
-	}
-	return nil
+	return sameDefault(ctx, h.local, h.name, pins.BaseBranch)
 }
 
 func (h pullHost) Find(ctx context.Context, pins sdlc.PullPins) (int, error) {
