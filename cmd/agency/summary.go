@@ -117,9 +117,16 @@ func checksText(results []develop.CheckResult) string {
 	return strings.Join(texts, ", ")
 }
 
-// writeRound writes the checks and the review of a round, each line after
-// indent. Findings that do not block are left to --json.
+// writeRound writes the requested deletions, the checks and the review of a
+// round, each line after indent. Findings that do not block are left to --json.
 func writeRound(b *strings.Builder, indent string, round develop.Round) {
+	for _, d := range round.Deletions {
+		if d.Refused == "" {
+			fmt.Fprintf(b, "%sDeleted: %s\n", indent, escaped(d.Path))
+		} else {
+			fmt.Fprintf(b, "%sNot deleted: %s (%s)\n", indent, escaped(d.Path), escaped(d.Refused))
+		}
+	}
 	fmt.Fprintf(b, "%sChecks:  %s\n", indent, checksText(round.Checks))
 	v := round.Verdict
 	if v == nil {
