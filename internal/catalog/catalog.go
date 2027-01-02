@@ -76,6 +76,16 @@ func (o Operator) Route(role string) (llm workflow.LLM, own, ok bool) {
 	return workflow.LLM{}, false, false
 }
 
+// DefaultPath returns where the operator's file is when none is named:
+// ~/.config/agency/catalog/agency.json. It does not look at the file.
+func DefaultPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "agency", "catalog", "agency.json"), nil
+}
+
 // Load reads the operator's file and every bundle it lists, and checks them
 // together. Relative paths are resolved against the directory of the file. It
 // looks up no executable, reads no environment variable and runs nothing.

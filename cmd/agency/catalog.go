@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -48,14 +50,29 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 			"The list and show commands only read. run does not: it calls the configured models,\n" +
 			"which can cost money.",
 	}
-	cmd.PersistentFlags().StringVar(&file, "catalog", "", "the operator's catalog file (required)")
+	cmd.PersistentFlags().StringVar(&file, "catalog", "", "the operator's catalog file (default ~/.config/agency/catalog/agency.json)")
 	cmd.PersistentFlags().BoolVar(&asJSON, "json", false, "print JSON")
 
-	load := func() (catalog.Catalog, error) {
-		if file == "" {
-			return catalog.Catalog{}, errors.New("--catalog is required")
+	// load also returns the path of the operator's file it read.
+	load := func() (catalog.Catalog, string, error) {
+		path := file
+		if cmd.PersistentFlags().Changed("catalog") {
+			if path == "" {
+				return catalog.Catalog{}, "", errors.New("--catalog needs a file")
+			}
+		} else {
+			var err error
+			if path, err = catalog.DefaultPath(); err != nil {
+				return catalog.Catalog{}, "", fmt.Errorf("no default catalog, name one with --catalog: %w", err)
+			}
+			// Asked of the file itself: Load also gives fs.ErrNotExist for a
+			// missing bundle. Load reports every other error.
+			if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+				return catalog.Catalog{}, "", fmt.Errorf("no catalog at %s: create it (see docs/catalog.md) or name one with --catalog", path)
+			}
 		}
-		return catalog.Load(file)
+		c, err := catalog.Load(path)
+		return c, path, err
 	}
 	// output writes v as JSON, or else what text builds.
 	output := func(v any, text func(*strings.Builder) error) error {
@@ -78,7 +95,7 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 			Short: "List the " + name + "s",
 			Args:  cobra.NoArgs,
 			RunE: func(*cobra.Command, []string) error {
-				c, err := load()
+				c, _, err := load()
 				if err != nil {
 					return err
 				}
@@ -90,7 +107,7 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 			Short: "Show one " + name,
 			Args:  cobra.ExactArgs(1),
 			RunE: func(_ *cobra.Command, args []string) error {
-				c, err := load()
+				c, _, err := load()
 				if err != nil {
 					return err
 				}

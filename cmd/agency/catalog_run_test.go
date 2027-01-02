@@ -117,6 +117,32 @@ func TestCatalogRunText(t *testing.T) {
 	}
 }
 
+func TestCatalogRunDefaultPath(t *testing.T) {
+	r := newRunRig(t, writeThenDone, plainAnswer)
+	dir := defaultCatalogDir(t)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The rig's catalog lists its bundle by a relative path.
+	if err := os.Rename(filepath.Dir(r.catalog), dir); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	journal := filepath.Join(t.TempDir(), "journal") // The rig's was beside its catalog.
+	err := execute(context.Background(), []string{"catalog", "run", "w", "--journal", journal}, &out, &errOut)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errOut.String())
+	}
+	line := "catalog " + filepath.Join(dir, "agency.json") + "\n"
+	if !strings.HasPrefix(errOut.String(), line) {
+		t.Errorf("standard error does not begin with %q:\n%s", line, errOut.String())
+	}
+	wantAll(t, out.String(), "Status: finished\n")
+	if strings.Contains(out.String(), line) {
+		t.Errorf("standard output has the catalog line:\n%s", out.String())
+	}
+}
+
 func TestCatalogRunJSONAndInputFile(t *testing.T) {
 	r := newRunRig(t, writeThenDone, plainAnswer)
 	input := filepath.Join(t.TempDir(), "in")

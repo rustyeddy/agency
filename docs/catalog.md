@@ -26,7 +26,8 @@ For example:
 agency catalog --catalog examples/catalog/agency.json agent show writer
 ```
 
-`--catalog FILE` names the operator's file and is required; there is no default.
+`--catalog FILE` names the operator's file. Without it,
+`~/.config/agency/catalog/agency.json` is read; the flag wins over that file.
 `--json` prints JSON instead of the readable output. The list and show commands
 only read: they call no model, execute no tool and write nothing. `run` is not
 one of them.
@@ -47,7 +48,7 @@ plan attempts have no per-token charge.
 ## Run
 
 ```
-agency catalog run WORKFLOW --catalog FILE --journal DIR
+agency catalog run WORKFLOW --journal DIR [--catalog FILE]
     [--input TEXT | --input-file FILE] [--repo SHORTCUT] [--json]
     [--max-calls N] [--max-tokens N] [--max-cost USD]
 ```
@@ -70,7 +71,8 @@ force are shown when the run starts.
 as a JSON string; a file must be UTF-8 of at most 1 MiB.
 
 Standard output holds only the result, so it can be redirected. Progress and
-questions go to standard error. A long agent step says every minute that it is
+questions go to standard error. Progress begins with the catalog file that was
+used, as `catalog PATH`. A long agent step says every minute that it is
 still running.
 
 A run is refused, with nothing written and no model called, for an unknown
