@@ -1,0 +1,39 @@
+# The shared runtime for Go checks. Build, test and use: docs/go-checks-image.md.
+#
+# Give it a new tag (docs/go-checks-image.md) whenever the contents change.
+
+# The Go 1.25.1 runtime, by the digest of its multi-platform manifest list.
+ARG BASE=docker.io/library/golang:1.25.1-bookworm@sha256:c423747fbd96fd8f0b1102d947f51f9b266060217478e5f9bf86f145969562ee
+
+# golangci-lint is the project's release binary, checked against the checksums
+# published with that release, so building it needs no newer Go here.
+FROM ${BASE} AS lint
+ARG GOLANGCI_LINT_VERSION=2.13.0
+ARG GOLANGCI_LINT_SHA256_AMD64=a10e8d8359d76b9e2b41da60f9d98bb26fd53c7a453caa82e0a172d6f72fd2ca
+ARG GOLANGCI_LINT_SHA256_ARM64=3a91c7bb9c135099a97858bea431d6dd2f54e4bf68d479c776c2350428d60e41
+RUN set -eu; \
+	arch="$(dpkg --print-architecture)"; \
+	case "$arch" in \
+		amd64) sum="$GOLANGCI_LINT_SHA256_AMD64" ;; \
+		arm64) sum="$GOLANGCI_LINT_SHA256_ARM64" ;; \
+		*) echo "no pinned golangci-lint for $arch" >&2; exit 1 ;; \
+	esac; \
+	name="golangci-lint-${GOLANGCI_LINT_VERSION}-linux-${arch}"; \
+	curl -fsSL -o /tmp/lint.tar.gz "https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_LINT_VERSION}/${name}.tar.gz"; \
+	echo "$sum  /tmp/lint.tar.gz" | sha256sum -c -; \
+	tar -xzf /tmp/lint.tar.gz -C /tmp "${name}/golangci-lint"; \
+	install -m 0755 "/tmp/${name}/golangci-lint" /golangci-lint
+
+FROM ${BASE}
+# The base has Go, gofmt, make, gcc and libc headers (for -race), Bash and Git.
+# The GNU utilities and flock (util-linux) are named so that the image keeps them
+# whatever the base does.
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends \
+		bash coreutils diffutils findutils gawk grep sed tar gzip util-linux \
+		rsync zstd \
+	&& rm -rf /var/lib/apt/lists/*
+COPY --from=lint /golangci-lint /usr/local/bin/golangci-lint
+# Checks run without a network: never fetch a toolchain or ask the checksum
+# database.
+ENV GOTOOLCHAIN=local GOSUMDB=off
