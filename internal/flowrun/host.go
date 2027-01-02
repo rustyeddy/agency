@@ -20,6 +20,7 @@ import (
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/model"
 	"github.com/rustyeddy/agency/internal/repo"
+	"github.com/rustyeddy/agency/internal/workflow"
 )
 
 // DefaultMaxAgents is how many agent steps a Host carries out at once if its
@@ -35,6 +36,10 @@ type HostOptions struct {
 	// Seams for tests, as in Options.
 	onRuntime   func(*model.Runtime)
 	wrapJournal func(journal.Journal) journal.Journal
+	// Seams for tests of the daily cap: the clock that says which day it is, and
+	// the time between two looks at it. Nil and 0 mean the system's and a minute.
+	clock   workflow.Clock
+	capPoll time.Duration
 }
 
 var (
@@ -59,6 +64,7 @@ const (
 
 	waitingForApproval = "approval"
 	waitingForWorker   = "worker"
+	waitingForCap      = "daily_cap"
 )
 
 // HostedRun is the summary of a run of a Host.
@@ -72,7 +78,7 @@ type HostedRun struct {
 	StartedAt time.Time `json:"started_at"`
 	Error     string    `json:"error,omitempty"`
 
-	// WaitingFor is approval or worker while the status is waiting.
+	// WaitingFor is approval, worker or daily_cap while the status is waiting.
 	WaitingFor string `json:"waiting_for,omitempty"`
 	// Registered says that the workflow was registered, not of the catalog.
 	Registered bool `json:"registered,omitempty"`
@@ -95,6 +101,7 @@ type Host struct {
 	steps   journal.Journal // For the step record of a decision, and for registering.
 	content content.Store
 	slots   chan struct{} // One for each agent step under way.
+	daily   *dailyCap     // Nil without a daily cap.
 
 	// registering makes one of several equal registrations the one that created.
 	registering sync.Mutex
@@ -150,11 +157,15 @@ func OpenHost(ctx context.Context, o HostOptions) (*Host, error) {
 	case o.MaxAgents == 0:
 		o.MaxAgents = DefaultMaxAgents
 	}
+	daily, err := newDailyCap(o)
+	if err != nil {
+		return nil, err
+	}
 	files, err := journal.Open(o.Journal)
 	if err != nil {
 		return nil, err
 	}
-	h := &Host{o: o, journal: files, content: content.New(filepath.Join(o.Journal, contentDir)),
+	h := &Host{o: o, journal: files, content: content.New(filepath.Join(o.Journal, contentDir)), daily: daily,
 		slots: make(chan struct{}, o.MaxAgents), runs: map[string]*hostRun{}, watches: map[*Watch]struct{}{}}
 	h.ctx, h.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	h.steps = files
@@ -165,6 +176,10 @@ func OpenHost(ctx context.Context, o HostOptions) (*Host, error) {
 	// Every instance is taken before anything is written or called, so that a
 	// second host on the journal does neither.
 	opened, err := h.load(ctx)
+	if err == nil {
+		// Before any run is carried on with, which could call a model.
+		err = h.restoreDay(ctx)
+	}
 	if err != nil {
 		for _, p := range opened {
 			_ = p.inst.Close()
@@ -273,8 +288,12 @@ func (h *Host) unopened(run *hostRun, err error) {
 
 // options are those of one run.
 func (h *Host) options() Options {
-	return Options{Catalog: h.o.Catalog, Journal: h.o.Journal, hosted: true,
+	o := Options{Catalog: h.o.Catalog, Journal: h.o.Journal, hosted: true,
 		onRuntime: h.o.onRuntime, wrapJournal: h.o.wrapJournal}
+	if h.daily != nil {
+		o.countCall = h.daily.count
+	}
+	return o
 }
 
 // open prepares a saved run and takes its instance.
@@ -338,7 +357,7 @@ func (h *Host) takeUp(p pending) error {
 func (h *Host) newLive(run *hostRun, r *runner, inst *durable.Runner[flow.Data]) *liveRun {
 	l := &liveRun{run: run, r: r, inst: inst, done: make(chan struct{})}
 	l.ctx, l.fail = context.WithCancelCause(h.ctx)
-	r.slots = h.slots
+	r.admit = func(ctx context.Context) (func(), error) { return h.admit(ctx, run) }
 	r.stepped = func() { h.refresh(l) }
 	r.idle = func(ctx context.Context) error {
 		s := inst.Status()
@@ -637,8 +656,9 @@ func (h *Host) Inspect(runID string) (RunDetail, error) {
 	if err != nil {
 		return none, fmt.Errorf("run %s: %w", runID, err)
 	}
-	switch d.Status {
-	case statusRunning, statusWaiting, statusLost:
+	switch {
+	case d.WaitingFor == waitingForCap: // The saved state does not know of it.
+	case d.Status == statusRunning, d.Status == statusWaiting, d.Status == statusLost:
 		d.Status, d.WaitingFor = statusOf(saved.Actions)
 	}
 	if d.Work, err = workDetail(saved.Actions); err != nil {

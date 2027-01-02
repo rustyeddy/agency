@@ -66,6 +66,8 @@ type Operator struct {
 	Grants    map[string][]string     `json:"grants,omitempty"`
 	// Registered is nil unless workflows may be registered.
 	Registered *Registered `json:"registered,omitempty"`
+	// Daily is nil unless the hosted runs have a daily cap.
+	Daily *Daily `json:"daily,omitempty"`
 }
 
 // Catalog is the operator's file and the bundles it lists.
@@ -206,6 +208,11 @@ func (o Operator) validate() error {
 		}
 		seen[t.ID] = true
 		if err := t.Validate(); err != nil {
+			return err
+		}
+	}
+	if o.Daily != nil {
+		if err := o.Daily.validate(); err != nil {
 			return err
 		}
 	}
