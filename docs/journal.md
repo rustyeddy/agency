@@ -18,7 +18,7 @@ A record is one immutable revision of a logical object:
 | Field | Meaning |
 | --- | --- |
 | `id` | Stable logical ID. |
-| `kind` | `run`, `step`, `model_call`, `tool_call`, `repo_check` or `delivery`: lowercase letters, digits and underscores. |
+| `kind` | `run`, `step`, `model_call`, `tool_call`, `repo_check`, `delivery` or `workflow`: lowercase letters, digits and underscores. |
 | `revision` | Counts up from 1. |
 | `revision_id` | Globally unique name of this exact revision, `<id>@<revision>` (`delivery` adds `.<writer>`). |
 | `schema_version` | Record schema version, currently 1. |
@@ -94,13 +94,19 @@ revision, and old revisions are never rewritten.
   A run of the workflow host (`internal/flowrun`) is recorded in the same way,
   with `mode` `hosted`, and its state is in the `hosted-runs` directory instead.
   Such a run may have several `running` revisions in a row, as closing the host
-  writes no final one and the next host appends another.
+  writes no final one and the next host appends another. Every revision of a run
+  of a [registered workflow](catalog.md#registered-workflows) has `registered`,
+  `true`, which is otherwise absent.
 
   The `input` of a `run` record and the `output` of a `step` record can be a
   [reference](#content) instead of the value. Revision 1 has `input_stored`,
   `true`, if its `input` is one; without it the `input` is the value, whatever it
   looks like. `objective` is empty for a stored input: it is the input as text
   only if the input is in the record.
+- `workflow`, ID `<workflow id>@<version>`: a version registered with the
+  workflow host. It has revision 1 only, `created_at` is when it was registered,
+  and the payload has the `description`, `workflow`, `agents` and `skills` of
+  the bundle.
 - `repo_check`, ID `<run id>/repo-check`: written by `agency run --repo` after
   the run: the repository (`host/owner/repo`), base branch and commit, pinned
   and current head, `stale`, the review `verdict`, why it is incomplete, and the

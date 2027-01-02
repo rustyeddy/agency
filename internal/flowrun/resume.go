@@ -13,6 +13,7 @@ import (
 
 	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/engine/flow"
+	"github.com/rustyeddy/agency/internal/catalog"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/repo"
 	"github.com/rustyeddy/agency/internal/workflow"
@@ -211,18 +212,27 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 // those of its first record.
 func prepareSaved(ctx context.Context, runID string, first runRecord, o Options) (_ *runner, cleanup func(), err error) {
 	cleanup = func() {}
-	i := bundleIndex(o.Catalog, first.Workflow)
-	if i < 0 {
-		return nil, cleanup, fmt.Errorf("workflow %q is not in the catalog any more", first.Workflow)
+	// The record says of which kind the run is, not the ID: the catalog may have
+	// gained a workflow with the ID of a registered one.
+	var bundle catalog.Bundle
+	if first.Registered {
+		bundle = first.Bundle.bundle("")
+		err = o.Catalog.Operator.CheckRegistered(bundle)
+	} else {
+		i := bundleIndex(o.Catalog, first.Workflow)
+		if i < 0 {
+			return nil, cleanup, fmt.Errorf("workflow %q is not in the catalog any more", first.Workflow)
+		}
+		// The directory only names the bundle in errors.
+		bundle = first.Bundle.bundle(o.Catalog.Bundles[i].Dir)
+		err = o.Catalog.Operator.CheckBundle(bundle)
 	}
-	// The directory only names the bundle in errors.
-	bundle := first.Bundle.bundle(o.Catalog.Bundles[i].Dir)
-	if err := o.Catalog.Operator.CheckBundle(bundle); err != nil {
+	if err != nil {
 		return nil, cleanup, err
 	}
 	// The saved input is used as it is, and was accepted when the run began: it
 	// is not given to prepare, which would check it as a new one.
-	o.Workflow, o.Input = first.Workflow, nil
+	o.Workflow, o.Input, o.registered = first.Workflow, nil, first.Registered
 	var pin repo.Options
 	switch {
 	case first.Repository == "":

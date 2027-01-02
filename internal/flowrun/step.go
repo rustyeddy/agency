@@ -72,6 +72,9 @@ type runRecord struct {
 	Repository string  `json:"repository,omitempty"`
 	Branch     string  `json:"base_branch,omitempty"`
 	Base       string  `json:"base_commit,omitempty"`
+	// Registered says that the run, which is a Host's, is of a registered
+	// workflow. It decides how the run is checked when it is taken up again.
+	Registered bool `json:"registered,omitempty"`
 	// Of revision 1 only: what a resumed run needs besides the fields above.
 	Bundle *savedBundle    `json:"bundle,omitempty"`
 	Input  json.RawMessage `json:"input,omitempty"`

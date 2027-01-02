@@ -205,6 +205,7 @@ be missing from the totals, so a run can go past its limits by such a call.
 | The agents and their roles | Limits |
 | Instructions and skills | The shared authority |
 | Which tools an agent asks for | What each tool runs, and which workflow may use it |
+| | Which roles and tools [registered workflows](#registered-workflows) may use |
 
 A bundle that names a provider, model, limit, authority or command is refused as
 having an unknown field. A role name means the same route in every workflow.
@@ -239,6 +240,42 @@ having an unknown field. A role name means the same route in every workflow.
 `llm`, `roles`, `limits` and `tools` have the form and rules they have in the
 [configuration](architecture.md#configuration), and relative paths of a tool are
 resolved against this file's directory.
+
+### Registered workflows
+
+The workflow host (`internal/flowrun`) can also take a bundle that is not in
+this file, keep it and start runs of it, if the operator allows it:
+
+```json
+"registered": {"roles": ["Writer", "Researcher"], "tools": ["word-count"]}
+```
+
+Without `registered` nothing can be registered, and no default gives it.
+`roles` are the roles registered workflows may use. `tools`, which is optional,
+are granted to every registered workflow; `grants` is for the workflows of
+`workflows` only. With `registered`, `workflows` may be empty or left out.
+`agency catalog role list` and `role show` include these roles and say which
+they are. `workflow list` and `show` do not show registered workflows, and
+`agency catalog run` does not run them. **No command and no network call
+registers a workflow yet.**
+
+A registered bundle is one JSON object of at most 1 MiB in all:
+
+```json
+{"description": "...", "workflow": {}, "agents": {}, "skills": {"ID": "text of SKILL.md"}}
+```
+
+`description`, `workflow` and `agents` are those of [`workflow.json`](#a-bundle),
+with the same [rules](#rules). `skills` holds the whole text of the skill file,
+front matter included, of exactly the skills that the agents name.
+
+Each version of a workflow is registered once: the same content again changes
+nothing, and other content is refused. A version cannot be changed or deleted,
+and a run names the version it is of. The ID of a workflow of the catalog cannot
+be registered; if the catalog gains a workflow with the ID of a registered one,
+no new run of the registered one starts. The operator's file is checked again
+whenever a registered run is started or taken up, and a run never gets the
+grants of a workflow of the catalog.
 
 ## A bundle
 
@@ -294,15 +331,18 @@ A bundle:
 
 The operator's file:
 
-- `version` is 1, `authority` is not blank and `workflows` is not empty.
+- `version` is 1, `authority` is not blank and, without `registered`,
+  `workflows` is not empty.
 - Tool IDs are valid and unique.
+- `registered.roles` has at least one role, none twice, and each has a route.
+  `registered.tools` are declared tools that have a `command`, none twice.
 
 Together:
 
 - No two bundles have the same workflow ID.
 - Every agent's role has a route: its entry in `roles`, or else `llm`.
-- Every role in `roles` is the role of some agent, so that a misspelled role
-  does not silently run on the default.
+- Every role in `roles` is the role of some agent or one of `registered.roles`,
+  so that a misspelled role does not silently run on the default.
 - `grants` names loaded workflows and declared tools that have a `command`, with
   no tool twice.
 - Every tool an agent names is granted to its workflow.

@@ -168,7 +168,19 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 				for _, r := range all {
 					rows = append(rows, []string{escaped(r.Name), escaped(r.Provider), escaped(r.Model), fallbackText(r.Fallback), routeText(r.OwnRoute)})
 				}
-				return writeRows(b, rows)
+				if err := writeRows(b, rows); err != nil {
+					return err
+				}
+				var registered []string
+				for _, r := range all {
+					if r.Registered {
+						registered = append(registered, r.Name)
+					}
+				}
+				if len(registered) > 0 {
+					fmt.Fprintf(b, "Allowed to registered workflows: %s\n", joined(registered))
+				}
+				return nil
 			})
 		},
 		func(c catalog.Catalog, name string) error {
@@ -371,6 +383,9 @@ func writeRole(b *strings.Builder, r shownRole) {
 		agents[i] = fmt.Sprintf("%s (%s)", a.Name, a.Workflow)
 	}
 	fmt.Fprintf(b, "Agents: %s\n", joined(agents))
+	if r.Registered {
+		b.WriteString("Registered workflows: may use this role\n")
+	}
 	c := r.Cost
 	if c == nil {
 		b.WriteString("Cost: not read; pass --journal DIR\n")
