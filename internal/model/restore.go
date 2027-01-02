@@ -31,7 +31,7 @@ func (r *Runtime) restoreRun(runID string) error {
 	case runID == "":
 		return errors.New("run ID is empty")
 	}
-	calls, err := readRun(r.Journal, "model_call", runID, func(p callRecord) (string, int) { return p.RunID, p.Call })
+	calls, err := readRun(r.Journal, "model_call", runID, func(p recordedCall) (string, int) { return p.RunID, p.Call })
 	if err != nil {
 		return err
 	}
@@ -99,21 +99,54 @@ func readRun[T any](j journal.Journal, kind, runID string, key func(T) (string, 
 	return out, nil
 }
 
+// recordedCall is a callRecord as read back. It shadows the fields whose
+// absence means something other than their zero value.
+type recordedCall struct {
+	callRecord
+	UsageReported *bool           `json:"usage_reported"`
+	UsageComplete *bool           `json:"usage_complete"`
+	Billing       json.RawMessage `json:"billing"` // Empty only when absent; null is kept.
+}
+
 // accounted is the recorded call as the tally counts it. The estimate is the
 // recorded one, never computed again from current prices.
-func (p callRecord) accounted() accounting.Call {
-	u, _ := llm.Usage{InputTokens: p.InputTokens, OutputTokens: p.OutputTokens,
+func (p recordedCall) accounted() accounting.Call {
+	in, out, estimate := p.InputTokens, p.OutputTokens, p.CostUSD
+	// Records without usage_complete cannot tell a missing count from 0, and
+	// those without usage_reported a missing cost either (see docs/journal.md).
+	if p.UsageComplete == nil {
+		in, out = positive(in), positive(out)
+		if p.UsageReported == nil {
+			estimate = positive(estimate)
+		}
+	}
+	u, _ := llm.Usage{InputTokens: in, OutputTokens: out,
 		CacheReadTokens: p.CacheReadTokens, CacheWriteTokens: p.CacheWriteTokens, ReasoningTokens: p.ReasoningTokens,
 		ReportedCost: p.ReportedCost, CostUnit: p.ReportedCostUnit, BYOK: p.BYOK}.Sanitize()
-	billing := accounting.Unconfirmed
-	switch p.Billing {
-	case llm.BillingPlan:
-		billing = accounting.Plan
-	case "": // The journal's convention for metered use.
-		billing = accounting.Metered
-	}
 	return accounting.Call{Role: p.Role,
 		Requested: accounting.Route{Provider: p.Provider, Model: p.Model},
 		Served:    accounting.Route{Provider: p.ServedProvider, Model: p.ServedModel},
-		Billing:   billing, Usage: tallyUsage(u), CostUSD: countedCost(u, p.CostUSD)}
+		Billing:   recordedBilling(p.Billing), Usage: tallyUsage(u), CostUSD: countedCost(u, estimate)}
+}
+
+// recordedBilling reads the journal's billing field, which is absent for
+// metered use. A value that is present but not "plan", empty and null
+// included, confirms nothing.
+func recordedBilling(raw json.RawMessage) accounting.Billing {
+	if len(raw) == 0 {
+		return accounting.Metered
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil && s == llm.BillingPlan {
+		return accounting.Plan
+	}
+	return accounting.Unconfirmed
+}
+
+// positive is p, or nil when it is a 0 that may stand for an unknown value.
+func positive[T int | float64](p *T) *T {
+	if p != nil && *p == 0 {
+		return nil
+	}
+	return p
 }

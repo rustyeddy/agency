@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustyeddy/agency/accounting"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm"
 	"github.com/rustyeddy/agency/internal/workflow"
@@ -84,6 +85,46 @@ func TestRestoreRunRebuildsTheTally(t *testing.T) {
 	for n := 1; n <= 5; n++ {
 		if got, want := is.models.Call(n), was.models.Call(n); !reflect.DeepEqual(got, want) {
 			t.Errorf("call %d = %+v, want %+v", n, got, want)
+		}
+	}
+}
+
+// Without usage_complete a 0 may stand for an unknown count; with it, even
+// false, a 0 is a reported 0.
+func TestRestoreRunLegacyZerosStayUnknown(t *testing.T) {
+	for name, c := range map[string]struct {
+		fields  string
+		in, out *int
+		cost    *float64
+	}{
+		"legacy":                {`"input_tokens":0,"output_tokens":5,"cost_usd":0`, nil, llm.Count(5), nil},
+		"legacy usage_reported": {`"usage_reported":true,"input_tokens":5,"output_tokens":0,"cost_usd":0`, llm.Count(5), nil, new(float64)},
+		"explicit false":        {`"usage_reported":true,"usage_complete":false,"input_tokens":0`, llm.Count(0), nil, nil},
+		"explicit true":         {`"usage_reported":true,"usage_complete":true,"input_tokens":0,"output_tokens":5`, llm.Count(0), llm.Count(5), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			j := newJournal(t)
+			put(t, j, "model_call", "run1/a/call-1", `{"run_id":"run1","call":1,`+c.fields+`}`)
+			got := restored(t, j, nil).ledgers["run1"].models.Call(1)
+			if !reflect.DeepEqual(got.Usage.InputTokens, c.in) || !reflect.DeepEqual(got.Usage.OutputTokens, c.out) || !reflect.DeepEqual(got.CostUSD, c.cost) {
+				t.Fatalf("call = %+v", got)
+			}
+		})
+	}
+}
+
+func TestRestoreRunBilling(t *testing.T) {
+	for field, want := range map[string]accounting.Billing{
+		``:                     accounting.Metered,
+		`,"billing":"plan"`:    accounting.Plan,
+		`,"billing":""`:        accounting.Unconfirmed,
+		`,"billing":null`:      accounting.Unconfirmed,
+		`,"billing":"unknown"`: accounting.Unconfirmed,
+	} {
+		j := newJournal(t)
+		put(t, j, "model_call", "run1/a/call-1", `{"run_id":"run1","call":1`+field+`}`)
+		if got := restored(t, j, nil).ledgers["run1"].models.Call(1).Billing; got != want {
+			t.Errorf("billing %q = %v, want %v", field, got, want)
 		}
 	}
 }
