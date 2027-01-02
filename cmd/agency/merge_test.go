@@ -278,6 +278,37 @@ func TestDevelopMergeRefuses(t *testing.T) {
 	}
 }
 
+// A refusal after the pull request was marked ready sent no merge request, so
+// the same digest merges once what refused it has passed.
+func TestDevelopMergeRefusedAfterReady(t *testing.T) {
+	p := newMergeRig(t)
+	_, digest := p.mergeDigest()
+	p.reply("checks.ready", `{"total_count":1,"check_runs":[{"name":"lint","status":"completed","conclusion":"failure"}]}`)
+	out, err := p.merge("--approve", digest)
+	if err == nil || out != "" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{"pull request " + pullURL + " is not merged, though it may now be marked ready: ", `check "lint" did not pass`,
+		". No merge request was sent: you can run the same command again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error lacks %q: %v", want, err)
+		}
+	}
+	if len(p.calls("ready")) != 1 || len(p.calls("put")) != 0 {
+		t.Fatalf("ready: %q, put: %q", p.calls("ready"), p.calls("put"))
+	}
+	p.stillThere()
+
+	p.reply("checks", noChecks)
+	if out, err := p.merge("--approve", digest); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if len(p.calls("ready")) != 1 || len(p.calls("put")) != 1 {
+		t.Errorf("ready: %q, put: %q", p.calls("ready"), p.calls("put"))
+	}
+	p.cleanedUp()
+}
+
 func TestDevelopMergeJournalInWorktree(t *testing.T) {
 	p := newMergeRig(t)
 	p.write(filepath.Join(p.checkout, ".git", "info", "exclude"), "journal/\n")

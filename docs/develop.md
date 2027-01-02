@@ -929,6 +929,10 @@ changed, it:
 6. removes the run's worktrees and branches, as [`cleanup`](#clean-up) does,
    ignored files included, unless the preview said that it removes nothing.
 
+A GitHub read that gets no answer within 10 seconds is tried once more; a write
+never is. After a refusal that says no merge request was sent, you can run the
+same command again.
+
 The checkout is reported as updated only if its branch is seen to have moved
 forward to what was merged, or past it along GitHub's branch. A pull that
 succeeds and has nothing to move, because the branch is up to date or ahead, is

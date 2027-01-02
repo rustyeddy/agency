@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/rustyeddy/agency/internal/proc"
 )
 
 // IssueComment is one as GitHub has it.
@@ -139,13 +141,41 @@ func (r *Repo) ReadRemote(ctx context.Context, name, branch, sha string) (OnRemo
 	return found, err
 }
 
-// ReadGitHub reads path of GitHub's API into v.
+// githubReadTimeout is the limit of each try of ReadGitHub. Tests shorten it.
+var githubReadTimeout = 10 * time.Second
+
+// ReadGitHub reads path of GitHub's API into v. Each try has its own limit,
+// within that of ctx, and a read that reached it is tried once more. Any other
+// failure is final. A retry is safe only because this reads: a write that got no
+// answer may have taken effect, and is never retried.
 func (r *Repo) ReadGitHub(ctx context.Context, path string, v any) error {
-	out, err := r.GitHub(ctx, "api", "--hostname", "github.com", path)
-	if err == nil {
-		err = json.Unmarshal([]byte(out), v)
+	const tries = 2
+	var out string
+	var err error
+	for try := 1; ; try++ {
+		tctx, cancel := context.WithTimeout(ctx, githubReadTimeout)
+		// A child of a killed gh can hold its output open.
+		var killed bool
+		out, killed, err = r.gh(tctx, proc.WaitDelay, "api", "--hostname", "github.com", path)
+		// The limit may also pass while the output of a gh that failed by itself
+		// is still waited for; that failure is its own. Read before cancel.
+		timedOut := killed && errors.Is(tctx.Err(), context.DeadlineExceeded)
+		cancel()
+		if err == nil {
+			break
+		}
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return fmt.Errorf("read %s from GitHub: the time limit of the whole operation was reached: %w", path, ctx.Err())
+		case ctx.Err() != nil:
+			return fmt.Errorf("read %s from GitHub: %w", path, ctx.Err())
+		case !timedOut:
+			return fmt.Errorf("read %s from GitHub: %w", path, err)
+		case try == tries:
+			return fmt.Errorf("read %s from GitHub: no answer within %s, tried twice", path, githubReadTimeout)
+		}
 	}
-	if err != nil {
+	if err := json.Unmarshal([]byte(out), v); err != nil {
 		return fmt.Errorf("read %s from GitHub: %w", path, err)
 	}
 	return nil
@@ -387,20 +417,10 @@ func (r *Repo) passedStatuses(ctx context.Context, commit string) (int, error) {
 // has them now. The checkout's origin/<branch> must be that commit; if it is not
 // and GitHub's tip is known, the error is an *OriginError.
 func (r *Repo) DefaultTip(ctx context.Context, name string) (branch, commit string, err error) {
-	read := func(path string, v any) error {
-		out, err := r.GitHub(ctx, "api", "--hostname", "github.com", path)
-		if err == nil {
-			err = json.Unmarshal([]byte(out), v)
-		}
-		if err != nil {
-			return fmt.Errorf("read %s from GitHub: %w", path, err)
-		}
-		return nil
-	}
 	var meta struct {
 		DefaultBranch string `json:"default_branch"`
 	}
-	if err := read("repos/"+name, &meta); err != nil {
+	if err := r.ReadGitHub(ctx, "repos/"+name, &meta); err != nil {
 		return "", "", err
 	}
 	branch = meta.DefaultBranch
@@ -419,7 +439,7 @@ func (r *Repo) DefaultTip(ctx context.Context, name string) (branch, commit stri
 			SHA string `json:"sha"`
 		} `json:"object"`
 	}
-	err = read("repos/"+name+"/git/ref/heads/"+branch, &ref)
+	err = r.ReadGitHub(ctx, "repos/"+name+"/git/ref/heads/"+branch, &ref)
 	if err == nil && (ref.Ref != "refs/heads/"+branch || !sha1Hex.MatchString(ref.Object.SHA)) {
 		err = fmt.Errorf("GitHub did not confirm the tip of %s", branch)
 	}

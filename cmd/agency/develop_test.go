@@ -52,7 +52,8 @@ func newDevRig(t *testing.T) *devRig {
 	// for the branches; "ref.next" replaces "ref" after one read; a POST records
 	// its arguments in "post.N" and makes the pull request "made". "pr ready" and
 	// the merge PUT record theirs in "ready.N" and "put.N"; the merge makes a
-	// merge commit in "bare" and marks "pull" merged.
+	// merge commit in "bare" and marks "pull" merged. "pr ready" also replaces
+	// "checks" by "checks.ready", if that is there.
 	script := `#!/bin/sh
 cd '` + r.gh + `' || exit 1
 record() {
@@ -65,6 +66,7 @@ change() { sed "$1" pull > pull.new && mv pull.new pull; }
 if [ "$1 $2" = "pr ready" ]; then
 	record ready "$@"
 	change 's/"draft":true/"draft":false/'
+	[ -f checks.ready ] && mv checks.ready checks
 	exit 0
 fi
 case "$4" in
