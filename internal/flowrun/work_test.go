@@ -728,8 +728,8 @@ func TestWorkInACycle(t *testing.T) {
 	}
 }
 
-// The command's refusal is the "worker" case of TestCatalogRunRefusals in
-// cmd/agency.
+// Run, which is not hosted, refuses. The command itself is tested by
+// TestCatalogRunRefusesAWorkerStep in cmd/agency.
 func TestWorkIsRefusedByRun(t *testing.T) {
 	m := newModels(t, "")
 	o := options(t, load(t, spec{states: workStates("")}), m)
