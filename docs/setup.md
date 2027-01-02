@@ -64,7 +64,9 @@ podman run --rm --network=none --userns=keep-id -v "$PWD:/src" -w /src \
   docker.io/library/golang:1.25.1-bookworm make check
 ```
 
-- **A program is missing.** Build an image that has it and name it as `container`:
+- **A program is missing.** For a Go repository, the
+  [Go checks image](go-checks-image.md) has `rsync`, `zstd`, `golangci-lint` and
+  more. Otherwise build an image that has it and name it as `container`:
 
   ```sh
   podman build -t localhost/example-checks - <<'EOF'
