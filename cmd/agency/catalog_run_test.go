@@ -167,6 +167,21 @@ func TestCatalogRunJSONAndInputFile(t *testing.T) {
 	}
 }
 
+func TestCatalogRunLargeInputFile(t *testing.T) {
+	r := newRunRig(t, writeThenDone, plainAnswer)
+	input := filepath.Join(t.TempDir(), "in")
+	text := strings.Repeat("a", 1<<20+1)
+	writeFile(t, input, text)
+	stdout, stderr, err := r.run("--input-file", input)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, stderr)
+	}
+	wantAll(t, stdout, "Status: finished\n", "Content: THE DOCUMENT\n")
+	if !strings.Contains(r.sent(1), "Workflow input:\n"+text+"\n") {
+		t.Error("the agent was not sent the input")
+	}
+}
+
 func TestCatalogRunFailurePrintsTheResult(t *testing.T) {
 	r := newRunRig(t, writeThenDone, "no answer at all")
 	stdout, stderr, err := r.run()

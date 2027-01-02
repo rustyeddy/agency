@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -73,6 +74,9 @@ type runRecord struct {
 	// Of revision 1 only: what a resumed run needs besides the fields above.
 	Bundle *savedBundle    `json:"bundle,omitempty"`
 	Input  json.RawMessage `json:"input,omitempty"`
+	// InputStored says that Input is a reference. A run saved before content
+	// was stored has its input inline, and it may look like one.
+	InputStored bool `json:"input_stored,omitempty"`
 }
 
 // savedBundle is a catalog.Bundle as a run record keeps it.
@@ -209,11 +213,15 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 		}
 		rec.Kind, rec.Role, rec.Skills = kindAgent, a.Role, &refs
 		carryOut = func() error {
+			input, outputs, err := r.values(req)
+			if err != nil {
+				return err
+			}
 			answer, err := r.runtime.Answer(ctx, model.AgentStep{
 				RunID: runID, Step: req.Step, State: req.State,
 				Agent:        workflow.Agent{ID: req.Name, Role: a.Role, Skills: a.Skills, Tools: a.Tools},
 				Instructions: a.Instructions, Skills: skills,
-				Outcomes: req.Outcomes, Input: req.Input, Outputs: req.Outputs,
+				Outcomes: req.Outcomes, Input: input, Outputs: outputs,
 			}, r.callTool)
 			if err != nil {
 				return err
@@ -225,8 +233,12 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 	case flow.ActionApproval:
 		rec.Kind = kindApproval
 		carryOut = func() error {
+			input, outputs, err := r.values(req)
+			if err != nil {
+				return err
+			}
 			d, err := r.o.Approve(ctx, Approval{Name: req.Name, State: req.State, Step: req.Step,
-				Outcomes: slices.Clone(req.Outcomes), Input: req.Input, Outputs: req.Outputs})
+				Outcomes: slices.Clone(req.Outcomes), Input: input, Outputs: outputs})
 			if err != nil {
 				return err
 			}
@@ -248,6 +260,13 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 	err := carryOut()
 	if err == nil {
 		err = ctx.Err()
+	}
+	// From here on the output is what the record and the machine keep: a
+	// reference if it is large.
+	if err == nil {
+		if rec.Output, err = r.content.Put(rec.Output); err != nil {
+			err = fmt.Errorf("the output of state %q: %w", req.State, err)
+		}
 	}
 	// A record of the step's calls that was not written fails it, even if
 	// the step itself went on.
@@ -279,6 +298,28 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 		return "", nil, err
 	}
 	return rec.Outcome, rec.Output, nil
+}
+
+// values are the input and outputs of a request, with what is stored read. They
+// are for an agent or the operator only: no record or state holds them.
+func (r *runner) values(req flow.Request) (json.RawMessage, map[string]json.RawMessage, error) {
+	input := req.Input
+	if r.inputStored {
+		var err error
+		if input, err = r.content.Get(input); err != nil {
+			return nil, nil, fmt.Errorf("the input: %w", err)
+		}
+	}
+	// An output is always an object of an agent's or approval's own members, so
+	// an inline one of an older run cannot look like a reference.
+	outputs := maps.Clone(req.Outputs)
+	for _, state := range slices.Sorted(maps.Keys(outputs)) {
+		var err error
+		if outputs[state], err = r.content.Get(outputs[state]); err != nil {
+			return nil, nil, fmt.Errorf("the output of state %q: %w", state, err)
+		}
+	}
+	return input, outputs, nil
 }
 
 // appendStep writes a step's record: the first revision of its ID, or the next

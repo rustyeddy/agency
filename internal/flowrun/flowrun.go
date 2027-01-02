@@ -21,6 +21,7 @@ import (
 	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/engine/flow"
 	"github.com/rustyeddy/agency/internal/catalog"
+	"github.com/rustyeddy/agency/internal/content"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/model"
 	"github.com/rustyeddy/agency/internal/repo"
@@ -73,6 +74,8 @@ const (
 	// stateVersion names the form of that state.
 	stateVersion = "catalog-run/1"
 	startEventID = "start"
+	// contentDir holds the large values of all runs, below the journal directory.
+	contentDir = "content"
 )
 
 // Result is what a run came to.
@@ -105,11 +108,17 @@ func Run(ctx context.Context, o Options) (Result, error) {
 		return Result{}, err
 	}
 
+	// A large input is stored before the first record, which refers to it.
+	if r.o.Input, err = r.content.Put(r.o.Input); err != nil {
+		return Result{}, fmt.Errorf("the input: %w", err)
+	}
+	// Put returns nothing that looks like a reference but its own.
+	r.inputStored = content.IsReference(r.o.Input)
 	sw := workflow.StartStopwatch(nil)
 	id := rand.Text()
 	rec := r.runRecord(id, sw)
 	first := rec
-	first.Bundle, first.Input = saveBundle(r.bundle), r.o.Input
+	first.Bundle, first.Input, first.InputStored = saveBundle(r.bundle), r.o.Input, r.inputStored
 	if err := r.append("run", id, 1, sw.Started, first); err != nil {
 		return Result{}, err // The run did not begin.
 	}
@@ -143,7 +152,10 @@ type runner struct {
 	runtime *model.Runtime
 	tools   map[string]workflow.ToolFunc
 	journal *watched
-	session *repo.Session // Nil without a repository.
+	content content.Store
+	// inputStored says that the run's input is a reference.
+	inputStored bool
+	session     *repo.Session // Nil without a repository.
 	// cause is the error of an adapter, which the durable runner wraps in its
 	// own texts.
 	cause error
@@ -189,7 +201,7 @@ func (w *watched) err() error {
 // on error.
 func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Options) (_ *runner, cleanup func(), err error) {
 	cleanup = func() {}
-	r := &runner{o: o, bundle: bundle}
+	r := &runner{o: o, bundle: bundle, content: content.New(filepath.Join(o.Journal, contentDir))}
 	states := r.bundle.Workflow.States
 	approval := false
 	for _, name := range slices.Sorted(maps.Keys(states)) {
@@ -209,6 +221,8 @@ func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Opt
 		return nil, cleanup, errors.New("a journal directory is required")
 	case len(o.Input) > 0 && !json.Valid(o.Input):
 		return nil, cleanup, errors.New("the input is not valid JSON")
+	case content.Check(o.Input) != nil:
+		return nil, cleanup, fmt.Errorf("the input: %w", content.Check(o.Input))
 	}
 	if r.def, err = r.bundle.Workflow.Compile(); err != nil {
 		return nil, cleanup, err
@@ -310,9 +324,10 @@ func (r *runner) carryOn(ctx context.Context, s session) (Result, error) {
 	r.progress(RunStarted{RunID: res.RunID, Limits: r.runtime.Limits()})
 
 	err := s.openErr
+	var unread error // Of an output of the result.
 	if err == nil {
 		err = r.drive(ctx, res.RunID, s.instance)
-		r.read(&res, s.instance.Status())
+		unread = r.read(&res, s.instance.Status())
 	}
 	switch {
 	case err == nil:
@@ -320,6 +335,10 @@ func (r *runner) carryOn(ctx context.Context, s session) (Result, error) {
 	case r.journal.err() == nil && (ctx.Err() != nil || errors.Is(err, ErrNotAnswered)):
 		res.Status, res.Error = statusCanceled, err.Error()
 	default:
+		res.Status, res.Error = statusFailed, err.Error()
+	}
+	if unread != nil {
+		err = errors.Join(err, unread)
 		res.Status, res.Error = statusFailed, err.Error()
 	}
 	var elapsed *int64
@@ -370,12 +389,21 @@ func (r *runner) drive(ctx context.Context, runID string, inst *durable.Runner[f
 
 func (r *runner) ended(state engine.State) bool { return r.bundle.Workflow.States[string(state)].End }
 
-// read fills the result from the run's saved state.
-func (r *runner) read(res *Result, s durable.Status[flow.Data]) {
+// read fills the result from the run's saved state. An output that cannot be
+// read is left out, and is an error.
+func (r *runner) read(res *Result, s durable.Status[flow.Data]) error {
 	if s.State != flow.StateNew {
 		res.FinalState = string(s.State)
 	}
-	maps.Copy(res.Outputs, s.Data.Outputs)
+	var unread []error
+	for _, state := range slices.Sorted(maps.Keys(s.Data.Outputs)) {
+		v, err := r.content.Get(s.Data.Outputs[state])
+		if err != nil {
+			unread = append(unread, fmt.Errorf("the output of state %q: %w", state, err))
+			continue
+		}
+		res.Outputs[state] = v
+	}
 	res.Steps = s.Data.Step
 	// Neither the entry to an end state nor an action that was not started is
 	// a step that began.
@@ -383,11 +411,16 @@ func (r *runner) read(res *Result, s durable.Status[flow.Data]) {
 	if res.Steps > 0 && (r.ended(s.State) || unstarted) {
 		res.Steps--
 	}
+	return errors.Join(unread...)
 }
 
 func (r *runner) runRecord(id string, sw workflow.Stopwatch) runRecord {
+	text := ""
+	if !r.inputStored {
+		text = objective(r.o.Input)
+	}
 	rec := runRecord{
-		Run: workflow.Run{ID: id, Workflow: r.o.Workflow, Objective: objective(r.o.Input), Mode: "catalog",
+		Run: workflow.Run{ID: id, Workflow: r.o.Workflow, Objective: text, Mode: "catalog",
 			Status: statusRunning, StartedAt: sw.Started, Results: []workflow.Result{}},
 		Version: r.bundle.Workflow.Version,
 	}
