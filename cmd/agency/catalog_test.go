@@ -358,6 +358,38 @@ func TestCatalogErrors(t *testing.T) {
 	}
 }
 
+func TestCatalogShowAttempts(t *testing.T) {
+	for name, attempts := range map[string]string{"with": `, "attempts": 3`, "without": ""} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBundle(t, root, "one", "Write.", "Do it.")
+			writeFile(t, filepath.Join(root, "one", "workflow.json"), `{
+				"workflow": {"id": "one", "version": "1", "initial": "work", "states": {
+					"work": {"do": {"agent": "writer"}, "on": {"ok": "check"}},
+					"check": {"do": {"worker": "check-links"`+attempts+`}, "on": {"ok": "done"}},
+					"done": {"end": true}
+				}},
+				"agents": {"writer": {"role": "Writer", "instructions": "Write.", "skills": ["s"]}}
+			}`)
+			file := writeCatalog(t, root, testLLM, "one")
+			text := catalogOutput(t, file, "workflow", "show", "one")
+			var w catalog.WorkflowInfo
+			out := catalogJSON(t, &w, file, "workflow", "show", "one")
+			if attempts == "" {
+				wantAll(t, text, "  check: worker check-links\n    ok -> done\n")
+				if strings.Contains(text, "attempts") || strings.Contains(out, "attempts") {
+					t.Errorf("attempts shown:\n%s%s", text, out)
+				}
+				return
+			}
+			wantAll(t, text, "  check: worker check-links\n    ok -> done\n    attempts: 3\n")
+			if w.States["check"].Do.Attempts != 3 {
+				t.Errorf("workflow = %s", out)
+			}
+		})
+	}
+}
+
 func TestCatalogEscapesBundleText(t *testing.T) {
 	root := t.TempDir()
 	writeBundle(t, root, "one", "First.\nSecond \x1b[31m.", "Do it.")

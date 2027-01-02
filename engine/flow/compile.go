@@ -48,6 +48,24 @@ type Report struct {
 	Output json.RawMessage `json:"output,omitempty"`
 }
 
+// Attempts returns how often the worker step that requested the action may be
+// claimed in all, or 0 if the definition does not say. It is made for the
+// Attempts of a durable.Config.
+func (d Definition) Attempts(a engine.ScheduledAction) int {
+	if a.Action.Type != ActionWorker {
+		return 0
+	}
+	var req Request
+	if err := json.Unmarshal(a.Action.Data, &req); err != nil {
+		return 0
+	}
+	s, ok := d.States[req.State]
+	if !ok || s.Do == nil {
+		return 0
+	}
+	return s.Do.Attempts
+}
+
 // step is what compiled callbacks need of a state. It shares no memory with the
 // definition it was made from.
 type step struct {

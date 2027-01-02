@@ -72,6 +72,19 @@ action is lost, the runner is paused: `Step`, `Run` and `Claim` report it, and
 can still be renewed and completed. Unlike the other pauses, this one follows
 from the saved state, so it remains after a new `Open`.
 
+**Settling.** A person settles a lost action, saying who decided and why.
+`Offer` lets it be claimed once more: it removes the claim and makes the action
+waiting. The claims made still count, so if the next one expires too the action
+is lost again, unless the host now allows more. `Settle` finishes the action
+with an outcome the person gives, as `Complete` would; the same one submitted
+again has no effect. The decision and its effect are saved in one commit, and
+the decisions stay with the action. Both also work while an adapter runs or the
+runner is paused for another cause. Once no action is lost, `Step` goes on
+without a new `Open`, and the host calls `Run` again. The package does not check
+who decides, or whether the machine accepts the result event: the host must let
+only the operator settle an action, and must check the outcome, as an event that
+the machine ignores leaves the instance with nothing to do.
+
 ## Consequences
 
 An instance resumes from its last commit, and an uncertain external write is
@@ -89,11 +102,10 @@ Known limits:
 - Every claim and renewal stores a full snapshot.
 - A claim whose answer never reached the worker uses up an attempt.
 - Time passes for claims while the host is stopped or the computer sleeps.
-- A lost action cannot be settled yet.
 - Adapters must tolerate being called again after `NotDone`.
 - Supported only on the platforms with `flock`: Linux, macOS, FreeBSD, NetBSD,
   OpenBSD and DragonFly BSD.
 - One definition version per runner; there is no migration.
 
-A multi-instance dispatcher, a manual resolve or skip operation, automatic retry,
+A multi-instance dispatcher, a manual skip operation, automatic retry,
 compaction and other backends remain open.

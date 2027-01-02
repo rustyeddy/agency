@@ -55,6 +55,8 @@ func TestValidateAccepts(t *testing.T) {
 			d.ID = strings.Repeat("a", 63)
 			d.Version = strings.Repeat("~", 63)
 		},
+		"one attempt":      func(d *flow.Definition) { d.States["checking"].Do.Attempts = 1 },
+		"several attempts": func(d *flow.Definition) { d.States["checking"].Do.Attempts = 3 },
 		"cycle bounded only by an approval": func(d *flow.Definition) {
 			edit(d, "drafting", func(s *flow.State) { s.MaxVisits, s.Exhausted = 0, "" })
 			edit(d, "checking", func(s *flow.State) { s.On = map[string]string{"passed": "approval"} })
@@ -117,6 +119,10 @@ func TestValidateRefuses(t *testing.T) {
 		"empty do":            {state("checking", func(s *flow.State) { s.Do = &flow.Do{} }), []string{`state "checking"`, "exactly one"}},
 		"two in do":           {state("checking", func(s *flow.State) { s.Do = &flow.Do{Agent: "a", Worker: "b"} }), []string{`state "checking"`, "exactly one"}},
 		"no outcomes":         {state("checking", func(s *flow.State) { s.On = nil }), []string{`state "checking"`, "no outcomes"}},
+
+		"attempts of an agent":    {state("drafting", func(s *flow.State) { s.Do = &flow.Do{Agent: "writer", Attempts: 2} }), []string{`state "drafting"`, "attempts needs a worker"}},
+		"attempts of an approval": {state("approval", func(s *flow.State) { s.Do = &flow.Do{Approval: "release", Attempts: 2} }), []string{`state "approval"`, "attempts needs a worker"}},
+		"negative attempts":       {state("checking", func(s *flow.State) { s.Do = &flow.Do{Worker: "check-links", Attempts: -1} }), []string{`state "checking"`, "attempts is not positive"}},
 
 		"negative max_visits": {state("checking", func(s *flow.State) { s.MaxVisits = -1 }), []string{`state "checking"`, "negative"}},
 		"no exhausted":        {state("drafting", func(s *flow.State) { s.Exhausted = "" }), []string{`state "drafting"`, "needs exhausted"}},
@@ -237,6 +243,13 @@ func TestDecodeRefuses(t *testing.T) {
 		"null only in do":          {replace(`"agent": "writer"`, `"agent": null`), "not a valid name"},
 		"empty exhausted":          {replace(`"do": {"worker": "check-links"},`, `"do": {"worker": "check-links"}, "exhausted": "",`), "positive max_visits"},
 		"null exhausted":           {replace(`"do": {"worker": "check-links"},`, `"do": {"worker": "check-links"}, "exhausted": null,`), "positive max_visits"},
+
+		"attempts of an agent":    {replace(`"agent": "writer"`, `"agent": "writer", "attempts": 2`), "attempts needs a worker"},
+		"attempts of an approval": {replace(`"approval": "release"`, `"approval": "release", "attempts": 2`), "attempts needs a worker"},
+		"null attempts of agent":  {replace(`"agent": "writer"`, `"agent": "writer", "attempts": null`), "attempts needs a worker"},
+		"zero attempts":           {replace(`"worker": "check-links"`, `"worker": "check-links", "attempts": 0`), "attempts is not positive"},
+		"null attempts":           {replace(`"worker": "check-links"`, `"worker": "check-links", "attempts": null`), "attempts is not positive"},
+		"negative attempts":       {replace(`"worker": "check-links"`, `"worker": "check-links", "attempts": -1`), "attempts is not positive"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := flow.Decode(test.r)
