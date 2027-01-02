@@ -174,8 +174,8 @@ func (p *progressPrinter) run() {
 			if p.abandoned.Load() {
 				continue
 			}
-			_, _ = fmt.Fprintf(p.w, "round %d: %s still running (%s)\n",
-				open.Round, stageName(open.Stage, open.Argv), elapsed(time.Since(began)))
+			_, _ = fmt.Fprintf(p.w, "%s: %s still running (%s)\n",
+				roundName(open.Round), stageName(open.Stage, open.Argv), elapsed(time.Since(began)))
 		}
 	}
 }
@@ -189,6 +189,14 @@ func stageName(stage develop.Stage, argv []string) string {
 	return string(stage)
 }
 
+// roundName starts the lines of a round; round 0 is that of a recheck.
+func roundName(round int) string {
+	if round == 0 {
+		return "recheck"
+	}
+	return fmt.Sprintf("round %d", round)
+}
+
 // progressLine is the line of an event, or empty if it has none.
 func progressLine(event develop.Event) string {
 	switch e := event.(type) {
@@ -200,7 +208,7 @@ func progressLine(event develop.Event) string {
 				note = " (" + e.Model + ", paid)"
 			}
 		}
-		return fmt.Sprintf("round %d: %s running%s\n", e.Round, stageName(e.Stage, e.Argv), note)
+		return fmt.Sprintf("%s: %s running%s\n", roundName(e.Round), stageName(e.Stage, e.Argv), note)
 	case develop.StageEnded:
 		result := "failed"
 		switch {
@@ -209,7 +217,7 @@ func progressLine(event develop.Event) string {
 		case !e.Failed:
 			return ""
 		}
-		return fmt.Sprintf("round %d: %s %s (%s)\n", e.Round, stageName(e.Stage, e.Argv), result, elapsed(e.Elapsed))
+		return fmt.Sprintf("%s: %s %s (%s)\n", roundName(e.Round), stageName(e.Stage, e.Argv), result, elapsed(e.Elapsed))
 	case develop.Committed:
 		return fmt.Sprintf("round %d: committed %.7s\n", e.Round, e.Commit)
 	case develop.Reviewed:

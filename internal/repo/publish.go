@@ -101,6 +101,35 @@ func (r *Repo) Commits(ctx context.Context, base, head string) ([]Commit, error)
 	return commits, nil
 }
 
+// Since returns the commits of the first parents from tip back to base, base not
+// included, newest first. It fails unless tip descends from base.
+func (r *Repo) Since(ctx context.Context, base, tip string) ([]Commit, error) {
+	if err := checkSHAs(base, tip); err != nil {
+		return nil, err
+	}
+	// Without grafts, which can change what git traverses.
+	env := append(gitEnv(), "GIT_GRAFT_FILE=/dev/null")
+	if _, err := run(ctx, r.Root, "git", env, "merge-base", "--is-ancestor", base, tip); err != nil {
+		return nil, fmt.Errorf("%s does not descend from %s: %w", tip, base, err)
+	}
+	out, err := run(ctx, r.Root, "git", env, "log", "--first-parent", "-z", "--no-show-signature", "--format=%H%x00%s", base+".."+tip, "--")
+	if err != nil {
+		return nil, fmt.Errorf("list the commits: %w", err)
+	}
+	if out == "" {
+		return nil, nil
+	}
+	f := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	if len(f)%2 != 0 {
+		return nil, errors.New("list the commits: unexpected output from git")
+	}
+	var commits []Commit
+	for i := 0; i < len(f); i += 2 {
+		commits = append(commits, Commit{SHA: f[i], Subject: f[i+1]})
+	}
+	return commits, nil
+}
+
 // parents returns the parents named in the header of the commit object sha.
 func (r *Repo) parents(ctx context.Context, sha string) ([]string, error) {
 	out, err := r.gitRaw(ctx, "cat-file", "commit", sha)

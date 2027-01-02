@@ -81,14 +81,7 @@ func (h topicHost) Preflight(ctx context.Context, r sdlc.TopicRequest) error {
 	if err := h.local.BranchIs(ctx, r.Branch, r.Commit); err != nil {
 		return err
 	}
-	now, err := baseStill(ctx, h.local, h.name, r.Base)
-	if err != nil {
-		return err
-	}
-	if now != r.BaseBranch {
-		return fmt.Errorf("the default branch is now %q, not %q: look at the preview again", now, r.BaseBranch)
-	}
-	return nil
+	return sameDefault(ctx, h.local, h.name, r.BaseBranch)
 }
 
 func (h topicHost) Push(ctx context.Context, r sdlc.TopicRequest) error {

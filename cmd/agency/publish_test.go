@@ -161,15 +161,10 @@ func TestDevelopPublishRefuses(t *testing.T) {
 		change func(r *devRig, run devReport)
 		want   string
 	}{
-		"moved default branch":              {func(r *devRig, _ devReport) { r.commit("other.txt", "x") }, "developed again"},
-		"moved default branch, not fetched": {func(r *devRig, _ devReport) { r.remote(strings.Repeat("a", 40)) }, "developed again"},
 		"renamed default branch, not fetched": {func(r *devRig, _ devReport) {
 			r.write(filepath.Join(r.gh, "repo"), `{"default_branch":"trunk"}`)
 			r.write(filepath.Join(r.gh, "ref"), `{"ref":"refs/heads/trunk","object":{"sha":"`+strings.Repeat("a", 40)+`"}}`)
-		}, "developed again"},
-		"stale origin, GitHub at the base": {func(r *devRig, run devReport) {
-			r.git("update-ref", "refs/remotes/origin/main", run.Plan.Base+"~1")
-		}, "git fetch origin"},
+		}, `but the base is "trunk"`},
 		"malformed tip from GitHub": {func(r *devRig, _ devReport) { r.remote(strings.Repeat("g", 40)) }, "GitHub did not confirm the tip of main"},
 		"short tip from GitHub":     {func(r *devRig, _ devReport) { r.remote("abc123") }, "GitHub did not confirm the tip of main"},
 		"moved local branch": {func(r *devRig, run devReport) {
@@ -186,6 +181,39 @@ func TestDevelopPublishRefuses(t *testing.T) {
 			out, err := runCLI(t, "develop", "publish", run.RunID)
 			if err == nil || !strings.Contains(err.Error(), c.want) || out != "" {
 				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
+// A draft pull request merges nothing, so a moved default branch does not stop
+// its preview, which says that a recheck is needed.
+func TestDevelopPublishPreviewOnAMovedBase(t *testing.T) {
+	gone := strings.Repeat("a", 40)
+	for name, c := range map[string]struct {
+		change func(r *devRig, run devReport) (tip string) // Empty: not moved.
+	}{
+		"moved default branch": {func(r *devRig, _ devReport) string { return r.commit("other.txt", "x") }},
+		"moved default branch, not fetched": {func(r *devRig, _ devReport) string {
+			r.remote(gone)
+			return gone
+		}},
+		"stale origin, GitHub at the base": {func(r *devRig, run devReport) string {
+			r.git("update-ref", "refs/remotes/origin/main", run.Plan.Base+"~1")
+			return ""
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newDevRig(t)
+			run := approvedRun(r)
+			tip := c.change(r, run)
+			out, err := runCLI(t, "develop", "publish", run.RunID)
+			if err != nil || !strings.Contains(out, `Base:       "main" at `+run.Plan.Base) {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			moved := `"main" is now at ` + tip + "; `agency develop recheck " + run.RunID + "` is needed before the merge"
+			if got := strings.Contains(out, "is needed before the merge"); got != (tip != "") || tip != "" && !strings.Contains(out, moved) {
+				t.Errorf("tip %q:\n%s", tip, out)
 			}
 		})
 	}

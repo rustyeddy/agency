@@ -705,7 +705,7 @@ that digest, nothing is written: look at the preview again. Then it:
    deleted, and the default branch is never touched. It goes on only once GitHub
    shows the branch at that commit (see [the branch
    checkpoint](#the-branch-checkpoint));
-2. reads the default branch again, looks for a pull request of the branch, and
+2. reads the default branch's name again, looks for a pull request of the branch, and
    only if there is none opens one **draft** pull request against the default
    branch, with the title and body of the preview;
 3. reads the pull request back and prints what it did.
@@ -743,7 +743,7 @@ request, is reused and **not recorded**: it may only look like the original.
 **If it stops halfway**, GitHub may have the branch, and perhaps a pull request.
 Nothing is removed. Run the same command again: it goes on from what is there
 (but see below about a push that could not be verified). If the default branch
-has moved or the issue was closed meanwhile it is refused, and what is left on
+was renamed or the issue was closed meanwhile it is refused, and what is left on
 GitHub is yours to remove.
 
 - If GitHub's reply to the request was saved, the next run reads that pull
@@ -770,8 +770,8 @@ branch and commit, and the branch and commit to push. A later publish of the run
 with any of these different is refused. The preview writes no record, and you
 approve with the same `--approve DIGEST` as before.
 
-Just before pushing, GitHub's branch, your local branch and the default branch
-are read again. A branch already at the commit needs no push, and the output
+Just before pushing, GitHub's branch, your local branch and the default branch's
+name are read again. A branch already at the commit needs no push, and the output
 says `was already there`. Anything else that does not fit is refused with
 nothing written, and you may try again. The push is made once, and GitHub is
 then read, whatever git answered.
@@ -795,8 +795,8 @@ then read, whatever git answered.
 The pull request has a checkpoint of its own there, saved before anything is
 sent. It holds the same as the branch's and the title, body and issue number,
 and a later publish with any of them different is refused. Just before the
-request to open the pull request, the branch and the default branch are read
-once more; a default branch that moved since the push refuses it, with nothing
+request to open the pull request, the branch and the default branch's name are
+read once more; a default branch renamed since the push refuses it, with nothing
 sent. A publication begun by an earlier version has no such checkpoint, and
 first looks for an existing pull request as any other does.
 
@@ -821,7 +821,9 @@ The body holds no text from the issue, the plan or a model, apart from the
 models' names; commit subjects and paths are shown to you only. The body says
 which checks passed and where they ran, that a model reviewed the commit, which
 models wrote and reviewed the change, that the commits were scanned, and that no
-person has reviewed it. It shows each check command as the base commit has it,
+person has reviewed it. Under "Not checked" it always says: "The checks and the
+review were of this commit on the base above, not of what was merged into the
+default branch since." It shows each check command as the base commit has it,
 including any path in it: GitHub already has those files. The body holds no other
 file names.
 
@@ -866,8 +868,8 @@ publish such a run by hand, or develop it again.
 It refuses:
 
 - a run that is not approved, or whose issue is no longer open;
-- a default branch that has moved from the run's base: the change was checked
-  and reviewed on an older base, so develop it again on the new one;
+- a default branch that has another name than when `.agency.json` at the base
+  was written;
 - a last round that did not pass exactly the checks the base names, or lacks an
   approving review of the commit, or an [operator
   override](#override-a-blocked-review) of that review;
@@ -879,10 +881,60 @@ It refuses:
 
 After your yes, or with `--approve`, it also refuses, before writing anything,
 another digest, a pull request that cannot be reused (see above) or one whose
-branch is gone, and a default branch that moved while it was reading.
+branch is gone, and a default branch renamed while it was reading.
 
-The worktree need not exist. As for `start`, your `origin/<branch>` must be at
-GitHub's tip of the default branch.
+A default branch that has **moved** from the run's base is not refused, as a
+draft pull request merges nothing. The preview then names the new tip and says
+that [`recheck`](#when-the-default-branch-has-moved) is needed before the merge.
+
+The worktree need not exist, and your `origin/<branch>` need not be at GitHub's
+tip of the default branch.
+
+## When the default branch has moved
+
+```sh
+git fetch origin                   # in the checkout; agency never fetches
+agency develop recheck example 72
+agency develop merge example 72
+```
+
+An approved run was checked and reviewed on its base. Once something else is
+merged into the default branch, [`merge`](#merge) refuses it. `recheck` checks
+the approved commit together with the branch as it is now, so that the run need
+not be developed again. It is for an approved run, published or not, and takes
+the commit that `merge` would: that of the last published revision, or the run's
+own. An unfinished or unpublished revision is refused. The commit never changes,
+so its review, digest, pull request and cleanup stay as they are.
+
+It:
+
+1. reads GitHub's tip of the default branch, which you must have fetched, and
+   refuses if it is the run's base or does not descend from it;
+2. says so, and runs nothing, if this commit already has a recorded recheck with
+   this tip;
+3. merges the two locally, without touching a ref, and runs the checks that the
+   **tip** names on the result, in a worktree of its own that is removed again.
+   They run where the run's own did: in its image, or on the host if the
+   repository map still says `trust_host_checks`;
+4. if all pass, records it, and prints the new commits of the default branch (at
+   most 20, first parents) and the checks.
+
+**The two together are checked, not reviewed.** No model is called, nothing is
+pushed, and there is no `--approve`, as nothing leaves your computer.
+
+Conflicts are named by file. A failed check prints the ends of its output. A
+check also fails if it moves `HEAD`, or leaves a file changed or untracked. After
+a conflict or a failed check nothing is recorded: develop the issue again on the
+new base. Neither is sent back to the coder. A git configuration that names a
+merge driver (`merge.*.driver`) is refused: a driver is a command, and GitHub
+does not run it.
+
+`merge` then accepts the recorded recheck of exactly this commit, branch and tip,
+whose checks are those that the tip names. Its preview says when the two were
+checked, and its digest covers the tip: if the default branch moves again,
+neither the recheck nor the digest is of any more use, so fetch and recheck
+again. A moment remains between `merge`'s last read of the tip and GitHub's
+merge.
 
 ## Merge
 
@@ -901,8 +953,10 @@ one.
 **Both forms refuse, changing nothing, unless:**
 
 - the run is approved, and your checkout's only `origin` is its repository;
-- the default branch is still at the run's base, and your `origin/<branch>` is at
-  it too;
+- your `origin/<branch>` is at GitHub's tip of the default branch, and that tip
+  is the run's base or has a [recorded
+  recheck](#when-the-default-branch-has-moved) of the commit to merge, whose
+  checks passed and are those that the tip names;
 - no revision of the run is unfinished, or ready and not yet published;
 - GitHub has one open pull request for it, at the commit to merge, as
   [`publish`](#publish) would reuse it (see below);

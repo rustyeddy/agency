@@ -328,6 +328,30 @@ func TestDevelopPublishVerifiedTopicDeleted(t *testing.T) {
 	}
 }
 
+// The digest stays when the default branch moves: the base is the run's.
+func TestDevelopPublishApprovedOnAMovedBase(t *testing.T) {
+	for name, change := range map[string]func(p *publishRig){
+		"moved default branch": func(p *publishRig) { p.commit("other.txt", "x") },
+		"default branch moves after the reads": func(p *publishRig) {
+			p.write(filepath.Join(p.gh, "ref.next"), `{"ref":"refs/heads/main","object":{"sha":"`+strings.Repeat("a", 40)+`"}}`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPublishRig(t)
+			_, digest, body := p.preview()
+			const line = "The checks and the review were of this commit on the base above, not of what was merged into the default branch since.\n"
+			if !strings.Contains(body, line) {
+				t.Errorf("the body lacks the line:\n%s", body)
+			}
+			change(p)
+			out, err := p.publish(digest)
+			if err != nil || !strings.Contains(out, "(opened; a draft)") || len(p.posts()) != 1 {
+				t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+			}
+		})
+	}
+}
+
 func TestDevelopPublishApprovedRefuses(t *testing.T) {
 	// changed is a case where GitHub has the branch and a pull request that
 	// differs from a usable one.
@@ -343,14 +367,6 @@ func TestDevelopPublishApprovedRefuses(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(p *publishRig) (want string){
-		"moved default branch": func(p *publishRig) string {
-			p.commit("other.txt", "x")
-			return "developed again"
-		},
-		"default branch moves after the reads": func(p *publishRig) string {
-			p.write(filepath.Join(p.gh, "ref.next"), `{"ref":"refs/heads/main","object":{"sha":"`+strings.Repeat("a", 40)+`"}}`)
-			return "developed again"
-		},
 		"branch at another commit": func(p *publishRig) string {
 			p.git("push", "-q", p.bare, p.run.Plan.Base+":refs/heads/"+p.branch)
 			return "already has branch"
