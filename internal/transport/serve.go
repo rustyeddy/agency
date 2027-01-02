@@ -37,14 +37,18 @@ func ListenLoopback(address string) (net.Listener, error) {
 
 // ServeExecute serves the executing API until ctx is done or the server fails.
 // Requests under way when ctx is done are not canceled by it: a start is carried
-// out to its answer. It closes the listener.
-func ServeExecute(ctx context.Context, listener net.Listener, handler http.Handler, tokenPath string) error {
+// out to its answer. Only streams of events end then. It closes the listener.
+func ServeExecute(ctx context.Context, listener net.Listener, handler http.Handler, files TokenFiles) error {
 	// As text: a JSON handler would write the address as an object.
-	slog.Info("agency listening", "address", listener.Addr().String(), "mode", "execute", "token_file", tokenPath)
-	base := context.WithoutCancel(ctx)
+	slog.Info("agency listening", "address", listener.Addr().String(), "mode", "execute",
+		"token_file", files.Client, "operator_token_file", files.Operator)
+	stopping := make(chan struct{})
+	base := context.WithValue(context.WithoutCancel(ctx), stoppingKey{}, (<-chan struct{})(stopping))
 	// OPTIONS * is for the handler too, which checks every request.
-	err := serve(ctx, listener, &http.Server{Handler: handler, DisableGeneralOptionsHandler: true,
-		BaseContext: func(net.Listener) context.Context { return base }})
+	server := &http.Server{Handler: handler, DisableGeneralOptionsHandler: true,
+		BaseContext: func(net.Listener) context.Context { return base }}
+	server.RegisterOnShutdown(func() { close(stopping) })
+	err := serve(ctx, listener, server)
 	if err != nil && ctx.Err() != nil {
 		slog.Warn("the server did not stop cleanly", "error", err)
 		return nil

@@ -82,8 +82,8 @@ used, as `catalog PATH`. A long agent step says every minute that it is
 still running.
 
 A run is refused, with no run recorded, no result on standard output and no
-model called, for an unknown workflow, a workflow with a worker step (`agency
-catalog run` cannot run workers yet), an approval step without a terminal, a missing credential, CLI
+model called, for an unknown workflow, a workflow with a
+[worker step](#worker-steps) (`agency catalog run` cannot run workers), an approval step without a terminal, a missing credential, CLI
 or tool executable, and a repository or journal that cannot be used. Standard
 error may already show the `catalog PATH` line, followed by the error.
 
@@ -292,6 +292,34 @@ missing from the usage after a restart.
 
 **To raise the cap**, edit the file and open the host again; the file is not
 read again while it is open.
+
+### Worker steps
+
+A step `{"do": {"worker": "build"}}` is carried out outside `agency`, by a
+worker process in any language. Only hosted runs can do it:
+[`agency serve --execute`](architecture.md#worker-steps) offers the step, and
+`agency catalog run` refuses such a workflow. The step's outcomes are those of
+its `on`.
+
+**Carried out.** A worker takes an offered step with a claim, which gives it the
+input and the outputs so far. The claim holds for 5 minutes unless it asks for
+another time, of at most an hour, and the worker renews it while it works. It
+reports an outcome, and optionally a reason and an output, any JSON value. A run
+whose step waits for a worker has the status `waiting` for `worker`, and is
+`running` while the step is claimed.
+
+**Lost.** A claim that expires without a report uses up one attempt. With
+`"do": {"worker": "build", "attempts": 2}` the step is then offered again by
+itself; without `attempts` one is allowed. A claim whose answer never reached
+the worker expires in the same way, and counts. When no attempt is left the run
+is `lost`: nothing happens to it until the operator decides, as the worker may
+have done some or all of the work.
+
+**Settled.** With [`agency runs`](architecture.md#the-operators-commands) or the
+operator's token, the operator either offers the step again, which may repeat
+what the lost worker did, or settles it: gives the outcome and output, with a
+reason. Both are kept in the step's [record](journal.md), which is written once
+the step has succeeded.
 
 ### Registered workflows
 

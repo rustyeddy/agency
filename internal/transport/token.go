@@ -12,26 +12,68 @@ import (
 	"strings"
 )
 
-// tokenFile is the name of the token file in its directory.
-const tokenFile = "token"
+// The names of the token files in their directory.
+const (
+	tokenFile         = "token"
+	operatorTokenFile = "operator-token"
+)
 
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9]{26,}$`)
 
-// LoadToken returns the token kept in dir, which must be private to the user,
-// and the path of its file. Without a file it makes one with a new token. An
-// existing file that others could have read or written is refused.
-func LoadToken(dir string) (token, path string, err error) {
-	path = filepath.Join(dir, tokenFile)
+// Tokens are those of the executing API: that of clients and workers, and that
+// of the operator, which is good for every request.
+type Tokens struct{ Client, Operator string }
+
+// TokenFiles are the paths of the files of Tokens.
+type TokenFiles struct{ Client, Operator string }
+
+// LoadTokens returns the tokens kept in dir, which must be private to the user,
+// and the paths of their files. Without a file it makes one with a new token. An
+// existing file that others could have read or written is refused, and so are
+// two equal tokens.
+func LoadTokens(dir string) (Tokens, TokenFiles, error) {
+	files := TokenFiles{Client: filepath.Join(dir, tokenFile), Operator: filepath.Join(dir, operatorTokenFile)}
+	client, err := loadToken(files.Client)
+	if err != nil {
+		return Tokens{}, files, err
+	}
+	operator, err := loadToken(files.Operator)
+	if err != nil {
+		return Tokens{}, files, err
+	}
+	// Otherwise every client would be the operator.
+	if client == operator {
+		return Tokens{}, files, fmt.Errorf("token files %s and %s hold the same token: delete one, and a new one is made",
+			files.Client, files.Operator)
+	}
+	return Tokens{Client: client, Operator: operator}, files, nil
+}
+
+// ReadOperatorToken returns the operator's token kept in dir. It makes none.
+func ReadOperatorToken(dir string) (string, error) {
+	path := filepath.Join(dir, operatorTokenFile)
+	token, err := readToken(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("no operator token at %s: is `agency serve --execute` running? It makes one: %w", path, err)
+	}
+	if err != nil {
+		return "", fmt.Errorf("token file %s: %w: delete it, and `agency serve --execute` makes a new one", path, err)
+	}
+	return token, nil
+}
+
+// loadToken reads the token of path, which it makes if there is no file.
+func loadToken(path string) (string, error) {
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		if err := makeToken(path); err != nil {
-			return "", path, fmt.Errorf("token file %s: %w", path, err)
+			return "", fmt.Errorf("token file %s: %w", path, err)
 		}
 	}
-	token, err = readToken(path)
+	token, err := readToken(path)
 	if err != nil {
-		return "", path, fmt.Errorf("token file %s: %w: delete it, and a new one is made", path, err)
+		return "", fmt.Errorf("token file %s: %w: delete it, and a new one is made", path, err)
 	}
-	return token, path, nil
+	return token, nil
 }
 
 // makeToken writes a new token to path, unless there is a file by now.
