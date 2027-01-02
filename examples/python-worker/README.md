@@ -66,7 +66,10 @@ your own server on this computer.
   is not written again.
 - **A claim is not repeated.** Other requests that got no answer are made again.
   The secret of a claim is only in its answer, so a claim whose answer was lost
-  cannot be used or asked for again. It expires, and counts as an attempt.
+  cannot be used or asked for again. If the server took it, it expires and counts
+  as an attempt. If it never reached the server, no attempt was used and the same
+  one is still offered: the program then ends, and you run it again with
+  `--request-id`.
 - **`attempts`.** The step allows 2, so after one claim expired it is offered
   again by itself. After the second the run is `lost` and waits for the
   operator, and the program ends.

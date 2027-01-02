@@ -209,6 +209,15 @@ func (a adapter) completion(req flow.Request, outcome string, output json.RawMes
 	return c, nil
 }
 
+// StateResult is the result of a worker or approval step, as the outputs of a
+// run keep it by state. That of an agent step is a model.Answer, which has the
+// same members.
+type StateResult struct {
+	Outcome string          `json:"outcome"`
+	Reason  string          `json:"reason"`
+	Output  json.RawMessage `json:"output,omitempty"`
+}
+
 func completionOf(req flow.Request, outcome string, output json.RawMessage) (durable.Completion, error) {
 	data, err := json.Marshal(flow.Report{Step: req.Step, Output: output})
 	if err != nil {
@@ -276,10 +285,7 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 				return fmt.Errorf("approval %s: outcome %q is not one of %q", req.Name, d.Outcome, req.Outcomes)
 			}
 			rec.Outcome, rec.Reason = d.Outcome, &d.Reason
-			rec.Output, err = json.Marshal(struct {
-				Outcome string `json:"outcome"`
-				Reason  string `json:"reason"`
-			}{d.Outcome, d.Reason})
+			rec.Output, err = json.Marshal(StateResult{Outcome: d.Outcome, Reason: d.Reason})
 			return err
 		}
 	default:

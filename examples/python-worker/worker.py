@@ -112,23 +112,32 @@ def refusal(method, path, status, answer):
 def read_token(path):
     try:
         with open(path, "rb") as file:
-            token = file.read().strip()
+            token = file.read()
     except OSError as error:
         raise Failure("cannot read the token file %s: %s" % (path, error.strerror))
+    # The server ends the file with one newline. Nothing else is allowed.
+    if token.endswith(b"\n"):
+        token = token[:-1]
     if not re.fullmatch(rb"[A-Za-z0-9]+", token):
         raise Failure("the token file %s does not hold one token of letters and digits" % path)
     return token.decode("ascii")
 
 
-def conflict(status, answer):
+def tell(message, token):
+    """Tell on standard error of what the program carries on after."""
+    print(one_line(message, token), file=sys.stderr, flush=True)
+
+
+def conflict(status, answer, token):
     """Tell of a 409: the step is not, or no longer, ours."""
     if status == 409:
-        print("409: %s" % answer.get("error", ""), file=sys.stderr, flush=True)
+        tell("409: %s" % answer.get("error", ""), token)
     return status == 409
 
 
-def save(server, run_id, out):
-    """Claim the worker step of the run, if it is offered, and carry it out."""
+def save(server, run_id, out, unanswered):
+    """Claim the worker step of the run, if it is offered, and carry it out.
+    unanswered holds the step and attempt of each claim that got no answer."""
     offers = server.expect("GET", "/api/v1/offers?" + urlencode({"worker": "save"}))["offers"]
     offer = next((o for o in offers if o["run_id"] == run_id), None)
     if offer is None:
@@ -136,20 +145,29 @@ def save(server, run_id, out):
     step = "/api/v1/runs/%s/steps/%d/" % (quote(run_id, safe=""), offer["step"])
 
     # Never made again: if the answer is lost, nobody has the secret of the
-    # claim. It expires, and the step is offered once more ("attempts": 2).
+    # claim. It expires, and the step is offered once more ("attempts": 2),
+    # as the next attempt. The same attempt still on offer means that the claim
+    # never reached the server: end, rather than send it again or wait for ever.
+    attempt = (offer["step"], offer["attempt"])
+    if attempt in unanswered:
+        raise Failure("the claim did not reach the server: run again with --request-id, and the ID above")
     claim = {"worker": "python-worker-%d" % os.getpid(), "seconds": CLAIM_SECONDS}
     try:
         status, work = server.request("POST", step + "claim", claim, again=0)
     except NoAnswer as error:
-        print(error, file=sys.stderr, flush=True)
+        tell(error, server.token)
+        unanswered.add(attempt)
         return
-    if conflict(status, work):
+    if conflict(status, work, server.token):
         return
     if status != 200:
         raise refusal("POST", step + "claim", status, work)
 
     # Work that takes long renews its claim here, with step + "renew".
-    text = work["outputs"]["writing"]["output"]
+    # A result may have no output, and an output may be any JSON value.
+    text = work["outputs"].get("writing", {}).get("output")
+    if not isinstance(text, str):
+        raise Failure("the result of the state writing has no text as its output")
     words = len(text.split())
     outcome = "too-long"
     if words <= MAX_WORDS:
@@ -163,7 +181,7 @@ def save(server, run_id, out):
     # The same report again is a 200, so it may be made again.
     report = {"claim": work["claim"], "outcome": outcome, "reason": "%d words" % words, "output": {"words": words}}
     status, answer = server.request("POST", step + "report", report)
-    if not conflict(status, answer) and status != 200:
+    if not conflict(status, answer, server.token) and status != 200:
         raise refusal("POST", step + "report", status, answer)
 
 
@@ -176,12 +194,13 @@ def run(server, args):
     run_id = server.expect("POST", "/api/v1/runs", start, statuses=(200, 201))["run_id"]
     print("run", run_id, flush=True)
 
+    unanswered = set()
     while True:
         state = server.expect("GET", "/api/v1/runs/" + quote(run_id, safe=""))
         if state["status"] not in ("running", "waiting"):
             break
         if state.get("waiting_for") == "worker":
-            save(server, run_id, args.out)
+            save(server, run_id, args.out, unanswered)
         time.sleep(0.5)
 
     print(state["status"], state["state"], flush=True)

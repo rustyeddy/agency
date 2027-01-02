@@ -21,6 +21,7 @@ import (
 	"github.com/rustyeddy/agency/engine/flow"
 	"github.com/rustyeddy/agency/internal/catalog"
 	"github.com/rustyeddy/agency/internal/flowrun"
+	"github.com/rustyeddy/agency/internal/model"
 )
 
 type jsonObject = map[string]any
@@ -234,11 +235,11 @@ func fill(v reflect.Value, reduced bool) {
 		return
 	case reflect.TypeFor[map[string]json.RawMessage]():
 		// The outputs of a run: the result of each state.
-		result := `{"outcome":"s","reason":"s","output":{"n":1}}`
-		if reduced {
-			result = `{"outcome":"s","reason":"s"}`
+		result, err := json.Marshal(filled[flowrun.StateResult](reduced))
+		if err != nil {
+			panic(err)
 		}
-		v.Set(reflect.ValueOf(map[string]json.RawMessage{"s": json.RawMessage(result)}))
+		v.Set(reflect.ValueOf(map[string]json.RawMessage{"s": result}))
 		return
 	}
 	switch v.Kind() {
@@ -427,7 +428,8 @@ func TestOpenAPIRoutes(t *testing.T) {
 		if (security == `[]`) != (rt.path == healthPath) {
 			t.Errorf("%s: needs no token", name)
 		}
-		if code := call(h, rt.method, routePath(rt), "", gone).Code; (code == 403) != rt.operator {
+		code := call(h, rt.method, routePath(rt), "", gone).Code
+		if rt.operator && code != 403 || !rt.operator && (code == 401 || code == 403) {
 			t.Errorf("%s with the client's token: %d", name, code)
 		}
 
@@ -549,6 +551,7 @@ func TestOpenAPITypes(t *testing.T) {
 		"Usage":          reflect.TypeFor[flowrun.DayUsage](),
 		"Offer":          reflect.TypeFor[flowrun.Offer](),
 		"Assignment":     reflect.TypeFor[assignmentView](),
+		"Result":         reflect.TypeFor[flowrun.StateResult](),
 		"Definition":     reflect.TypeFor[flow.Definition](),
 		"State":          reflect.TypeFor[flow.State](),
 		"Do":             reflect.TypeFor[flow.Do](),
@@ -564,6 +567,12 @@ func TestOpenAPITypes(t *testing.T) {
 			d.check(name, d.schema(name), decodeValue(t, data), !reduced)
 		}
 	}
+	// The result of an agent step has every member.
+	data, err := json.Marshal(filled[model.Answer](false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.check("Answer", d.schema("Result"), decodeValue(t, data), true)
 }
 
 func TestOpenAPIBodies(t *testing.T) {
@@ -571,6 +580,15 @@ func TestOpenAPIBodies(t *testing.T) {
 	h := docHandler(&docHost{})
 	for _, rt := range routes {
 		schema := d.requestSchema(rt)
+		if schema != nil && d.at(d.operation(rt), "requestBody")["required"] != true {
+			t.Errorf("%s: the body is not required", rt.path)
+		}
+		if schema != nil && rt.path == "/api/v1/workflows" {
+			ref := d.at(d.operation(rt), "requestBody", "content", "application/json", "schema")["$ref"]
+			if ref != "#/components/schemas/Bundle" {
+				t.Errorf("%s: the body is %v", rt.path, ref)
+			}
+		}
 		switch {
 		case rt.method != http.MethodPost:
 			if schema != nil {
@@ -607,6 +625,25 @@ func (d apiDoc) body(h http.Handler, rt route, schema jsonObject, wrap func(json
 		d.t.Errorf("%s with all fields: %d %s", where, w.Code, w.Body)
 	}
 	need := requiredOf(schema)
+	for _, name := range need {
+		if _, ok := full[name]; !ok {
+			d.t.Errorf("%s: %q is required and not described", where, name)
+		}
+	}
+	// A field takes any JSON value exactly if its schema restricts nothing.
+	for name := range full {
+		field := maps.Clone(d.resolve(d.at(schema, "properties", name)))
+		delete(field, "description")
+		takesAll := true
+		for _, value := range []any{nil, true, 1, 1.5, "s", []any{1}, jsonObject{"n": 1}} {
+			other := maps.Clone(full)
+			other[name] = value
+			takesAll = takesAll && d.send(h, rt, wrap(other)).Code < 300
+		}
+		if takesAll != (len(field) == 0) {
+			d.t.Errorf("%s: %s takes any JSON value: %t, described %v", where, name, takesAll, field)
+		}
+	}
 	for name := range full {
 		less := maps.Clone(full)
 		delete(less, name)
@@ -652,9 +689,77 @@ func TestOpenAPIBundle(t *testing.T) {
 	if !unknown("no_such_field") {
 		t.Fatal("an unknown field is not told")
 	}
-	for name := range d.at(d.schema("Bundle"), "properties") {
+	properties := d.at(d.schema("Bundle"), "properties")
+	for name := range properties {
 		if unknown(name) {
 			t.Errorf("a bundle has no field %q", name)
 		}
+	}
+
+	// The fields and their types are those of the object that is decoded.
+	ref := func(name string) jsonObject { return jsonObject{"$ref": "#/components/schemas/" + name} }
+	var shape func(reflect.Type) jsonObject
+	shape = func(kind reflect.Type) jsonObject {
+		switch {
+		case kind == reflect.TypeFor[json.RawMessage](): // The workflow.
+			return ref(reflect.TypeFor[flow.Definition]().Name())
+		case kind == reflect.TypeFor[catalog.Agent]():
+			return ref(kind.Name())
+		case kind.Kind() == reflect.String:
+			return jsonObject{"type": "string"}
+		case kind.Kind() == reflect.Map:
+			return jsonObject{"type": "object", "additionalProperties": shape(kind.Elem())}
+		}
+		t.Fatalf("a bundle has a field of type %v", kind)
+		return nil
+	}
+	var fields []string
+	object := reflect.TypeFor[catalog.BundleObject]()
+	for i := range object.NumField() {
+		name, _, _ := strings.Cut(object.Field(i).Tag.Get("json"), ",")
+		fields = append(fields, name)
+		got := maps.Clone(d.at(properties, name))
+		delete(got, "description")
+		if want := shape(object.Field(i).Type); !reflect.DeepEqual(got, want) {
+			t.Errorf("Bundle.%s: %v, want %v", name, got, want)
+		}
+	}
+	slices.Sort(fields)
+	if got := slices.Sorted(maps.Keys(properties)); !slices.Equal(got, fields) {
+		t.Errorf("Bundle: described %v, decoded %v", got, fields)
+	}
+
+	// Required are the fields without which even a bundle of no agents is
+	// refused.
+	full := jsonObject{
+		"description": "d",
+		"workflow": jsonObject{"id": "w", "version": "1", "initial": "a", "states": jsonObject{
+			"a": jsonObject{"do": jsonObject{"worker": "x"}, "on": jsonObject{"ok": "b"}},
+			"b": jsonObject{"end": true},
+		}},
+		"agents": jsonObject{},
+		"skills": jsonObject{},
+	}
+	decode := func(bundle jsonObject) error {
+		data, err := json.Marshal(bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = catalog.DecodeBundle(strings.NewReader(string(data)))
+		return err
+	}
+	if err := decode(full); err != nil {
+		t.Fatal(err)
+	}
+	var needed []string
+	for _, name := range fields {
+		less := maps.Clone(full)
+		delete(less, name)
+		if decode(less) != nil {
+			needed = append(needed, name)
+		}
+	}
+	if got := requiredOf(d.schema("Bundle")); !slices.Equal(got, needed) {
+		t.Errorf("Bundle: required %v, refused without %v", got, needed)
 	}
 }

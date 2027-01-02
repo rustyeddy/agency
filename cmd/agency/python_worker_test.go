@@ -19,7 +19,7 @@ import (
 func TestPythonWorker(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
-		if os.Getenv("CI") != "" {
+		if _, ci := os.LookupEnv("CI"); ci {
 			t.Fatal("python3 is not installed")
 		}
 		t.Skip("python3 is not installed")
