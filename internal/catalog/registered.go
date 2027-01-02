@@ -73,17 +73,20 @@ func (o Operator) CheckRegistered(b Bundle) error {
 	})
 }
 
+// BundleObject is the JSON object that DecodeBundle reads.
+type BundleObject struct {
+	Description string            `json:"description"`
+	Workflow    json.RawMessage   `json:"workflow"` // A flow.Definition.
+	Agents      map[string]Agent  `json:"agents"`
+	Skills      map[string]string `json:"skills"`
+}
+
 // DecodeBundle reads, from one JSON object of at most 1 MiB, what a bundle
 // directory holds: the fields of workflow.json, and under "skills" the text of
 // each SKILL.md by its ID. The bundle has no Dir. No file is read, and the
 // operator's rules are not applied.
 func DecodeBundle(r io.Reader) (Bundle, error) {
-	var value struct {
-		Description string            `json:"description"`
-		Workflow    json.RawMessage   `json:"workflow"`
-		Agents      map[string]Agent  `json:"agents"`
-		Skills      map[string]string `json:"skills"`
-	}
+	var value BundleObject
 	if err := decode(r, &value); err != nil {
 		return Bundle{}, fmt.Errorf("bundle: %w", err)
 	}

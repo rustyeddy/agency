@@ -328,11 +328,7 @@ func (h *Host) completionOfWork(w work, result WorkerResult) (durable.Completion
 	if w.pending != nil && !slices.Contains(w.req.Outcomes, result.Outcome) {
 		return none, fmt.Errorf("%w: %q is not one of %q", ErrBadOutcome, result.Outcome, w.req.Outcomes)
 	}
-	data, err := json.Marshal(struct {
-		Outcome string          `json:"outcome"`
-		Reason  string          `json:"reason"`
-		Output  json.RawMessage `json:"output,omitempty"`
-	}{result.Outcome, result.Reason, result.Output})
+	data, err := json.Marshal(StateResult{result.Outcome, result.Reason, result.Output})
 	if err == nil {
 		data, err = h.content.Put(data)
 	}

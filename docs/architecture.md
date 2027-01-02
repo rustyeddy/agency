@@ -32,7 +32,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `internal/catalog` | Loads workflow bundles (state machine, agents, skills) and checks them against the operator's file. Also reads a bundle given as one JSON value, to be registered. The operator's file may set a [daily cap](catalog.md#daily-cap) on hosted runs. Runs nothing; `agency catalog` lists and shows it. See [catalog.md](catalog.md). |
 | `internal/flowrun` | Runs one workflow of the catalog, its agents and approvals, on the model runtime and `engine/durable`, journals every step, and lists and resumes saved runs. It asks and prints nothing; `agency catalog run`, `runs` and `resume` do. Its `Host` owns many runs in one process, takes the decisions of their approvals, and offers their worker steps to workers, which claim them and report, while the operator settles one whose worker disappeared. It also keeps [registered workflows](catalog.md#registered-workflows) and starts runs of them. A start with a request ID begins one run however often it is asked. A journal has one `Host` at a time. `agency serve --execute` offers it [over HTTP](#executing-workflows). With a [daily cap](catalog.md#daily-cap), it adds up what its runs used on the day, from their `model_call` records, and starts no agent step once the cap is reached. |
 | `internal/service` | The application boundary for workflow use cases. `Open` builds the runtime, the tools, the journal and the engine from the configuration. It knows nothing about transports. |
-| `internal/transport` | The HTTP handlers and the server loop: the dry-run API over the service, and the executing API over the `Host` of `internal/flowrun`, with its two tokens and its stream of events. Its `Client` calls that API as the operator, on loopback only. Transports must not bypass these. |
+| `internal/transport` | The HTTP handlers and the server loop: the dry-run API over the service, and the executing API over the `Host` of `internal/flowrun`, with its table of routes (`routes.go`), its two tokens and its stream of events. Its `Client` calls that API as the operator, on loopback only. Transports must not bypass these. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). It also holds the GitHub reads that `agency develop` uses. Its `Push` and `CreateDraft`, used only by an approved `agency develop publish`, and `MarkReady` and `MergePull`, used only by an approved `agency develop merge`, are the module's only writes to GitHub; `PullFastForward`, of the same command, is its only write to the checkout. None of them is a tool. |
 | `internal/target` | The operator's repository map (`~/.config/agency/repos.json`) and resolving `example 72` or a GitHub URL to one confirmed target. Read-only. |
@@ -279,6 +279,11 @@ address is refused, also one without a host such as `:8090`. `--config` is not
 used. A journal has one such server at a time. On a signal the server stops, then
 the host closes, and the next start carries on with the unfinished runs.
 
+[`openapi.json`](openapi.json) describes these requests and answers in OpenAPI
+3.1, and a test keeps it in step with the code; the server does not serve it.
+[`examples/python-worker/`](../examples/python-worker/README.md) uses the API
+from Python, without anything from Go.
+
 **Tokens.** There are two, in `agency/serve` under `$XDG_STATE_HOME` or
 `~/.local/state`, and the log names the files:
 
@@ -323,6 +328,10 @@ version or input (white space aside) is refused; a request that was refused
 leaves no trace, and its ID can be used again. The version is always named.
 `input` is optional and at most 10 MiB. A run that began and failed at once is a
 run: 201, with its status.
+
+`outputs`, of a run and of a claim, maps the name of a state to its result,
+`{"outcome": "...", "reason": "...", "output": ...}`, without `output` if there
+is none. It is not the bare output.
 
 `approval` and `work` have `name`, `state`, `step` and `outcomes`. `work` adds
 `attempts`, `lost` and, while it is claimed, `worker` and `expires`. Neither

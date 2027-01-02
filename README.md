@@ -24,6 +24,7 @@ Workflows can live in other repositories: pass their file with `--config`.
 | `engine/` | Public Go package: state machines with a runtime that delivers events, executes actions and runs timers, in memory. |
 | `examples/state-machine/` | A separate Go module that drives `engine` through a document review. |
 | [`examples/gardener/`](examples/gardener/README.md) | A separate Go module that simulates a watering check with `engine`'s runtime, a timer and a fake executor. |
+| [`examples/python-worker/`](examples/python-worker/README.md) | A Python program that uses the HTTP API of `serve --execute` to start a run and carry out its worker step. |
 | `internal/workflow/` | Configuration, skill loading and the workflow engine. |
 | `internal/{model,llm,proc,tool,service,transport,journal,version}/` | LLM runtime, provider adapters, command tools, service, HTTP transport, journal and version. |
 | `internal/target/` | The operator's repository map and the issue or pull request a command is pointed at. |
@@ -61,8 +62,8 @@ build/agency version
 it exercises the orchestration and makes no model calls. `run --runtime model`
 calls the LLMs named in the configuration, which costs money. It needs a
 journal (`journal_dir` in the configuration or `--journal`) and
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the API providers (the `codex` and `claude-code` plan providers use the CLIs' own logins). `serve` uses the dry-run
-runtime and has no authentication, so keep it on a loopback address.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the API providers (the `codex` and `claude-code` plan providers use the CLIs' own logins). Without `--execute`,
+`serve` uses the dry-run runtime and has no authentication, so keep it on a loopback address.
 `serve --execute --journal DIR` instead runs the workflows of the catalog over an
 authenticated, loopback-only [HTTP API](docs/architecture.md#executing-workflows);
 it calls real models, which costs money. Worker processes in any language carry

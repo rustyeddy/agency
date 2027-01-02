@@ -113,8 +113,8 @@ func executeHandler(host Host, tokens Tokens, watch func() watcher) http.Handler
 			return
 		}
 		path := r.URL.Path
-		if path == "/api/health" && r.Method == http.MethodGet {
-			write(w, http.StatusOK, map[string]any{"ok": true, "mode": "execute"})
+		if path == healthPath && r.Method == http.MethodGet {
+			a.health(w, r)
 			return
 		}
 		given, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -126,73 +126,28 @@ func executeHandler(host Host, tokens Tokens, watch func() watcher) http.Handler
 			fail(w, http.StatusUnauthorized, "a valid bearer token is required")
 			return
 		}
-		// forOperator refuses, before the body is read, all but the operator.
-		forOperator := func(f http.HandlerFunc) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				if !isOperator {
-					fail(w, http.StatusForbidden, "this request needs the operator's token")
-					return
-				}
-				f(w, r)
-			}
-		}
-		id, isRun := strings.CutPrefix(path, "/api/v1/runs/")
-		parts := strings.Split(id, "/")
-		isRun = isRun && parts[0] != ""
-		switch {
-		case path == "/api/health":
-			method(w, r, handlers{"GET": nil})
-		case path == "/api/v1/workflows":
-			method(w, r, handlers{"GET": a.workflows, "POST": a.register})
-		case path == "/api/v1/runs":
-			method(w, r, handlers{"GET": a.runs, "POST": a.start})
-		case path == "/api/v1/usage":
-			method(w, r, handlers{"GET": a.usage})
-		case path == "/api/v1/offers":
-			method(w, r, handlers{"GET": a.offers})
-		case path == "/api/v1/events":
-			method(w, r, handlers{"GET": a.events})
-		case isRun && len(parts) == 1:
-			method(w, r, handlers{"GET": func(w http.ResponseWriter, _ *http.Request) { a.run(w, id) }})
-		case isRun && len(parts) == 2 && parts[1] == "resume":
-			method(w, r, handlers{"POST": forOperator(func(w http.ResponseWriter, r *http.Request) {
-				a.resume(w, r, parts[0])
-			})})
-		case isRun && len(parts) == 4 && parts[1] == "steps":
-			step, plain := stepNumber(parts[2])
-			on := func(f stepHandler) http.HandlerFunc {
-				return func(w http.ResponseWriter, r *http.Request) { f(w, r, parts[0], step) }
-			}
-			actions := handlers{"claim": on(a.claim), "renew": on(a.renew), "report": on(a.report),
-				"decide": forOperator(on(a.decide)), "offer": forOperator(on(a.offerAgain)),
-				"settle": forOperator(on(a.settle))}
-			if f := actions[parts[3]]; f != nil && plain {
-				method(w, r, handlers{"POST": f})
+		var allowed []string // The methods of the path, in the order of the table.
+		for _, rt := range routes {
+			runID, step, ok := rt.match(path)
+			switch {
+			case !ok:
+			case rt.method != r.Method:
+				allowed = append(allowed, rt.method)
+			case rt.operator && !isOperator: // Before the body is read.
+				fail(w, http.StatusForbidden, "this request needs the operator's token")
+				return
+			default:
+				rt.answer(a, w, r, runID, step)
 				return
 			}
-			fail(w, http.StatusNotFound, "no such path")
-		default:
-			fail(w, http.StatusNotFound, "no such path")
 		}
+		if allowed == nil {
+			fail(w, http.StatusNotFound, "no such path")
+			return
+		}
+		w.Header().Set("Allow", strings.Join(allowed, ", "))
+		fail(w, http.StatusMethodNotAllowed, "method not allowed")
 	})
-}
-
-type handlers map[string]http.HandlerFunc
-
-// method calls the handler of the request's method.
-func method(w http.ResponseWriter, r *http.Request, h handlers) {
-	if f := h[r.Method]; f != nil {
-		f(w, r)
-		return
-	}
-	var allowed []string
-	for _, m := range []string{http.MethodGet, http.MethodPost} {
-		if _, ok := h[m]; ok {
-			allowed = append(allowed, m)
-		}
-	}
-	w.Header().Set("Allow", strings.Join(allowed, ", "))
-	fail(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
 // loopbackHost reports whether a Host header, with or without a port, names
@@ -218,6 +173,10 @@ type api struct {
 	host    Host
 	watch   func() watcher
 	streams chan struct{} // One for each stream of events.
+}
+
+func (a api) health(w http.ResponseWriter, _ *http.Request) {
+	write(w, http.StatusOK, map[string]any{"ok": true, "mode": "execute"})
 }
 
 func (a api) workflows(w http.ResponseWriter, _ *http.Request) {
@@ -284,7 +243,7 @@ func (a api) start(w http.ResponseWriter, r *http.Request) {
 	write(w, status, run)
 }
 
-func (a api) run(w http.ResponseWriter, id string) {
+func (a api) run(w http.ResponseWriter, _ *http.Request, id string) {
 	d, err := a.host.Inspect(id)
 	if err != nil {
 		failWith(w, err)
