@@ -4,8 +4,9 @@ The catalog is the set of workflow bundles an operator has listed, checked
 against the operator's configuration
 ([ADR 0008](adr/0008-external-workflows.md)). `internal/catalog` loads it.
 
-`agency catalog` lists and shows it, and [`agency catalog run`](#run) runs one
-of its workflows. The configuration file of `agency run`, `validate`, `plan` and
+`agency catalog` lists and shows it, [`agency catalog run`](#run) runs one of
+its workflows, and [`agency catalog resume`](#resuming-a-run) carries on with a
+run that did not finish. The configuration file of `agency run`, `validate`, `plan` and
 `serve` is unchanged and separate.
 
 `examples/catalog/` is a complete example.
@@ -18,6 +19,8 @@ agency catalog agent    list | show NAME
 agency catalog role     list | show NAME [--journal DIR]
 agency catalog skill    list | show ID
 agency catalog run      WORKFLOW --journal DIR [--input TEXT | --input-file FILE] [--repo SHORTCUT]
+agency catalog runs     --journal DIR
+agency catalog resume   RUN --journal DIR
 ```
 
 For example:
@@ -28,9 +31,9 @@ agency catalog --catalog examples/catalog/agency.json agent show writer
 
 `--catalog FILE` names the operator's file. Without it,
 `~/.config/agency/catalog/agency.json` is read; the flag wins over that file.
-`--json` prints JSON instead of the readable output. The list and show commands
-only read: they call no model, execute no tool and write nothing. `run` is not
-one of them.
+`--json` prints JSON instead of the readable output. The list, show and `runs`
+commands only read: they call no model, execute no tool and write nothing. `run`
+and `resume` are not among them.
 
 Agent names are local to a bundle, and so are skills. A name or skill ID that
 bundles define differently has one entry for each definition, with the workflows
@@ -89,8 +92,9 @@ error may already show the `catalog PATH` line, followed by the error.
 | `failed` | A step had an error: an invalid answer, a provider or journal error, an exceeded limit. An error is never turned into an outcome. |
 | `canceled` | The run was interrupted, or an approval was not answered. |
 
-A failed or canceled run prints its result and ends with an error. A run cannot
-be resumed. One whose process died stays `running` in the journal.
+A failed or canceled run prints its result and ends with an error. Its readable
+result ends with the command that [resumes it](#resuming-a-run). One whose
+process died stays `running` in the journal, and can be resumed too.
 
 ### Approvals
 
@@ -113,7 +117,7 @@ written to the repository, and the journal must be outside the checkout.
 
 ### Cost
 
-The result ends with the command that shows what the run used, step by step:
+The result gives the command that shows what the run used, step by step:
 
 ```
 agency metrics --journal DIR --run ID --by step
@@ -121,6 +125,57 @@ agency metrics --journal DIR --run ID --by step
 
 A call on a subscription plan has no per-token charge, and unknown cost is never
 shown as zero.
+
+## Resuming a run
+
+```
+agency catalog runs --journal DIR [--json]
+agency catalog resume RUN --journal DIR [--catalog FILE] [--json]
+    [--max-calls N] [--max-tokens N] [--max-cost USD]
+```
+
+A run that was interrupted, failed or reached a limit can be carried on with.
+Finished steps are not repeated, and decisions already made are not asked for
+again. The step that was under way, or that failed, is carried out again; that is
+safe, as agent tools only read and an approval has no effect of its own. The
+state of the runs is kept in `catalog-runs` below the journal directory.
+
+`runs` lists the runs of a journal, oldest first: each run's ID, workflow,
+version, status, state and start (UTC). It reads no catalog. With `--json` it
+prints an array. `resume` takes the full run ID. **It calls the configured
+models, which can cost money.** Its progress, questions, result and errors are
+those of `run`.
+
+| From the run, as it began | From the operator's file, as it is now |
+| --- | --- |
+| The workflow, its agents and skills | Authority |
+| The input | Routes: providers, models and fallbacks |
+| The repository, base branch and commit | Limits |
+| | Tools and grants |
+
+A bundle that changed after the run began has no effect on it. The workflow's ID
+must still be in the catalog, and the saved agents must still be allowed: every
+role has a route, and every tool is declared, granted to the workflow and usable
+on the route. The limits hold for the whole run, the usage before the
+interruption included, so a limit that was reached stops the run again unless it
+is raised, in the file or with `--max-calls`, `--max-tokens` or `--max-cost`.
+
+A run over a repository is resumed at its recorded commit, even if the default
+branch has moved on. The checkout is the one the
+[repository map](setup.md) names for the repository; it must have that commit,
+as nothing is fetched. A run of a workflow with an approval step needs a
+terminal.
+
+Which runs can be resumed:
+
+- `failed`, `canceled` and `running` ones. `running` can mean that the run is
+  under way or that its process died; `runs` cannot tell them apart. A run that
+  is under way is refused by `resume`.
+- Not a `finished` one: there is nothing to resume.
+- Not a run of `agency run`, or of a version that did not save its state.
+
+The usage of a call that was cut off before it was recorded is not known. It may
+be missing from the totals, so a run can go past its limits by such a call.
 
 ## Who controls what
 
