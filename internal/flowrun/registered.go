@@ -199,18 +199,17 @@ func (h *Host) Workflows() ([]HostedWorkflow, error) {
 	return list, nil
 }
 
-// Bundle returns a version of a workflow that Workflows lists.
+// Bundle returns a version of a workflow, of the catalog or registered. If both
+// have the version, that of the catalog is returned.
 func (h *Host) Bundle(ref WorkflowRef) (catalog.Bundle, error) {
-	var none catalog.Bundle
 	if err := h.enter(); err != nil {
-		return none, err
+		return catalog.Bundle{}, err
 	}
 	defer h.calls.Done()
 	if i := bundleIndex(h.o.Catalog, ref.ID); i >= 0 {
 		if b := h.o.Catalog.Bundles[i]; b.Workflow.Version == ref.Version {
 			return b, nil
 		}
-		return none, fmt.Errorf("%w: %q version %q", ErrNoWorkflow, ref.ID, ref.Version)
 	}
 	return h.registered(ref)
 }

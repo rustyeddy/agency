@@ -131,6 +131,9 @@ func TestDecodeBundleRefusals(t *testing.T) {
 			want: []string{`skills["draft"]`}},
 		"missing agent": {change: func(f *fixture) { delete(f.bundle["agents"].(object), "writer") },
 			want: []string{`agent "writer"`, "not declared"}},
+		"unused agent": {change: func(f *fixture) {
+			f.bundle["agents"].(object)["spare"] = object{"role": "Writer", "instructions": "Do nothing."}
+		}, want: []string{`agent "spare"`, "declared but not named by any step"}},
 		"bad agent": {change: func(f *fixture) { f.agent("writer")["role"] = " " },
 			want: []string{"flow-one@1", "no role"}},
 		"agent field": {change: func(f *fixture) { f.agent("writer")["model"] = "m" },

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -137,6 +138,35 @@ func TestCatalogRunsAreNotRegistered(t *testing.T) {
 	}
 }
 
+// reversed encodes a decoded value with the keys of every object in reverse
+// order, which json.Marshal cannot do.
+func reversed(t *testing.T, v any) []byte {
+	t.Helper()
+	marshal := func(v any) []byte {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	var parts [][]byte
+	switch v := v.(type) {
+	case map[string]any:
+		keys := slices.Sorted(maps.Keys(v))
+		slices.Reverse(keys)
+		for _, k := range keys {
+			parts = append(parts, slices.Concat(marshal(k), []byte(":"), reversed(t, v[k])))
+		}
+		return slices.Concat([]byte("{"), bytes.Join(parts, []byte(",")), []byte("}"))
+	case []any:
+		for _, item := range v {
+			parts = append(parts, reversed(t, item))
+		}
+		return slices.Concat([]byte("["), bytes.Join(parts, []byte(",")), []byte("]"))
+	}
+	return marshal(v)
+}
+
 func TestRegisterAgain(t *testing.T) {
 	_, o := hosting(t, elsewhere(t, leaveBoth), nil)
 	h := openHost(t, o)
@@ -148,15 +178,16 @@ func TestRegisterAgain(t *testing.T) {
 	if err := json.Unmarshal(data, &object); err != nil {
 		t.Fatal(err)
 	}
-	// The keys of every object sorted, and other white space.
-	reordered, err := json.MarshalIndent(object, "", "    ")
-	if err != nil {
+	// The keys of every object in the opposite order, and other white space.
+	var reordered bytes.Buffer
+	if err := json.Indent(&reordered, reversed(t, object), "", "    "); err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Equal(reordered, data) {
-		t.Fatal("the same bytes")
+	// value gives "agents" first and "workflow" last.
+	if s := reordered.String(); strings.Index(s, `"workflow"`) > strings.Index(s, `"agents"`) {
+		t.Fatalf("the keys are in the same order: %s", s)
 	}
-	for _, same := range [][]byte{data, reordered} {
+	for _, same := range [][]byte{data, reordered.Bytes()} {
 		got, created, err := h.Register(ctx, same)
 		if err != nil || created || got != ref {
 			t.Errorf("Register: %+v, %v, %v", got, created, err)
@@ -268,8 +299,8 @@ func TestRegisteredKeepsNoGrantOfTheCatalog(t *testing.T) {
 	if _, _, err := h.Register(ctx, data); !errors.Is(err, ErrReserved) {
 		t.Errorf("Register: %v", err)
 	}
-	if _, err := h.Bundle(ref); !errors.Is(err, ErrNoWorkflow) {
-		t.Errorf("Bundle: %v", err)
+	if b, err := h.Bundle(ref); err != nil || b.Workflow.ID != "w" || b.Workflow.Version != "1" || b.Dir != "" {
+		t.Errorf("Bundle = %+v, %v", b, err)
 	}
 	list, err := h.Workflows()
 	if err != nil || len(list) != 1 || list[0].Registered {
