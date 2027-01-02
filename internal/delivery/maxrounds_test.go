@@ -16,7 +16,7 @@ import (
 // A limit that Deliver would refuse gets no preview.
 func TestPlanStartRefusesMaxRounds(t *testing.T) {
 	for _, n := range []int{-1, develop.MaxRoundsLimit + 1} {
-		_, err := Service{JournalDir: t.TempDir()}.PlanStart(context.Background(), StartRequest{MaxRounds: n})
+		_, err := Service{JournalDir: t.TempDir()}.PlanStart(context.Background(), StartRequest{RunOptions: RunOptions{MaxRounds: n}})
 		if err == nil || !strings.Contains(err.Error(), "MaxRounds") {
 			t.Errorf("%d: %v", n, err)
 		}
