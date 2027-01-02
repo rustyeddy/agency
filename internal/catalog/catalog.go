@@ -498,6 +498,9 @@ func checkFields(data []byte, t reflect.Type, parent, name string) error {
 	switch {
 	case t == reflect.TypeFor[json.RawMessage]():
 		return nil
+	case t == reflect.TypeFor[*Daily]() && string(bytes.TrimSpace(data)) == "null":
+		// It would decode as no field at all, which is no cap.
+		return fail(errors.New("must be an object"))
 	case t.Kind() == reflect.Pointer:
 		return checkFields(data, t.Elem(), parent, name)
 	case t.Kind() == reflect.Struct:

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"strings"
 	"sync"
 	"time"
@@ -40,9 +41,13 @@ type dailyCap struct {
 	clock workflow.Clock
 	poll  time.Duration
 
-	mu sync.Mutex // Guards used.
-	// used holds the day and its usage; the maximums and Reached are not kept.
+	mu sync.Mutex // Guards used and spent.
+	// used holds the day and its usage; CostUSD, the maximums and Reached are
+	// not kept.
 	used DayUsage
+	// spent is the exact sum of the costs, so that it does not depend on the
+	// order of the calls, which after a restart is another.
+	spent big.Rat
 }
 
 // newDailyCap is the cap of a host with these options, or nil if it has none.
@@ -74,6 +79,7 @@ func (c *dailyCap) date(t time.Time) string { return t.In(c.loc).Format(time.Dat
 func (c *dailyCap) roll(date string) {
 	if date > c.used.Day {
 		c.used = DayUsage{Day: date}
+		c.spent.SetInt64(0)
 	}
 }
 
@@ -91,7 +97,10 @@ func (c *dailyCap) add(ended time.Time, call accounting.Call) {
 		return
 	}
 	c.used.Tokens += u.Tokens
-	c.used.CostUSD += u.SpentUSD
+	// A tally keeps only finite costs, so there is always such a number.
+	if cost := new(big.Rat).SetFloat64(u.SpentUSD); cost != nil {
+		c.spent.Add(&c.spent, cost)
+	}
 	c.used.UnknownCost = c.used.UnknownCost || u.UnknownCost
 }
 
@@ -111,6 +120,7 @@ func (c *dailyCap) usage() DayUsage {
 	defer c.mu.Unlock()
 	c.roll(c.date(c.clock.Now()))
 	u := c.used
+	u.CostUSD, _ = c.spent.Float64() // The nearest to the exact sum.
 	u.MaxTokens, u.MaxCostUSD = c.max.MaxTokens, c.max.MaxCostUSD
 	u.Reached = u.Tokens >= u.MaxTokens || u.CostUSD >= u.MaxCostUSD
 	return u
@@ -147,10 +157,11 @@ func (h *Host) restoreDay(ctx context.Context) error {
 		}
 		need, seen := needed[runID]
 		if !seen {
-			// Nothing was called since the final record of a run. One whose
-			// latest record cannot be read may have called today.
+			// Nothing was called since the final record of a run. Only one that
+			// is known to be final, and of an earlier day, is passed over.
 			latest, _, err := latestRun(h.journal, runID)
-			need = err != nil || latest.Status == statusRunning || h.daily.date(latest.FinishedAt) >= today
+			final := latest.Status == statusFinished || latest.Status == statusFailed || latest.Status == statusCanceled
+			need = err != nil || !final || latest.FinishedAt.IsZero() || h.daily.date(latest.FinishedAt) >= today
 			needed[runID] = need
 		}
 		if !need {
@@ -158,7 +169,17 @@ func (h *Host) restoreDay(ctx context.Context) error {
 		}
 		rec, err := h.journal.Latest("model_call", id)
 		if err == nil {
-			err = h.daily.count(rec.Payload)
+			var owner string
+			var ended time.Time
+			var call accounting.Call
+			owner, ended, call, err = model.RecordedCall(rec.Payload)
+			switch {
+			case err != nil:
+			case owner != runID:
+				err = fmt.Errorf("it belongs to run %q", owner)
+			default:
+				h.daily.add(ended, call)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("the usage of today: model_call record %q: %w", id, err)

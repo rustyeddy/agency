@@ -4,11 +4,14 @@ package flowrun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,6 +105,99 @@ func stillCalls(t *testing.T, m *models, want int) {
 	}
 }
 
+// toldOfCap reads the watch until it tells of the run as waiting for the cap.
+func toldOfCap(t *testing.T, h *Host, w *Watch, id string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for {
+		ids, err := w.Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(ids, id) {
+			continue
+		}
+		if r := summary(t, h, id); r.Status == statusWaiting && r.WaitingFor == "daily_cap" {
+			return
+		}
+	}
+}
+
+// The calls are added in another order after a restart.
+func TestDailyCapSumInAnyOrder(t *testing.T) {
+	for _, costs := range [][]float64{{0.7, 0.2, 0.1}, {0.1, 0.2, 0.7}} {
+		var o HostOptions
+		o.Catalog.Operator.Daily = &catalog.Daily{MaxTokens: 100, MaxCostUSD: 1, TimeZone: noonZone()}
+		c, err := newDailyCap(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cost := range costs {
+			c.add(time.Now(), accounting.Call{CostUSD: &cost})
+		}
+		if u := c.usage(); u.CostUSD != 1 || !u.Reached {
+			t.Errorf("%v: today = %+v", costs, u)
+		}
+	}
+}
+
+// A record that does not say it is final does not let calls be passed over, and
+// a call must be of the run it is kept under.
+func TestDailyCapReplayChecksRecords(t *testing.T) {
+	_, o, _ := cappedHost(t, spec{extra: dailyCapped(1000, 1000)}, nil)
+	h := openHost(t, o)
+	id := start(t, h, "x")
+	onApproval(t, h, id)
+	before := today(t, h)
+	closeHost(t, h)
+
+	// change rewrites the payload in the file of a record.
+	change := func(kind, field string, value any) {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(o.Journal, "records", kind, "*", "*.json"))
+		if err != nil || len(files) == 0 {
+			t.Fatal(files, err)
+		}
+		data, err := os.ReadFile(files[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec, p map[string]any
+		if err := json.Unmarshal(data, &rec); err != nil {
+			t.Fatal(err)
+		}
+		p, ok := rec["payload"].(map[string]any)
+		if !ok {
+			t.Fatalf("record = %s", data)
+		}
+		p[field] = value
+		if data, err = json.Marshal(rec); err == nil {
+			err = os.WriteFile(files[0], data, 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A run record without a known status or an end.
+	change("run", "status", "")
+	h = openHost(t, o)
+	if u := today(t, h); u != before {
+		t.Errorf("today = %+v, want %+v", u, before)
+	}
+	closeHost(t, h)
+
+	change("model_call", "run_id", "other")
+	second, err := OpenHost(context.Background(), o)
+	if err == nil {
+		_ = second.Close()
+		t.Fatal("the host opened")
+	}
+	if !strings.Contains(err.Error(), `belongs to run "other"`) {
+		t.Error(err)
+	}
+}
+
 func TestDailyCapReached(t *testing.T) {
 	// Each call costs 2 dollars.
 	const dear = `{"provider": "claude", "model": "m", "input_usd_per_mtok": 1000000, "output_usd_per_mtok": 1000000}`
@@ -115,7 +211,10 @@ func TestDailyCapReached(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, o, _ := cappedHost(t, tc.s, nil)
 			h := openHost(t, o)
+			w := h.Watch()
+			defer w.Close()
 			id := start(t, h, "x")
+			toldOfCap(t, h, w, id)
 			if r := onCap(t, h, id); r.State != "reviewing" || r.Step != 2 || r.Error != "" {
 				t.Errorf("run = %+v", r)
 			}

@@ -35,6 +35,8 @@ func TestDailyRefused(t *testing.T) {
 		daily object
 		want  []string
 	}{
+		"null":            {nil, []string{"daily", "must be an object"}},
+		"local by name":   {object{"max_tokens": 1, "max_cost_usd": 5, "time_zone": "Local"}, []string{"daily", "Local"}},
 		"no tokens":       {object{"max_cost_usd": 5}, []string{"daily", "max_tokens"}},
 		"zero tokens":     {object{"max_tokens": 0, "max_cost_usd": 5}, []string{"daily", "max_tokens"}},
 		"negative tokens": {object{"max_tokens": -1, "max_cost_usd": 5}, []string{"daily", "max_tokens"}},

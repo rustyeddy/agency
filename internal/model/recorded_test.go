@@ -37,7 +37,10 @@ func TestRecordedCall(t *testing.T) {
 			}
 		})
 	}
-	if _, _, _, err := RecordedCall(json.RawMessage(`{"run_id":`)); err == nil {
-		t.Error("an invalid payload was read")
+	for _, payload := range []string{`{"run_id":`, `null`, `{}`, `{"run_id":"run1"}`,
+		`{"run_id":"run1","finished_at":null}`, `{"finished_at":"2027-01-02T03:04:05Z"}`} {
+		if _, _, _, err := RecordedCall(json.RawMessage(payload)); err == nil {
+			t.Errorf("%s was read", payload)
+		}
 	}
 }

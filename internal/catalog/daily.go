@@ -21,6 +21,10 @@ func (d Daily) Location() (*time.Location, error) {
 	if d.TimeZone == "" {
 		return time.Local, nil // LoadLocation("") is UTC.
 	}
+	// LoadLocation takes "Local" too, which is no IANA name.
+	if d.TimeZone == "Local" {
+		return nil, fmt.Errorf("daily: time_zone %q: not an IANA name; omit time_zone for the local zone", d.TimeZone)
+	}
 	loc, err := time.LoadLocation(d.TimeZone)
 	if err != nil {
 		return nil, fmt.Errorf("daily: time_zone %q: %w", d.TimeZone, err)
