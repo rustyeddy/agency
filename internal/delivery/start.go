@@ -455,6 +455,10 @@ func (s Service) Resume(ctx context.Context, runID string, opts RunOptions) (dev
 // planStart is PlanStart without hasRun, which also returns the opened checkout.
 func (s Service) planStart(ctx context.Context, req StartRequest) (Start, *repo.Repo, error) {
 	var none Start
+	// Else the preview and its digest would be of a limit that is refused later.
+	if req.MaxRounds < 0 || req.MaxRounds > develop.MaxRoundsLimit {
+		return none, nil, fmt.Errorf("MaxRounds %d is not from 0 to %d", req.MaxRounds, develop.MaxRoundsLimit)
+	}
 	// A missing cap or place for the checks is not yet an error: a run that is
 	// recovered has recorded its own.
 	limit, capErr := paidCap(req.Paid, 0)

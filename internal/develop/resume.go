@@ -420,6 +420,9 @@ func Blocked(j journal.Journal, runID string) (BlockedRun, error) {
 func (d *delivery) raise(opts ResumeOptions) error {
 	o := &d.opts
 	switch {
+	case opts.MaxRounds > MaxRoundsLimit:
+		// Also here, as Limits takes options that nothing else has checked.
+		return fmt.Errorf("MaxRounds %d is above %d", opts.MaxRounds, MaxRoundsLimit)
 	case opts.MaxCalls != 0 && opts.MaxCalls < o.MaxCalls:
 		return fmt.Errorf("MaxCalls %d is lower than the run's %d", opts.MaxCalls, o.MaxCalls)
 	case opts.MaxRounds != 0 && opts.MaxRounds < o.MaxRounds:

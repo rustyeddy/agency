@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -94,6 +95,68 @@ func TestResumeBlockedRefusesOverriddenAndFailed(t *testing.T) {
 	report, err, _ = f.deliver(t, context.Background(), opts)
 	want(t, report, err, OutcomeFailed, "")
 	refused(t, f, report.RunID, ResumeOptions{MaxRounds: 4, MaxCalls: 50}, "is failed, which is final")
+}
+
+// A blocked revision gets no more rounds: it is not a run.
+func TestBlockedRevisionGetsNoRounds(t *testing.T) {
+	r := newRig(t)
+	run, err := r.deliver(t, context.Background())
+	want(t, run, err, OutcomeApproved, "")
+	head := gitT(t, r.dir, "rev-parse", "HEAD")
+	calls := 0
+	coder := FakeCoder{Func: func(_ context.Context, dir string, _ Task) (Result, error) {
+		calls++
+		writes("summary.txt", fmt.Sprintln("revised", calls))(t, dir)
+		return Result{Billing: llm.BillingPlan}, nil
+	}}
+	reviewer := FakeReviewer{Func: func(_ context.Context, in ReviewInput) (ReviewResult, error) {
+		return ReviewResult{Answer: blockedAnswer(in.Commit, "no"), Billing: llm.BillingPlan}, nil
+	}}
+	const id = "revision-1"
+	report, err := Revise(context.Background(), r.checkout, ReviseRequest{ID: id, RunID: run.RunID, Parent: head},
+		coder, reviewer, r.opts.Journal, r.opts.Rounds)
+	want(t, report, err, OutcomeBlocked, "after 2 fix rounds")
+
+	if b, err := Blocked(r.opts.Journal, id); err == nil || b != (BlockedRun{}) {
+		t.Errorf("Blocked: %+v %v", b, err)
+	}
+	opts := ResumeOptions{Dir: filepath.Join(t.TempDir(), "resumed"), Journal: r.opts.Journal, Rounds: r.opts.Rounds,
+		MaxRounds: 4, MaxCalls: 50}
+	if got, err := Resume(context.Background(), r.checkout, id, coder, reviewer, opts); err == nil || got.RunID != "" {
+		t.Errorf("Resume: %+v %v", got, err)
+	}
+	if _, _, _, _, err := Limits(r.opts.Journal, id, opts); err == nil {
+		t.Error("Limits took a revision")
+	}
+
+	// A record of a revision with another limit of rounds is refused.
+	rec, err := r.opts.Journal.Latest(revisionKind, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s runState
+	if err := decodeStored(rec.Payload, &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Limits.MaxRounds = 4
+	log := runLog{journal: r.opts.Journal, kind: revisionKind, id: "revision-2", writer: "w", created: rec.CreatedAt}
+	if err := log.append(s); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadRevision(r.opts.Journal, "revision-2"); err == nil {
+		t.Error("a revision with max_rounds 4 was read")
+	}
+}
+
+func TestLimitsRefusesMaxRounds(t *testing.T) {
+	f := newFlow(t)
+	report, err, _ := f.deliver(t, context.Background(), f.options(t, f.journal))
+	want(t, report, err, OutcomeApproved, "")
+	for _, n := range []int{-1, MaxRoundsLimit + 1} {
+		if _, _, _, _, err := Limits(f.journal, report.RunID, ResumeOptions{MaxRounds: n}); err == nil {
+			t.Errorf("%d was taken", n)
+		}
+	}
 }
 
 func TestDeliverMaxRounds(t *testing.T) {

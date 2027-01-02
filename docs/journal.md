@@ -358,7 +358,8 @@ model call. `Abandon` stops a live process the same way, at its next record.
 **Outcomes.** `approved`, `blocked`, `failed` and `abandoned` are final, except
 that an operator override appends `approved` to a `blocked` run, and that
 `Resume` takes up a `blocked` run that is given [more
-rounds](develop.md#more-rounds-for-a-blocked-run). A run
+rounds](develop.md#more-rounds-for-a-blocked-run); a revision is never taken up
+and keeps two fix rounds. A run
 with no outcome (its process died, or the journal failed), `interrupted`,
 `limit` or `stopped` can be resumed or abandoned. `stopped` is an error that may
 be temporary; `failed` is one that is evidence the result or its billing cannot

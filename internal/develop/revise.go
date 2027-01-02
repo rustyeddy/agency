@@ -127,7 +127,9 @@ func LoadRevision(j journal.Journal, id string) (Report, bool, error) {
 	if err := decodeStored(rec.Payload, &s); err != nil {
 		return Report{}, false, fmt.Errorf("read revision %s: %w", id, err)
 	}
-	if rec.ID != id || len(s.Sessions) == 0 || s.Override != nil {
+	// A revision always has the default limit of rounds, which is not recorded.
+	if rec.ID != id || len(s.Sessions) == 0 || s.Override != nil ||
+		s.Limits.MaxRounds != 0 || len(s.Rounds) > DefaultMaxRounds {
 		return Report{}, false, fmt.Errorf("read revision %s: the record is unusable", id)
 	}
 	if s.Outcome == OutcomeApproved {
