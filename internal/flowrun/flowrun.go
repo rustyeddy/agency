@@ -91,8 +91,9 @@ type Result struct {
 var ErrNotAnswered = errors.New("the approval was not answered")
 
 // Run runs a workflow. It returns a Result with an empty RunID and the error if
-// the run was refused before it began. After that, it returns the result
-// together with the error of a failed or canceled run.
+// the run was refused before it began, or if another process resumed it before
+// its first step. Otherwise it returns the result together with the error of a
+// failed or canceled run.
 func Run(ctx context.Context, o Options) (Result, error) {
 	i := bundleIndex(o.Catalog, o.Workflow)
 	if i < 0 {
@@ -113,9 +114,18 @@ func Run(ctx context.Context, o Options) (Result, error) {
 		return Result{}, err // The run did not begin.
 	}
 	defer r.runtime.FinishRun(id)
+	// The record makes the run one that can be resumed, so another process may
+	// have taken it up by now. Its records are then that process's to write.
 	inst, err := r.open(id)
+	if errors.Is(err, durable.ErrLocked) {
+		return Result{}, errUnderWay(id)
+	}
 	if err == nil {
 		defer func() { _ = inst.Close() }()
+		var revision int
+		if _, revision, err = latestRun(r.journal, id); err == nil && revision != 1 {
+			return Result{}, fmt.Errorf("run %s was resumed by another process", id)
+		}
 	}
 	var before int64 // No earlier session.
 	return r.carryOn(ctx, session{record: rec, watch: sw, revision: 2, before: &before, instance: inst, openErr: err})

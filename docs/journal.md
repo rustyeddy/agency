@@ -60,8 +60,9 @@ revision, and old revisions are never rewritten.
   revisions do not repeat them. Each session, the first run and every resume,
   appends a `running` revision (the first session's is revision 1) and a final
   one, which adds `final_state` and `steps` (agent and approval steps begun).
-  Each supersedes the one before. A session whose process died has no final
-  revision. `started_at` stays that of revision 1. The final `elapsed_ns` is the
+  Each supersedes the one before. The exception is a resume of a run whose saved
+  state is already an end state: it takes no step and appends only the final
+  revision. A session whose process died has no final revision. `started_at` stays that of revision 1. The final `elapsed_ns` is the
   sum over all sessions; it is absent if an earlier session has no final
   revision, as its time is unknown.
 

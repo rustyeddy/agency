@@ -212,9 +212,11 @@ func TestResumeAfterAKillAtTheEdgesOfARun(t *testing.T) {
 		before   bool
 		state    string
 		calls    int // Of the resumed run.
+		last     int // Revision of the finished run record.
 	}{
-		"before the instance exists": {1, false, "", 2},
-		"before the final record":    {2, true, "done", 0},
+		"before the instance exists": {1, false, "", 2, 3},
+		// The saved state is an end state, so only the final record is written.
+		"before the final record": {2, true, "done", 0, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := happy(t)
@@ -251,8 +253,12 @@ func TestResumeAfterAKillAtTheEdgesOfARun(t *testing.T) {
 			if m.calls()-before != tc.calls {
 				t.Errorf("%d calls", m.calls()-before)
 			}
-			if p := payload(t, dir, "run", id, 3); p["status"] != "finished" || p["steps"] != float64(3) {
+			p := payload(t, dir, "run", id, tc.last)
+			if p["status"] != "finished" || p["steps"] != float64(3) || p["elapsed_ns"] != nil {
 				t.Errorf("run = %v", p)
+			}
+			if n := revisions(t, dir, "run", id); n != tc.last {
+				t.Errorf("run has %d revisions", n)
 			}
 		})
 	}
@@ -518,6 +524,72 @@ func TestResumeUsesTheRecordedCommit(t *testing.T) {
 	if err != nil || s.GitHub != "acme/widgets" || s.NeedsApproval {
 		t.Errorf("%+v, %v", s, err)
 	}
+}
+
+// A run can be resumed as soon as its first record is written, before Run owns
+// its instance. Run then writes nothing more.
+func TestRunLeavesARunThatWasResumedAtOnce(t *testing.T) {
+	// resumeAtOnce runs o, and calls do when the first record is stored.
+	resumeAtOnce := func(t *testing.T, o Options, do func(), want string) {
+		t.Helper()
+		o.wrapJournal = func(j journal.Journal) journal.Journal {
+			return copying{Journal: j, do: do,
+				when: func(r journal.Record) bool { return r.Kind == "run" && r.Revision == 1 }}
+		}
+		res, err := Run(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), want) || res.RunID != "" {
+			t.Fatalf("%+v, %v", res, err)
+		}
+	}
+	t.Run("still under way", func(t *testing.T) {
+		m := happy(t)
+		o := options(t, load(t, spec{}), m)
+		asked, answerNow := make(chan struct{}), make(chan struct{})
+		var res Result
+		var err error
+		done := make(chan struct{})
+		resume := func() {
+			r := again(o, o.Journal)
+			r.Approve = func(context.Context, Approval) (Decision, error) {
+				close(asked)
+				<-answerNow
+				return Decision{Outcome: "granted"}, nil
+			}
+			id := onlyRun(t, o.Journal)
+			go func() {
+				defer close(done)
+				res, err = Resume(context.Background(), id, r)
+			}()
+			select {
+			case <-asked:
+			case <-done:
+				t.Errorf("not asked: %+v, %v", res, err)
+			}
+		}
+		resumeAtOnce(t, o, resume, "is being carried out by another process")
+		id := onlyRun(t, o.Journal)
+		if n := revisions(t, o.Journal, "run", id); n != 2 {
+			t.Errorf("run has %d revisions", n)
+		}
+		close(answerNow)
+		<-done
+		finished(t, res, err)
+		if n := revisions(t, o.Journal, "run", id); n != 3 || m.calls() != 2 {
+			t.Errorf("run has %d revisions, %d calls", n, m.calls())
+		}
+	})
+	t.Run("already done", func(t *testing.T) {
+		m := happy(t)
+		o := options(t, load(t, spec{}), m)
+		resume := func() {
+			res, err := Resume(context.Background(), onlyRun(t, o.Journal), again(o, o.Journal))
+			finished(t, res, err)
+		}
+		resumeAtOnce(t, o, resume, "was resumed by another process")
+		if n := revisions(t, o.Journal, "run", onlyRun(t, o.Journal)); n != 3 || m.calls() != 2 {
+			t.Errorf("run has %d revisions, %d calls", n, m.calls())
+		}
+	})
 }
 
 func TestARunUnderWayIsNotResumedTwice(t *testing.T) {

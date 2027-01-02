@@ -151,6 +151,10 @@ func errFinished(runID string) error {
 	return fmt.Errorf("run %s is finished: there is nothing to resume", runID)
 }
 
+func errUnderWay(runID string) error {
+	return fmt.Errorf("run %s is being carried out by another process", runID)
+}
+
 // Resume carries on with a saved run. Its workflow, agents, skills, input and
 // commit are those it began with; authority, routes, limits and tools are the
 // operator's as they are now. Finished steps are not repeated. It returns what
@@ -194,7 +198,7 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	// before it is held.
 	inst, err := r.open(runID)
 	if errors.Is(err, durable.ErrLocked) {
-		return Result{}, fmt.Errorf("run %s is being carried out by another process", runID)
+		return Result{}, errUnderWay(runID)
 	}
 	if err != nil {
 		return Result{}, err
@@ -218,8 +222,14 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	sw := workflow.StartStopwatch(nil)
 	rec := first
 	rec.Bundle, rec.Input, rec.Status = nil, nil, statusRunning
-	if err := r.append("run", runID, revision+1, sw.Started, rec); err != nil {
-		return Result{}, err
+	// In an end state there is nothing to carry out, so the session has only its
+	// final record.
+	next := revision + 1
+	if !r.ended(inst.Status().State) {
+		if err := r.append("run", runID, next, sw.Started, rec); err != nil {
+			return Result{}, err
+		}
+		next++
 	}
 	// A final record holds the time of all sessions until then. A session
 	// without one took an unknown time.
@@ -227,5 +237,5 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	if latest.Status == statusRunning {
 		before = nil
 	}
-	return r.carryOn(ctx, session{record: rec, watch: sw, revision: revision + 2, before: before, instance: inst})
+	return r.carryOn(ctx, session{record: rec, watch: sw, revision: next, before: before, instance: inst})
 }
