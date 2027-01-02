@@ -36,7 +36,11 @@ type Saved struct {
 // errNotSaved is of a run of `agency run` or of an older version.
 var errNotSaved = errors.New("has no saved state: it cannot be resumed")
 
-// List returns the saved runs of a journal, oldest first. It writes nothing.
+// errHosted is of a run of a Host.
+var errHosted = errors.New("belongs to the workflow host: it cannot be resumed here")
+
+// List returns the saved runs of a journal, oldest first, without those of a
+// Host. It writes nothing.
 func List(journalDir string) ([]Saved, error) {
 	files, err := openSaved(journalDir)
 	if err != nil {
@@ -50,7 +54,7 @@ func List(journalDir string) ([]Saved, error) {
 	for _, id := range ids {
 		s, _, err := readSaved(files, journalDir, id)
 		// A run that is just beginning may have no record yet.
-		if errors.Is(err, errNotSaved) || errors.Is(err, journal.ErrNotFound) {
+		if errors.Is(err, errNotSaved) || errors.Is(err, errHosted) || errors.Is(err, journal.ErrNotFound) {
 			continue
 		}
 		if err != nil {
@@ -90,30 +94,42 @@ func loadRun(journalDir, runID string) (Saved, runRecord, error) {
 	return s, first, err
 }
 
-// readSaved reads one run. Its error matches journal.ErrNotFound if there is no
-// run record, and errNotSaved if the record has no bundle.
-func readSaved(files *journal.Files, journalDir, runID string) (Saved, runRecord, error) {
-	var none Saved
+// readFirst reads revision 1 of a run record. Its error matches
+// journal.ErrNotFound if there is none, and errNotSaved if it has no bundle.
+func readFirst(files *journal.Files, runID string) (runRecord, error) {
 	var first runRecord
 	if runID == "" {
-		return none, first, journal.ErrNotFound
+		return first, journal.ErrNotFound
 	}
 	rec, err := files.Get("run", runID, 1)
 	if err != nil {
-		return none, first, err
+		return first, err
 	}
 	// Looked at first: a record of another kind of run need not decode.
 	var probe struct {
 		Bundle json.RawMessage `json:"bundle"`
 	}
 	if err := json.Unmarshal(rec.Payload, &probe); err != nil || len(probe.Bundle) == 0 {
-		return none, first, fmt.Errorf("run %s %w", runID, errNotSaved)
+		return first, fmt.Errorf("run %s %w", runID, errNotSaved)
 	}
 	if err := json.Unmarshal(rec.Payload, &first); err != nil {
-		return none, first, fmt.Errorf("run %s: decode its record: %w", runID, err)
+		return first, fmt.Errorf("run %s: decode its record: %w", runID, err)
 	}
 	if first.Bundle == nil {
-		return none, first, fmt.Errorf("run %s %w", runID, errNotSaved)
+		return first, fmt.Errorf("run %s %w", runID, errNotSaved)
+	}
+	return first, nil
+}
+
+// readSaved reads one run. Its errors are those of readFirst, and errHosted.
+func readSaved(files *journal.Files, journalDir, runID string) (Saved, runRecord, error) {
+	var none Saved
+	first, err := readFirst(files, runID)
+	if err != nil {
+		return none, first, err
+	}
+	if first.Mode == modeHosted {
+		return none, first, fmt.Errorf("run %s %w", runID, errHosted)
 	}
 	latest, _, err := latestRun(files, runID)
 	if err != nil {
@@ -167,35 +183,11 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	if saved.Status == statusFinished {
 		return Result{}, errFinished(runID)
 	}
-	i := bundleIndex(o.Catalog, saved.Workflow)
-	if i < 0 {
-		return Result{}, fmt.Errorf("workflow %q is not in the catalog any more", saved.Workflow)
-	}
-	// The directory only names the bundle in errors.
-	bundle := first.Bundle.bundle(o.Catalog.Bundles[i].Dir)
-	if err := o.Catalog.Operator.CheckBundle(bundle); err != nil {
-		return Result{}, err
-	}
-	// The saved input is used as it is, and was accepted when the run began: it
-	// is not given to prepare, which would check it as a new one.
-	o.Workflow, o.Input = saved.Workflow, nil
-	var pin repo.Options
-	switch {
-	case first.Repository == "":
-		o.Checkout, o.GitHub = "", ""
-	case o.Checkout == "":
-		return Result{}, fmt.Errorf("run %s works on %s: a checkout of it is required", runID, first.Repository)
-	case !strings.EqualFold("github.com/"+o.GitHub, first.Repository):
-		return Result{}, fmt.Errorf("run %s works on %s, not on github.com/%s", runID, first.Repository, o.GitHub)
-	default:
-		pin.Base, pin.Commit = first.Branch, first.Base
-	}
-	r, cleanup, err := prepare(ctx, o, bundle, pin)
+	r, cleanup, err := prepareSaved(ctx, runID, first, o)
 	defer cleanup()
 	if err != nil {
 		return Result{}, err
 	}
-	r.o.Input, r.inputStored = first.Input, first.InputStored
 
 	// Only the instance's lock makes resuming safe, so nothing is written
 	// before it is held.
@@ -207,20 +199,72 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 		return Result{}, err
 	}
 	defer func() { _ = inst.Close() }()
-	if err := inst.Status().Err; err != nil {
-		return Result{}, fmt.Errorf("run %s: %w", runID, err)
-	}
-	latest, revision, err := latestRun(r.journal, runID)
+	s, err := r.resume(runID, first, inst)
 	if err != nil {
 		return Result{}, err
 	}
+	defer r.runtime.FinishRun(runID)
+	return r.carryOn(ctx, s)
+}
+
+// prepareSaved is prepare for a saved run: its bundle, input and commit are
+// those of its first record.
+func prepareSaved(ctx context.Context, runID string, first runRecord, o Options) (_ *runner, cleanup func(), err error) {
+	cleanup = func() {}
+	i := bundleIndex(o.Catalog, first.Workflow)
+	if i < 0 {
+		return nil, cleanup, fmt.Errorf("workflow %q is not in the catalog any more", first.Workflow)
+	}
+	// The directory only names the bundle in errors.
+	bundle := first.Bundle.bundle(o.Catalog.Bundles[i].Dir)
+	if err := o.Catalog.Operator.CheckBundle(bundle); err != nil {
+		return nil, cleanup, err
+	}
+	// The saved input is used as it is, and was accepted when the run began: it
+	// is not given to prepare, which would check it as a new one.
+	o.Workflow, o.Input = first.Workflow, nil
+	var pin repo.Options
+	switch {
+	case first.Repository == "":
+		o.Checkout, o.GitHub = "", ""
+	case o.Checkout == "":
+		return nil, cleanup, fmt.Errorf("run %s works on %s: a checkout of it is required", runID, first.Repository)
+	case !strings.EqualFold("github.com/"+o.GitHub, first.Repository):
+		return nil, cleanup, fmt.Errorf("run %s works on %s, not on github.com/%s", runID, first.Repository, o.GitHub)
+	default:
+		pin.Base, pin.Commit = first.Branch, first.Base
+	}
+	r, cleanup, err := prepare(ctx, o, bundle, pin)
+	if err != nil {
+		return nil, cleanup, err
+	}
+	r.o.Input, r.inputStored = first.Input, first.InputStored
+	return r, cleanup, nil
+}
+
+// resume begins a session of a saved run whose instance is held: it takes up the
+// usage of the earlier ones and writes the running record. The caller calls
+// r.runtime.FinishRun, unless there is an error.
+func (r *runner) resume(runID string, first runRecord, inst *durable.Runner[flow.Data]) (_ session, err error) {
+	var none session
+	if err := inst.Status().Err; err != nil {
+		return none, fmt.Errorf("run %s: %w", runID, err)
+	}
+	latest, revision, err := latestRun(r.journal, runID)
+	if err != nil {
+		return none, err
+	}
 	if latest.Status == statusFinished {
-		return Result{}, errFinished(runID)
+		return none, errFinished(runID)
 	}
 	if err := r.runtime.RestoreRun(runID); err != nil {
-		return Result{}, err
+		return none, err
 	}
-	defer r.runtime.FinishRun(runID)
+	defer func() {
+		if err != nil {
+			r.runtime.FinishRun(runID)
+		}
+	}()
 
 	sw := workflow.StartStopwatch(nil)
 	rec := first
@@ -230,7 +274,7 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	next := revision + 1
 	if !r.ended(inst.Status().State) {
 		if err := r.append("run", runID, next, sw.Started, rec); err != nil {
-			return Result{}, err
+			return none, err
 		}
 		next++
 	}
@@ -240,5 +284,5 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	if latest.Status == statusRunning {
 		before = nil
 	}
-	return r.carryOn(ctx, session{record: rec, watch: sw, revision: next, before: before, instance: inst})
+	return session{record: rec, watch: sw, revision: next, before: before, instance: inst}, nil
 }

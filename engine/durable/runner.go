@@ -783,19 +783,28 @@ func (r *Runner[C]) Run(ctx context.Context) error {
 			return err
 		}
 		if !progressed {
-			r.wait(ctx)
+			r.Wait(ctx)
 		}
 	}
 	return nil
 }
 
-// wait blocks until there may be work to do.
-func (r *Runner[C]) wait(ctx context.Context) {
+// Wait is for a host that calls [Runner.Step] itself. It returns when there may
+// be work to do, when ctx is canceled and when the runner is closed; it may
+// also return without work. While the runner is paused or an action is lost,
+// Step refuses, so Wait does not return for a due timer or an expired claim:
+// only for a change made by the host, such as a settlement.
+func (r *Runner[C]) Wait(ctx context.Context) {
 	r.mu.Lock()
-	_, timer, armed := r.nextTimer()
-	at := timer.Deadline
-	if _, expires, ok := r.nextExpiry(); ok && (!armed || expires.Before(at)) {
-		at, armed = expires, true
+	var at time.Time
+	armed := false
+	if r.paused == nil && r.lostPause() == nil {
+		var timer storedTimer
+		_, timer, armed = r.nextTimer()
+		at = timer.Deadline
+		if _, expires, ok := r.nextExpiry(); ok && (!armed || expires.Before(at)) {
+			at, armed = expires, true
+		}
 	}
 	r.mu.Unlock()
 
