@@ -107,5 +107,6 @@ Known limits:
   OpenBSD and DragonFly BSD.
 - One definition version per runner; there is no migration.
 
-A multi-instance dispatcher, a manual skip operation, automatic retry,
-compaction and other backends remain open.
+A manual skip operation, automatic retry, compaction and other backends remain
+open. A dispatcher for many instances is no longer open in this module, as
+`internal/flowrun` has one; this package still runs one instance per `Runner`.

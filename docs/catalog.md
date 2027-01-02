@@ -161,7 +161,8 @@ state of the runs is kept in `catalog-runs` below the journal directory.
 
 `runs` lists the runs of a journal, oldest first: each run's ID, workflow,
 version, status, state and start (UTC). It reads no catalog. With `--json` it
-prints an array. `resume` takes the full run ID. **It calls the configured
+prints an array. Both `runs` and `resume` leave out the runs of the workflow
+host. `resume` takes the full run ID. **It calls the configured
 models, which can cost money.** Its progress, questions, result and errors are
 those of `run`.
 

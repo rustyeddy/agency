@@ -127,7 +127,20 @@ func (a adapter) Execute(ctx context.Context, action engine.ScheduledAction) (du
 	if err != nil {
 		return durable.Completion{}, err
 	}
-	outcome, output, err := a.r.step(ctx, a.runID, action.Action.Type, req)
+	// The wait for a slot is before the step, so it is in no record, and a run
+	// canceled while it waits has no step record.
+	if a.r.slots != nil && action.Action.Type == flow.ActionAgent {
+		select {
+		case a.r.slots <- struct{}{}:
+		case <-ctx.Done():
+			return durable.Completion{}, ctx.Err()
+		}
+		defer func() { <-a.r.slots }()
+		if err := ctx.Err(); err != nil {
+			return durable.Completion{}, err
+		}
+	}
+	outcome, output, err := a.r.step(ctx, a.runID, action.Action.Type, req, a.r.o.Approve)
 	if err != nil {
 		return durable.Completion{}, a.fail(req, err)
 	}
@@ -182,9 +195,17 @@ func (a adapter) fail(req flow.Request, err error) error {
 
 // completion reports the outcome of a step to the machine.
 func (a adapter) completion(req flow.Request, outcome string, output json.RawMessage) (durable.Completion, error) {
+	c, err := completionOf(req, outcome, output)
+	if err != nil {
+		return c, a.fail(req, err)
+	}
+	return c, nil
+}
+
+func completionOf(req flow.Request, outcome string, output json.RawMessage) (durable.Completion, error) {
 	data, err := json.Marshal(flow.Report{Step: req.Step, Output: output})
 	if err != nil {
-		return durable.Completion{}, a.fail(req, err)
+		return durable.Completion{}, err
 	}
 	return durable.Completion{Result: engine.Result{Type: engine.EventType(outcome), Data: data}}, nil
 }
@@ -192,8 +213,10 @@ func (a adapter) completion(req flow.Request, outcome string, output json.RawMes
 func stepID(runID string, step uint64) string { return fmt.Sprintf("%s/step-%d", runID, step) }
 
 // step carries out one action and records it. It returns the outcome and output
-// to report to the machine, only if the record was written.
-func (r *runner) step(ctx context.Context, runID, action string, req flow.Request) (string, json.RawMessage, error) {
+// to report to the machine, only if the record was written. approve answers an
+// approval.
+func (r *runner) step(ctx context.Context, runID, action string, req flow.Request,
+	approve func(context.Context, Approval) (Decision, error)) (string, json.RawMessage, error) {
 	sw := workflow.StartStopwatch(nil)
 	rec := stepRecord{RunID: runID, Step: req.Step, State: req.State, Name: req.Name, StartedAt: sw.Started}
 	started := StepStarted{RunID: runID, Step: req.Step, State: req.State, Name: req.Name}
@@ -237,7 +260,7 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 			if err != nil {
 				return err
 			}
-			d, err := r.o.Approve(ctx, Approval{Name: req.Name, State: req.State, Step: req.Step,
+			d, err := approve(ctx, Approval{Name: req.Name, State: req.State, Step: req.Step,
 				Outcomes: slices.Clone(req.Outcomes), Input: input, Outputs: outputs})
 			if err != nil {
 				return err

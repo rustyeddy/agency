@@ -77,6 +77,11 @@ revision, and old revisions are never rewritten.
   directory below the journal directory, a store of the durable runner with one
   instance per run, named by the run ID.
 
+  A run of the workflow host (`internal/flowrun`) is recorded in the same way,
+  with `mode` `hosted`, and its state is in the `hosted-runs` directory instead.
+  Such a run may have several `running` revisions in a row, as closing the host
+  writes no final one and the next host appends another.
+
   The `input` of a `run` record and the `output` of a `step` record can be a
   [reference](#content) instead of the value. Revision 1 has `input_stored`,
   `true`, if its `input` is one; without it the `input` is the value, whatever it

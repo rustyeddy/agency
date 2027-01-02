@@ -46,6 +46,10 @@ type Options struct {
 	// journal fail.
 	onRuntime   func(*model.Runtime)
 	wrapJournal func(journal.Journal) journal.Journal
+
+	// hosted says that the run is a Host's: its approvals are decided from
+	// outside, and it has a mode and a store of its own.
+	hosted bool
 }
 
 // Approval is what the operator is asked to decide.
@@ -71,6 +75,12 @@ const (
 const (
 	// storeDir holds the saved state of the runs, below the journal directory.
 	storeDir = "catalog-runs"
+	// hostedStoreDir holds that of the runs of a Host, so that those and the
+	// others never take up each other's runs.
+	hostedStoreDir = "hosted-runs"
+	// The modes of a run record.
+	modeCatalog = "catalog"
+	modeHosted  = "hosted"
 	// stateVersion names the form of that state.
 	stateVersion = "catalog-run/1"
 	startEventID = "start"
@@ -108,9 +118,27 @@ func Run(ctx context.Context, o Options) (Result, error) {
 		return Result{}, err
 	}
 
+	s, err := r.begin()
+	if err != nil {
+		return Result{}, err // The run did not begin.
+	}
+	defer r.runtime.FinishRun(s.record.ID)
+	if err := r.openNew(&s); err != nil {
+		return Result{}, err
+	}
+	if s.instance != nil {
+		defer func() { _ = s.instance.Close() }()
+	}
+	return r.carryOn(ctx, s)
+}
+
+// begin writes the first record of a new run, and returns its session, which has
+// no instance yet.
+func (r *runner) begin() (session, error) {
 	// A large input is stored before the first record, which refers to it.
+	var err error
 	if r.o.Input, err = r.content.Put(r.o.Input); err != nil {
-		return Result{}, fmt.Errorf("the input: %w", err)
+		return session{}, fmt.Errorf("the input: %w", err)
 	}
 	// Put returns nothing that looks like a reference but its own.
 	r.inputStored = content.IsReference(r.o.Input)
@@ -120,24 +148,31 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	first := rec
 	first.Bundle, first.Input, first.InputStored = saveBundle(r.bundle), r.o.Input, r.inputStored
 	if err := r.append("run", id, 1, sw.Started, first); err != nil {
-		return Result{}, err // The run did not begin.
-	}
-	defer r.runtime.FinishRun(id)
-	// The record makes the run one that can be resumed, so another process may
-	// have taken it up by now. Its records are then that process's to write.
-	inst, err := r.open(id)
-	if errors.Is(err, durable.ErrLocked) {
-		return Result{}, errUnderWay(id)
-	}
-	if err == nil {
-		defer func() { _ = inst.Close() }()
-		var revision int
-		if _, revision, err = latestRun(r.journal, id); err == nil && revision != 1 {
-			return Result{}, fmt.Errorf("run %s was resumed by another process", id)
-		}
+		return session{}, err
 	}
 	var before int64 // No earlier session.
-	return r.carryOn(ctx, session{record: rec, watch: sw, revision: 2, before: &before, instance: inst, openErr: err})
+	return session{record: rec, watch: sw, revision: 2, before: &before}, nil
+}
+
+// openNew gives the session of begin its instance, or why there is none. The
+// error says that the run is another process's: the first record makes it one
+// that can be resumed, so another process may have taken it up by now. Its
+// records are then that process's to write.
+func (r *runner) openNew(s *session) error {
+	id := s.record.ID
+	inst, err := r.open(id)
+	if errors.Is(err, durable.ErrLocked) {
+		return errUnderWay(id)
+	}
+	if err == nil {
+		var revision int
+		if _, revision, err = latestRun(r.journal, id); err == nil && revision != 1 {
+			_ = inst.Close()
+			return fmt.Errorf("run %s was resumed by another process", id)
+		}
+	}
+	s.instance, s.openErr = inst, err
+	return nil
 }
 
 func bundleIndex(c catalog.Catalog, id string) int {
@@ -159,6 +194,13 @@ type runner struct {
 	// cause is the error of an adapter, which the durable runner wraps in its
 	// own texts.
 	cause error
+
+	// Of a hosted run only, else nil. slots limits the agent steps of all runs
+	// at once. stepped is called after every step of the durable runner. idle
+	// waits while there is nothing to do.
+	slots   chan struct{}
+	stepped func()
+	idle    func(context.Context) error
 }
 
 // session is one call of Run or Resume, once its running record is written.
@@ -215,7 +257,7 @@ func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Opt
 		approval = approval || do.Approval != ""
 	}
 	switch {
-	case approval && o.Approve == nil:
+	case approval && o.Approve == nil && !o.hosted:
 		return nil, cleanup, fmt.Errorf("workflow %q has an approval step, and there is nobody to ask", o.Workflow)
 	case o.Journal == "":
 		return nil, cleanup, errors.New("a journal directory is required")
@@ -304,29 +346,47 @@ func config(o catalog.Operator, b catalog.Bundle) workflow.Config {
 
 // open takes ownership of the run's saved state, creating it if there is none.
 func (r *runner) open(runID string) (*durable.Runner[flow.Data], error) {
-	store, err := durable.OpenStore(filepath.Join(r.o.Journal, storeDir))
+	dir := storeDir
+	if r.o.hosted {
+		dir = hostedStoreDir
+	}
+	store, err := durable.OpenStore(filepath.Join(r.o.Journal, dir))
 	if err != nil {
 		return nil, err
 	}
 	a := adapter{r: r, runID: runID}
-	return durable.Open(durable.Config[flow.Data]{
+	cfg := durable.Config[flow.Data]{
 		Store: store, Instance: runID, Version: stateVersion, Definition: r.def, Initial: flow.StateNew,
 		Adapters: map[string]durable.Adapter{flow.ActionAgent: a, flow.ActionApproval: a},
-	})
+	}
+	// A hosted approval is finished from outside, so that one that waits holds
+	// nothing.
+	if r.o.hosted {
+		delete(cfg.Adapters, flow.ActionApproval)
+		cfg.External = []string{flow.ActionApproval}
+	}
+	return durable.Open(cfg)
 }
 
 // carryOn takes the run to an end state, an error or a cancellation, and writes
 // the session's final record.
 func (r *runner) carryOn(ctx context.Context, s session) (Result, error) {
+	r.progress(RunStarted{RunID: s.record.ID, Limits: r.runtime.Limits()})
+
+	err := s.openErr
+	if err == nil {
+		err = r.drive(ctx, s.record.ID, s.instance)
+	}
+	return r.conclude(ctx, s, err)
+}
+
+// conclude writes the final record of a session that ended with err.
+func (r *runner) conclude(ctx context.Context, s session, err error) (Result, error) {
 	rec := s.record
 	res := Result{RunID: rec.ID, Workflow: rec.Workflow, Version: rec.Version,
 		Status: statusRunning, Outputs: map[string]json.RawMessage{}}
-	r.progress(RunStarted{RunID: res.RunID, Limits: r.runtime.Limits()})
-
-	err := s.openErr
 	var unread error // Of an output of the result.
-	if err == nil {
-		err = r.drive(ctx, res.RunID, s.instance)
+	if s.openErr == nil {
 		unread = r.read(&res, s.instance.Status())
 	}
 	switch {
@@ -381,8 +441,16 @@ func (r *runner) drive(ctx context.Context, runID string, inst *durable.Runner[f
 			return r.cause
 		case err != nil:
 			return err
-		case !progressed:
+		case !progressed && r.idle == nil:
 			return fmt.Errorf("internal error: nothing left to do in state %q, which is no end state", state)
+		}
+		if r.stepped != nil {
+			r.stepped()
+		}
+		if !progressed {
+			if err := r.idle(ctx); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -419,8 +487,12 @@ func (r *runner) runRecord(id string, sw workflow.Stopwatch) runRecord {
 	if !r.inputStored {
 		text = objective(r.o.Input)
 	}
+	mode := modeCatalog
+	if r.o.hosted {
+		mode = modeHosted
+	}
 	rec := runRecord{
-		Run: workflow.Run{ID: id, Workflow: r.o.Workflow, Objective: text, Mode: "catalog",
+		Run: workflow.Run{ID: id, Workflow: r.o.Workflow, Objective: text, Mode: mode,
 			Status: statusRunning, StartedAt: sw.Started, Results: []workflow.Result{}},
 		Version: r.bundle.Workflow.Version,
 	}
