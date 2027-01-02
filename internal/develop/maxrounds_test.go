@@ -3,7 +3,9 @@
 package develop
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -23,7 +25,12 @@ func changing(t *testing.T, f *flow) {
 func payload(t *testing.T, f *flow, id string) string {
 	t.Helper()
 	_, rec := latest(t, f.journal, id)
-	return string(rec.Payload)
+	// The journal indents what it stores.
+	var b bytes.Buffer
+	if err := json.Compact(&b, rec.Payload); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
 }
 
 func TestResumeBlocked(t *testing.T) {
