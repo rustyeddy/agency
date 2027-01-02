@@ -28,7 +28,8 @@ func newServeCommand(stderr io.Writer, dryRun func(cmd *cobra.Command, address s
 			"With --execute it serves the workflows of the catalog and registered ones, and starts runs\n" +
 			"of them, which call real models: this can cost money. It needs --journal, and the\n" +
 			"operator's file must set a daily cap. It listens on loopback only, and every request but\n" +
-			"GET /api/health needs the token of the file named in the log. See docs/architecture.md.",
+			"GET /api/health needs a token of the files named in the log: that of clients and workers,\n" +
+			"or the operator's, which `agency runs` uses. See docs/architecture.md.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			given := cmd.Flags().Changed
@@ -82,7 +83,7 @@ func serveExecute(cmd *cobra.Command, stderr io.Writer, address string, maxAgent
 	if err != nil {
 		return err
 	}
-	token, tokenPath, err := transport.LoadToken(dir)
+	tokens, tokenFiles, err := transport.LoadTokens(dir)
 	if err != nil {
 		return err
 	}
@@ -92,5 +93,5 @@ func serveExecute(cmd *cobra.Command, stderr io.Writer, address string, maxAgent
 	}
 	// After the server has stopped.
 	defer func() { err = errors.Join(err, host.Close()) }()
-	return transport.ServeExecute(ctx, listener, transport.ExecuteHandler(host, token), tokenPath)
+	return transport.ServeExecute(ctx, listener, transport.ExecuteHandler(host, tokens), tokenFiles)
 }

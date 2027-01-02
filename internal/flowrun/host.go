@@ -53,6 +53,8 @@ var (
 	ErrDecided = errors.New("the approval is already decided otherwise")
 	// ErrBadOutcome reports an outcome that the step does not declare.
 	ErrBadOutcome = errors.New("the step does not declare the outcome")
+	// ErrNotFailed reports a run that cannot be resumed as it is not failed.
+	ErrNotFailed = errors.New("the run is not failed")
 
 	errWatchClosed = errors.New("the watch is closed")
 )
@@ -871,7 +873,7 @@ func (h *Host) Resume(ctx context.Context, runID string) error {
 	h.mu.Lock()
 	if run.busy || run.info.Status != statusFailed {
 		h.mu.Unlock()
-		return fmt.Errorf("run %s is not failed: there is nothing to resume", runID)
+		return fmt.Errorf("run %s: %w: there is nothing to resume", runID, ErrNotFailed)
 	}
 	run.busy = true
 	h.mu.Unlock()

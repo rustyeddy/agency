@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/internal/content"
 	"github.com/rustyeddy/agency/internal/flowrun"
 )
@@ -53,7 +54,43 @@ func (f *fakeHost) Today() (flowrun.DayUsage, bool) {
 	return flowrun.DayUsage{Day: "2027-01-02", MaxTokens: 5}, true
 }
 
-const testToken = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+func (f *fakeHost) Offers(string) []flowrun.Offer {
+	if f.closed {
+		return nil
+	}
+	return []flowrun.Offer{}
+}
+
+func (f *fakeHost) Claim(context.Context, string, uint64, string, time.Duration) (flowrun.Assignment, error) {
+	return flowrun.Assignment{Token: "SECRET-CLAIM"}, f.err
+}
+
+func (f *fakeHost) Renew(context.Context, string, uint64, string, time.Duration) (time.Time, error) {
+	return time.Time{}, f.err
+}
+
+func (f *fakeHost) Report(context.Context, string, uint64, string, flowrun.WorkerResult) error {
+	return f.err
+}
+
+func (f *fakeHost) Decide(context.Context, string, uint64, flowrun.Decision) error { return f.err }
+
+func (f *fakeHost) OfferAgain(context.Context, string, uint64, string, string) error { return f.err }
+
+func (f *fakeHost) Settle(context.Context, string, uint64, string, string, flowrun.WorkerResult) error {
+	return f.err
+}
+
+func (f *fakeHost) Resume(context.Context, string) error { return f.err }
+
+func (f *fakeHost) Watch() *flowrun.Watch { return nil }
+
+const (
+	testToken     = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	operatorToken = "ZYXWVUTSRQPONMLKJIHGFEDCBA"
+)
+
+var testTokens = Tokens{Client: testToken, Operator: operatorToken}
 
 // call is a request with the token, changed by change.
 func call(h http.Handler, method, path, body string, change ...func(*http.Request)) *httptest.ResponseRecorder {
@@ -72,7 +109,7 @@ const goodStart = `{"request_id":"a","workflow":{"id":"w","version":"1"},"input"
 
 func TestExecuteRoutes(t *testing.T) {
 	f := &fakeHost{}
-	h := ExecuteHandler(f, testToken)
+	h := ExecuteHandler(f, testTokens)
 	for _, tc := range []struct {
 		method, path, body string
 		created            bool
@@ -120,7 +157,7 @@ func TestExecuteRoutes(t *testing.T) {
 }
 
 func TestExecuteBodies(t *testing.T) {
-	h := ExecuteHandler(&fakeHost{}, testToken)
+	h := ExecuteHandler(&fakeHost{}, testTokens)
 	for name, tc := range map[string]struct {
 		path, body string
 		status     int
@@ -169,7 +206,7 @@ func TestServeExecuteOptionsAsterisk(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- ServeExecute(ctx, listener, ExecuteHandler(&fakeHost{}, testToken), "token") }()
+	go func() { done <- ServeExecute(ctx, listener, ExecuteHandler(&fakeHost{}, testTokens), TokenFiles{}) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -223,8 +260,20 @@ func TestExecuteErrors(t *testing.T) {
 		{flowrun.ErrRefused, 422},
 		{flowrun.ErrHostClosed, 503},
 		{errors.New("SECRET-CAUSE"), 500},
+		{flowrun.ErrNotOffered, 409},
+		{flowrun.ErrNotRunning, 409},
+		{flowrun.ErrNotWaiting, 409},
+		{flowrun.ErrDecided, 409},
+		{flowrun.ErrNotFailed, 409},
+		{durable.ErrClaimed, 409},
+		{durable.ErrClaimEnded, 409},
+		{durable.ErrFinished, 409},
+		{durable.ErrLost, 409},
+		{durable.ErrNotLost, 409},
+		{durable.ErrPaused, 409},
+		{flowrun.ErrBadOutcome, 422},
 	} {
-		h := ExecuteHandler(&fakeHost{err: fmt.Errorf("context: %w", tc.err)}, testToken)
+		h := ExecuteHandler(&fakeHost{err: fmt.Errorf("context: %w", tc.err)}, testTokens)
 		for _, w := range []*httptest.ResponseRecorder{
 			call(h, "GET", "/api/v1/workflows", ""),
 			call(h, "POST", "/api/v1/workflows", "{}"),
@@ -240,14 +289,14 @@ func TestExecuteErrors(t *testing.T) {
 			}
 		}
 	}
-	h := ExecuteHandler(&fakeHost{closed: true}, testToken)
+	h := ExecuteHandler(&fakeHost{closed: true}, testTokens)
 	if w := call(h, "GET", "/api/v1/runs", ""); w.Code != 503 {
 		t.Errorf("runs of a closed host: %d", w.Code)
 	}
 }
 
 func TestExecuteWho(t *testing.T) {
-	h := ExecuteHandler(&fakeHost{}, testToken)
+	h := ExecuteHandler(&fakeHost{}, testTokens)
 	hosts := map[string]int{
 		"localhost": 200, "LocalHost:8090": 200, "127.0.0.1": 200, "127.9.9.9:1": 200, "[::1]": 200, "[::1]:8090": 200,
 		"": 403, "example.com": 403, "localhost.example.com:80": 403, "10.0.0.1:8090": 403, "0.0.0.0": 403, "[::]:80": 403,
@@ -292,7 +341,7 @@ func TestExecuteRunDetail(t *testing.T) {
 			Input: json.RawMessage(`"NOT-HERE"`)},
 		Work: &flowrun.WorkDetail{Name: "build", State: "building", Step: 2, Attempts: 1, Worker: "me", Expires: expires},
 	}}
-	h := ExecuteHandler(f, testToken)
+	h := ExecuteHandler(f, testTokens)
 	body := call(h, "GET", "/api/v1/runs/R", "").Body.String()
 	for _, want := range []string{`"input":"in"`, `"outputs":{"s":1}`,
 		`"approval":{"name":"publish","state":"approval","step":3,"outcomes":["granted"]}`,

@@ -27,12 +27,12 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 
 | Package | Role |
 | --- | --- |
-| `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `catalog` lists and shows the workflow catalog, and `catalog run` runs one of its workflows through `internal/flowrun`. `serve --execute` puts the `Host` of `internal/flowrun` behind the [HTTP API](#http-api). `develop` does not use the engine or the service. `plan TARGET` uses `internal/planner` to write a plan and `internal/delivery` to post it. |
+| `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `runs`, `version`. `catalog` lists and shows the workflow catalog, and `catalog run` runs one of its workflows through `internal/flowrun`. `serve --execute` puts the `Host` of `internal/flowrun` behind the [HTTP API](#http-api), and `runs` is the [operator's commands](#the-operators-commands) for such a server. `develop` does not use the engine or the service. `plan TARGET` uses `internal/planner` to write a plan and `internal/delivery` to post it. |
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
 | `internal/catalog` | Loads workflow bundles (state machine, agents, skills) and checks them against the operator's file. Also reads a bundle given as one JSON value, to be registered. The operator's file may set a [daily cap](catalog.md#daily-cap) on hosted runs. Runs nothing; `agency catalog` lists and shows it. See [catalog.md](catalog.md). |
-| `internal/flowrun` | Runs one workflow of the catalog, its agents and approvals, on the model runtime and `engine/durable`, journals every step, and lists and resumes saved runs. It asks and prints nothing; `agency catalog run`, `runs` and `resume` do. Its `Host` owns many runs in one process, takes the decisions of their approvals, and offers their worker steps to workers, which claim them and report, while the operator settles one whose worker disappeared. It also keeps [registered workflows](catalog.md#registered-workflows) and starts runs of them. A start with a request ID begins one run however often it is asked. A journal has one `Host` at a time. `agency serve --execute` offers it over HTTP; workers, approvals, resuming and settling are not offered yet. With a [daily cap](catalog.md#daily-cap), it adds up what its runs used on the day, from their `model_call` records, and starts no agent step once the cap is reached. |
+| `internal/flowrun` | Runs one workflow of the catalog, its agents and approvals, on the model runtime and `engine/durable`, journals every step, and lists and resumes saved runs. It asks and prints nothing; `agency catalog run`, `runs` and `resume` do. Its `Host` owns many runs in one process, takes the decisions of their approvals, and offers their worker steps to workers, which claim them and report, while the operator settles one whose worker disappeared. It also keeps [registered workflows](catalog.md#registered-workflows) and starts runs of them. A start with a request ID begins one run however often it is asked. A journal has one `Host` at a time. `agency serve --execute` offers it [over HTTP](#executing-workflows). With a [daily cap](catalog.md#daily-cap), it adds up what its runs used on the day, from their `model_call` records, and starts no agent step once the cap is reached. |
 | `internal/service` | The application boundary for workflow use cases. `Open` builds the runtime, the tools, the journal and the engine from the configuration. It knows nothing about transports. |
-| `internal/transport` | The HTTP handlers and the server loop: the dry-run API over the service, and the executing API over the `Host` of `internal/flowrun`, with its token. Transports must not bypass these. |
+| `internal/transport` | The HTTP handlers and the server loop: the dry-run API over the service, and the executing API over the `Host` of `internal/flowrun`, with its two tokens and its stream of events. Its `Client` calls that API as the operator, on loopback only. Transports must not bypass these. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). It also holds the GitHub reads that `agency develop` uses. Its `Push` and `CreateDraft`, used only by an approved `agency develop publish`, and `MarkReady` and `MergePull`, used only by an approved `agency develop merge`, are the module's only writes to GitHub; `PullFastForward`, of the same command, is its only write to the checkout. None of them is a tool. |
 | `internal/target` | The operator's repository map (`~/.config/agency/repos.json`) and resolving `example 72` or a GitHub URL to one confirmed target. Read-only. |
@@ -279,11 +279,21 @@ address is refused, also one without a host such as `:8090`. `--config` is not
 used. A journal has one such server at a time. On a signal the server stops, then
 the host closes, and the next start carries on with the unfinished runs.
 
-**Token.** It is in `agency/serve/token` under `$XDG_STATE_HOME` or
-`~/.local/state`, and the log names the file. It is made, with mode 0600, if
-there is none, and kept over restarts. To change it, delete the file and start
-`serve` again. A file that is a symlink, is not yours, is open to your group or
-others, or does not hold one token of at least 26 letters or digits is refused.
+**Tokens.** There are two, in `agency/serve` under `$XDG_STATE_HOME` or
+`~/.local/state`, and the log names the files:
+
+| File | For | Good for |
+| --- | --- | --- |
+| `token` | clients and workers | Every request but those of the operator, which give 403. |
+| `operator-token` | the operator, and [`agency runs`](#the-operators-commands) | Every request. |
+
+Each is made, with mode 0600, if there is none, and kept over restarts. To change
+one, delete its file and start `serve` again. A file that is a symlink, is not
+yours, is open to your group or others, or does not hold one token of at least 26
+letters or digits is refused, and so are two equal tokens. Give a worker only
+`token`. A process of your own user can read both files: the two tokens keep
+apart what a program is given, not what it can reach. There is no token for each
+worker: any of them can claim any offered step.
 
 **Every request** needs a `Host` header naming `localhost` or a loopback address,
 and must have no `Origin` header (else 403): no web page uses this API, and there
@@ -318,20 +328,135 @@ run: 201, with its status.
 `attempts`, `lost` and, while it is claimed, `worker` and `expires`. Neither
 holds a claim token.
 
+#### Worker steps
+
+A worker is a process, in any language, that carries out the
+[worker steps](catalog.md#worker-steps) of runs: it looks for an offer, claims
+it, does the work and reports. `STEP` is the number of the step, so that a late
+request does not act on a later one.
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `GET /api/v1/offers`, with `?worker=NAME` or without | | `{"offers":[...]}`, each with `run_id`, `workflow`, `worker`, `state`, `step` and `attempt` |
+| `POST /api/v1/runs/{id}/steps/STEP/claim` | `worker`, `seconds` | The offer, `workflow_version`, `claim`, `expires`, `outcomes`, `input`, `outputs` |
+| `POST /api/v1/runs/{id}/steps/STEP/renew` | `claim`, `seconds` | `{"expires"}` |
+| `POST /api/v1/runs/{id}/steps/STEP/report` | `claim`, `outcome`, `reason`, `output` | `{"ok":true}` |
+| `GET /api/v1/events` | | [A stream of events](#events) |
+
+Only with the operator's token:
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `POST /api/v1/runs/{id}/steps/STEP/decide` | `outcome`, `reason` | `{"ok":true}`: decides an approval. |
+| `POST /api/v1/runs/{id}/steps/STEP/offer` | `by`, `reason` | `{"ok":true}`: offers a lost step again. |
+| `POST /api/v1/runs/{id}/steps/STEP/settle` | `by`, `reason`, `outcome`, `output` | `{"ok":true}`: finishes a lost step. |
+| `POST /api/v1/runs/{id}/resume` | none | `{"ok":true}`: takes up a failed run again. |
+
+- `worker` in a claim names the process, and `by` the operator: 1 to 200
+  characters, not blank, without control characters. The `worker` of an offer is
+  the name the workflow gives.
+- `seconds`, for how long the claim holds, is optional: a whole number from 1 to
+  3600, by default 300.
+- `output` is optional and any JSON value, of at most 10 MiB; it is kept with the
+  outcome and reason, which count towards that limit. `reason` of `report` and
+  `decide` is optional. `reason` of `offer` and `settle` must not be blank, and
+  that of `settle` is also the reason of the result.
+- A body is one JSON object with no other field and no key twice, of at most
+  64 KiB, and for `report` and `settle` as much as a start.
+- `claim` is the secret of the claim. Only the answer to `claim` holds it.
+
+The same report, decision or settlement again is a 200, so a worker that got no
+answer sends it again. A **409 to `renew` or `report` tells the worker to stop**:
+the step is no longer its own.
+
+A claim whose answer was lost cannot be asked for again. Nobody holds its
+secret, so it expires, and counts as one of the step's attempts. A step whose
+last allowed claim expired is `lost` and waits for the operator.
+
+From offer to report, with `curl` and `jq`:
+
+```sh
+TOKEN=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/agency/serve/token")
+API=http://127.0.0.1:8090/api/v1
+auth="Authorization: Bearer $TOKEN"
+
+offer=$(curl -sS "$API/offers?worker=build" -H "$auth" | jq -c '.offers[0] // empty')
+[ -n "$offer" ] || exit 0
+step=$API/runs/$(jq -r .run_id <<<"$offer")/steps/$(jq -r .step <<<"$offer")
+
+work=$(curl -sS --fail "$step/claim" -H "$auth" -d '{"worker":"builder-1","seconds":600}') || exit 1
+claim=$(jq -r .claim <<<"$work")
+jq .input <<<"$work"   # Do the work; renew with "$step/renew" if it takes long.
+
+curl -sS "$step/report" -H "$auth" \
+  -d "$(jq -n --arg c "$claim" '{claim:$c, outcome:"built", reason:"tests pass", output:{commit:"abc123"}}')"
+```
+
+#### Events
+
+`GET /api/v1/events` is a stream of server-sent events, so that a client need not
+ask over and over:
+
+```
+event: ready
+data: {}
+
+event: runs
+data: {"run_ids":["..."]}
+```
+
+`ready` comes once the server watches: a client that reads the state after it
+misses nothing. `runs` names runs that changed, which covers a step that waits
+for a worker. It is a hint: changes can be told together, and there are no event
+IDs and no replay. A client that lost the stream connects again and reads the
+state. Every 20 seconds without a change a comment line is sent. Each write has
+10 seconds. There are at most 64 streams at once (else 429), and a signal ends
+them at once.
+
+#### Errors
+
 Errors are `{"error":"..."}`:
 
 | Code | When |
 | --- | --- |
-| 400 | The body of a start is not the JSON expected. |
+| 400 | A body or field is not as expected. |
 | 401 | The token is missing or wrong. |
-| 403 | The `Host` header is not local, or there is an `Origin` header. |
-| 404 | No such workflow, version, run or path. |
+| 403 | The `Host` header is not local, there is an `Origin` header, or the request is the operator's. |
+| 404 | No such workflow, version, run or path; a step that is not a plain number. |
 | 405 | Wrong method. |
-| 409 | The ID is the catalog's, the version is registered with other content, or the request ID was used for another request. |
-| 413 | The body or input is too large. |
-| 422 | Refused by the rules. |
+| 409 | The ID is the catalog's, the version is registered with other content, or the request ID was used for another request. Or the present state does not allow it: the step is not offered or not a waiting approval, the run is not carried out or not failed, the step is claimed, lost or not lost, the claim ended, or it was decided or finished otherwise. |
+| 413 | The body, input or output is too large. |
+| 422 | Refused by the rules, or an outcome that the step does not declare. |
+| 429 | Too many streams of events. |
 | 500 | Anything else. The cause is in the log. |
 | 503 | The host is closing. |
+
+#### The operator's commands
+
+`agency runs` is for a server on this computer, `127.0.0.1:8090` unless
+`--server` says otherwise:
+
+```
+agency runs list|show [RUN] [--json]
+agency runs decide RUN [--step N --outcome X] [--reason TEXT]
+agency runs settle RUN --outcome X --reason TEXT [--output-file FILE] [--step N]
+agency runs offer  RUN --reason TEXT [--step N]
+agency runs resume RUN
+```
+
+- It reads the operator's token from the state directory, makes none, and sends
+  it only to a loopback address, through no proxy and after no redirect. It sends
+  it to whatever listens there: on a computer with other users, check that the
+  port is your server's.
+- `decide` in a terminal shows the outputs and asks. Otherwise `--step` and
+  `--outcome` are both required, so that nothing is decided that was not looked
+  at.
+- `settle` and `offer` act on the lost step, and fail if there is none or
+  `--step` is another one. `--output-file` holds one JSON value. **`offer` may
+  repeat what the lost worker did.**
+- **`resume` calls real models and can cost money.**
+
+#### A start by hand
 
 ```sh
 TOKEN=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/agency/serve/token")

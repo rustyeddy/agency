@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/internal/content"
 	"github.com/rustyeddy/agency/internal/flowrun"
 	"github.com/rustyeddy/agency/internal/strictjson"
@@ -32,27 +33,38 @@ type Host interface {
 	StartOnce(ctx context.Context, r flowrun.StartRequest) (flowrun.HostedRun, bool, error)
 	Inspect(runID string) (flowrun.RunDetail, error)
 	Today() (flowrun.DayUsage, bool)
+	Offers(worker string) []flowrun.Offer
+	Claim(ctx context.Context, runID string, step uint64, by string, d time.Duration) (flowrun.Assignment, error)
+	Renew(ctx context.Context, runID string, step uint64, token string, d time.Duration) (time.Time, error)
+	Report(ctx context.Context, runID string, step uint64, token string, result flowrun.WorkerResult) error
+	Decide(ctx context.Context, runID string, step uint64, d flowrun.Decision) error
+	OfferAgain(ctx context.Context, runID string, step uint64, by, reason string) error
+	Settle(ctx context.Context, runID string, step uint64, by, reason string, result flowrun.WorkerResult) error
+	Resume(ctx context.Context, runID string) error
+	Watch() *flowrun.Watch
 }
 
 var _ Host = (*flowrun.Host)(nil)
 
-type runView struct {
+// RunView is a run as the executing API answers it.
+type RunView struct {
 	flowrun.HostedRun
 	Input    json.RawMessage            `json:"input"`
 	Outputs  map[string]json.RawMessage `json:"outputs"`
-	Approval *approvalView              `json:"approval,omitempty"`
-	Work     *workView                  `json:"work,omitempty"`
+	Approval *ApprovalView              `json:"approval,omitempty"`
+	Work     *WorkView                  `json:"work,omitempty"`
 }
 
-type approvalView struct {
+// ApprovalView is the approval that waits.
+type ApprovalView struct {
 	Name     string   `json:"name"`
 	State    string   `json:"state"`
 	Step     uint64   `json:"step"`
 	Outcomes []string `json:"outcomes"`
 }
 
-// workView never holds the token of a claim.
-type workView struct {
+// WorkView is the worker step a run is at. It never holds the token of a claim.
+type WorkView struct {
 	Name     string    `json:"name"`
 	State    string    `json:"state"`
 	Step     uint64    `json:"step"`
@@ -63,13 +75,13 @@ type workView struct {
 	Expires  time.Time `json:"expires,omitzero"` // While it is claimed.
 }
 
-func viewOf(d flowrun.RunDetail) runView {
-	v := runView{HostedRun: d.HostedRun, Input: d.Input, Outputs: d.Outputs}
+func viewOf(d flowrun.RunDetail) RunView {
+	v := RunView{HostedRun: d.HostedRun, Input: d.Input, Outputs: d.Outputs}
 	if a := d.Approval; a != nil {
-		v.Approval = &approvalView{Name: a.Name, State: a.State, Step: a.Step, Outcomes: a.Outcomes}
+		v.Approval = &ApprovalView{Name: a.Name, State: a.State, Step: a.Step, Outcomes: a.Outcomes}
 	}
 	if w := d.Work; w != nil {
-		v.Work = &workView{Name: w.Name, State: w.State, Step: w.Step, Outcomes: w.Outcomes,
+		v.Work = &WorkView{Name: w.Name, State: w.State, Step: w.Step, Outcomes: w.Outcomes,
 			Attempts: w.Attempts, Lost: w.Lost}
 		if w.Worker != "" && !w.Lost {
 			v.Work.Worker, v.Work.Expires = w.Worker, w.Expires
@@ -79,10 +91,18 @@ func viewOf(d flowrun.RunDetail) runView {
 }
 
 // ExecuteHandler is the API over a host, whose runs call real models. Every
-// request but that of the health needs the token.
-func ExecuteHandler(host Host, token string) http.Handler {
-	a := api{host}
-	want := sha256.Sum256([]byte(token))
+// request but that of the health needs one of the tokens, and those of the
+// operator need the operator's.
+func ExecuteHandler(host Host, tokens Tokens) http.Handler {
+	return executeHandler(host, tokens, func() watcher { return host.Watch() })
+}
+
+// executeHandler is ExecuteHandler with the watches of the streams, which a test
+// can be.
+func executeHandler(host Host, tokens Tokens, watch func() watcher) http.Handler {
+	a := api{host: host, watch: watch, streams: make(chan struct{}, maxStreams)}
+	client := sha256.Sum256([]byte(tokens.Client))
+	operator := sha256.Sum256([]byte(tokens.Operator))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !loopbackHost(r.Host) {
 			fail(w, http.StatusForbidden, "the Host header must name localhost or a loopback address")
@@ -99,12 +119,27 @@ func ExecuteHandler(host Host, token string) http.Handler {
 		}
 		given, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		got := sha256.Sum256([]byte(given))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 || !bearer || token == "" {
+		isClient := subtle.ConstantTimeCompare(got[:], client[:]) == 1 && tokens.Client != ""
+		isOperator := subtle.ConstantTimeCompare(got[:], operator[:]) == 1 && tokens.Operator != ""
+		if !bearer || !isClient && !isOperator {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			fail(w, http.StatusUnauthorized, "a valid bearer token is required")
 			return
 		}
-		switch id, isRun := strings.CutPrefix(path, "/api/v1/runs/"); {
+		// forOperator refuses, before the body is read, all but the operator.
+		forOperator := func(f http.HandlerFunc) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				if !isOperator {
+					fail(w, http.StatusForbidden, "this request needs the operator's token")
+					return
+				}
+				f(w, r)
+			}
+		}
+		id, isRun := strings.CutPrefix(path, "/api/v1/runs/")
+		parts := strings.Split(id, "/")
+		isRun = isRun && parts[0] != ""
+		switch {
 		case path == "/api/health":
 			method(w, r, handlers{"GET": nil})
 		case path == "/api/v1/workflows":
@@ -113,8 +148,29 @@ func ExecuteHandler(host Host, token string) http.Handler {
 			method(w, r, handlers{"GET": a.runs, "POST": a.start})
 		case path == "/api/v1/usage":
 			method(w, r, handlers{"GET": a.usage})
-		case isRun && id != "" && !strings.Contains(id, "/"):
+		case path == "/api/v1/offers":
+			method(w, r, handlers{"GET": a.offers})
+		case path == "/api/v1/events":
+			method(w, r, handlers{"GET": a.events})
+		case isRun && len(parts) == 1:
 			method(w, r, handlers{"GET": func(w http.ResponseWriter, _ *http.Request) { a.run(w, id) }})
+		case isRun && len(parts) == 2 && parts[1] == "resume":
+			method(w, r, handlers{"POST": forOperator(func(w http.ResponseWriter, r *http.Request) {
+				a.resume(w, r, parts[0])
+			})})
+		case isRun && len(parts) == 4 && parts[1] == "steps":
+			step, plain := stepNumber(parts[2])
+			on := func(f stepHandler) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) { f(w, r, parts[0], step) }
+			}
+			actions := handlers{"claim": on(a.claim), "renew": on(a.renew), "report": on(a.report),
+				"decide": forOperator(on(a.decide)), "offer": forOperator(on(a.offerAgain)),
+				"settle": forOperator(on(a.settle))}
+			if f := actions[parts[3]]; f != nil && plain {
+				method(w, r, handlers{"POST": f})
+				return
+			}
+			fail(w, http.StatusNotFound, "no such path")
 		default:
 			fail(w, http.StatusNotFound, "no such path")
 		}
@@ -129,11 +185,13 @@ func method(w http.ResponseWriter, r *http.Request, h handlers) {
 		f(w, r)
 		return
 	}
-	allowed := "GET"
-	if _, ok := h["POST"]; ok {
-		allowed = "GET, POST"
+	var allowed []string
+	for _, m := range []string{http.MethodGet, http.MethodPost} {
+		if _, ok := h[m]; ok {
+			allowed = append(allowed, m)
+		}
 	}
-	w.Header().Set("Allow", allowed)
+	w.Header().Set("Allow", strings.Join(allowed, ", "))
 	fail(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
@@ -156,7 +214,11 @@ func loopbackHost(header string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-type api struct{ host Host }
+type api struct {
+	host    Host
+	watch   func() watcher
+	streams chan struct{} // One for each stream of events.
+}
 
 func (a api) workflows(w http.ResponseWriter, _ *http.Request) {
 	list, err := a.host.Workflows()
@@ -311,11 +373,18 @@ func failWith(w http.ResponseWriter, err error) {
 	case errors.Is(err, content.ErrTooLarge):
 		status = http.StatusRequestEntityTooLarge
 	case errors.Is(err, flowrun.ErrReserved), errors.Is(err, flowrun.ErrRegistered),
-		errors.Is(err, flowrun.ErrRequestReused):
+		errors.Is(err, flowrun.ErrRequestReused),
+		// The present state does not allow it.
+		errors.Is(err, flowrun.ErrNotOffered), errors.Is(err, flowrun.ErrNotRunning),
+		errors.Is(err, flowrun.ErrNotWaiting), errors.Is(err, flowrun.ErrDecided),
+		errors.Is(err, flowrun.ErrNotFailed), errors.Is(err, durable.ErrClaimed),
+		errors.Is(err, durable.ErrClaimEnded), errors.Is(err, durable.ErrFinished),
+		errors.Is(err, durable.ErrLost), errors.Is(err, durable.ErrNotLost),
+		errors.Is(err, durable.ErrPaused):
 		status = http.StatusConflict
 	case errors.Is(err, flowrun.ErrNoWorkflow), errors.Is(err, flowrun.ErrNoRun):
 		status = http.StatusNotFound
-	case errors.Is(err, flowrun.ErrRefused):
+	case errors.Is(err, flowrun.ErrRefused), errors.Is(err, flowrun.ErrBadOutcome):
 		status = http.StatusUnprocessableEntity
 	default:
 		slog.Error("the request failed", "error", err)

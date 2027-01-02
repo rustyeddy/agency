@@ -20,7 +20,7 @@ Workflows can live in other repositories: pass their file with `--config`.
 
 | Path | Contents |
 | --- | --- |
-| `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. |
+| `cmd/agency/` | The `agency` command: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `runs`, `version`. |
 | `engine/` | Public Go package: state machines with a runtime that delivers events, executes actions and runs timers, in memory. |
 | `examples/state-machine/` | A separate Go module that drives `engine` through a document review. |
 | [`examples/gardener/`](examples/gardener/README.md) | A separate Go module that simulates a watering check with `engine`'s runtime, a timer and a fake executor. |
@@ -65,7 +65,19 @@ journal (`journal_dir` in the configuration or `--journal`) and
 runtime and has no authentication, so keep it on a loopback address.
 `serve --execute --journal DIR` instead runs the workflows of the catalog over an
 authenticated, loopback-only [HTTP API](docs/architecture.md#executing-workflows);
-it calls real models, which costs money.
+it calls real models, which costs money. Worker processes in any language carry
+out [worker steps](docs/catalog.md#worker-steps) over it. The operator decides
+approvals, deals with lost steps and resumes failed runs with
+[`agency runs`](docs/architecture.md#the-operators-commands):
+
+```sh
+build/agency runs list                    # of the server on this computer
+build/agency runs show RUN
+build/agency runs decide RUN              # shows the outputs, then asks
+build/agency runs offer RUN --reason "the worker crashed"   # may repeat what it did
+build/agency runs settle RUN --outcome built --reason "done by hand"
+build/agency runs resume RUN              # calls real models, which costs money
+```
 
 `resolve` confirms one issue or pull request and prints it as JSON. It takes a
 shortcut from the operator's [repository map](docs/setup.md#2-repository-map)

@@ -191,7 +191,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		return transport.Serve(cmd.Context(), address, transport.Handler(app))
 	})
 
-	root.AddCommand(validate, plan, run, serveCmd, newMetricsCommand(stdout), newResolveCommand(stdout), newDevelopCommand(stdout, stderr), newCatalogCommand(stdout, stderr))
+	root.AddCommand(validate, plan, run, serveCmd, newMetricsCommand(stdout), newResolveCommand(stdout), newDevelopCommand(stdout, stderr), newCatalogCommand(stdout, stderr), newRunsCommand(stdout, stderr))
 	version.Add(root)
 	return root
 }
