@@ -47,6 +47,15 @@ is held in memory only, so a new `Open` evaluates the cause again. Submitted
 events are still accepted. Opening and restoring call no adapter, guard or
 callback.
 
+**External actions.** A host may declare action types that are finished from
+outside; none of them has an adapter. Such an action is saved as `waiting`, and
+the runner goes on with timers, events and other actions. `Complete` takes the
+action ID and records the completion and its result event in one commit, also
+while an action runs or the runner is paused. It goes by the saved status, not
+the configuration. A digest of the completion is saved, so that the same one
+submitted again has no effect and a different one is refused. Who may complete
+an action is for the host to decide.
+
 ## Consequences
 
 An instance resumes from its last commit, and an uncertain external write is
@@ -57,7 +66,10 @@ Known limits:
 
 - Every commit stores a full snapshot and keeps all earlier ones. Processed IDs
   and finished actions are never pruned.
-- A running action delays event handling and timer expiry for its instance.
+- A running action delays event handling and timer expiry for its instance only
+  if it has an adapter.
+- A waiting action cannot be withdrawn. It stays unfinished until completed, even
+  if the instance has moved on.
 - Adapters must tolerate being called again after `NotDone`.
 - Supported only on the platforms with `flock`: Linux, macOS, FreeBSD, NetBSD,
   OpenBSD and DragonFly BSD.

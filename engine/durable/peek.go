@@ -59,7 +59,7 @@ func Peek[C any](dir, instance string) (Saved[C], bool, error) {
 	}
 	for _, a := range snap.Actions {
 		if a.Status != statusDone {
-			saved.Actions = append(saved.Actions, PendingAction{Started: a.Status == statusStarted,
+			saved.Actions = append(saved.Actions, PendingAction{Started: a.Status == statusStarted, Waiting: a.Status == statusWaiting,
 				ScheduledAction: engine.ScheduledAction{ID: string(a.ID), Target: instance, CauseID: string(a.CauseID),
 					Action: engine.Action{Type: string(a.Type), Data: bytes.Clone(a.Data)}}})
 		}
