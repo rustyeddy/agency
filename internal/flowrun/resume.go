@@ -176,7 +176,9 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	if err := o.Catalog.Operator.CheckBundle(bundle); err != nil {
 		return Result{}, err
 	}
-	o.Workflow, o.Input = saved.Workflow, first.Input
+	// The saved input is used as it is, and was accepted when the run began: it
+	// is not given to prepare, which would check it as a new one.
+	o.Workflow, o.Input = saved.Workflow, nil
 	var pin repo.Options
 	switch {
 	case first.Repository == "":
@@ -193,6 +195,7 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	r.o.Input = first.Input
 
 	// Only the instance's lock makes resuming safe, so nothing is written
 	// before it is held.

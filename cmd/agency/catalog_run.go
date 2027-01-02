@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/rustyeddy/agency/internal/catalog"
+	"github.com/rustyeddy/agency/internal/content"
 	"github.com/rustyeddy/agency/internal/flowrun"
 	"github.com/rustyeddy/agency/internal/model"
 	"github.com/rustyeddy/agency/internal/target"
@@ -30,7 +31,7 @@ import (
 )
 
 const (
-	maxInputBytes = 1 << 20
+	maxInputBytes = content.MaxBytes
 	// approvalTries is how many empty or unknown replies leave an approval
 	// unanswered.
 	approvalTries = 3
@@ -90,7 +91,7 @@ func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog
 	}
 	cmd.Flags().StringVar(&journalDir, "journal", "", "journal directory the run is recorded in (required)")
 	cmd.Flags().StringVar(&input, "input", "", "the workflow's input")
-	cmd.Flags().StringVar(&inputFile, "input-file", "", "read the workflow's input from this file (UTF-8, at most 1 MiB)")
+	cmd.Flags().StringVar(&inputFile, "input-file", "", "read the workflow's input from this file (UTF-8, at most 10 MiB)")
 	cmd.Flags().StringVar(&shortcut, "repo", "", "shortcut of a mapped repository the agents work on; read-only")
 	limits.register(cmd)
 	return cmd
@@ -275,7 +276,7 @@ func readInput(path string) (string, error) {
 	case err != nil:
 		return "", fmt.Errorf("--input-file: %w", err)
 	case len(data) > maxInputBytes:
-		return "", fmt.Errorf("--input-file %s: larger than %d bytes", path, maxInputBytes)
+		return "", fmt.Errorf("--input-file %s: larger than %d MiB", path, maxInputBytes>>20)
 	case !utf8.Valid(data):
 		return "", fmt.Errorf("--input-file %s: not valid UTF-8", path)
 	}

@@ -76,6 +76,10 @@ revision, and old revisions are never rewritten.
   The state of these runs is not in these records. It is in the `catalog-runs`
   directory below the journal directory, a store of the durable runner with one
   instance per run, named by the run ID.
+
+  The `input` of a `run` record and the `output` of a `step` record can be a
+  [reference](#content) instead of the value. `objective` is then empty for the
+  input: it is the input as text only if the input is in the record.
 - `repo_check`, ID `<run id>/repo-check`: written by `agency run --repo` after
   the run: the repository (`host/owner/repo`), base branch and commit, pinned
   and current head, `stale`, the review `verdict`, why it is incomplete, and the
@@ -395,6 +399,24 @@ globally unique. It is made first, so a process that died in between leaves a
 file under `revisions/` without its record: a leftover, which means nothing.
 Files are indented JSON, safe to read and diff but not to edit.
 `Open` refuses a `journal.json` whose version it does not understand.
+
+## Content
+
+[`agency catalog run`](catalog.md#large-content) stores a JSON value larger than
+4 KiB once, in `<dir>/content/<sha256>.json`, and puts a reference in its place,
+in the records and in the saved state:
+
+```json
+{"$content": {"sha256": "64 lower-case hex digits", "size": 18023}}
+```
+
+`size` is in bytes, and the file holds exactly the bytes the digest is of. A
+value that is an object with the top-level key `$content` is stored whatever its
+size, so no text of a model or worker can pass for a reference. Records written
+before this have their values in them, and stay as they are.
+
+The directory is shared by all runs of the journal, and nothing removes a file
+from it. It holds inputs and outputs: keep it as private as the records.
 
 ## Limitations
 

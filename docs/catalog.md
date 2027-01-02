@@ -71,7 +71,9 @@ force are shown when the run starts.
 
 `--journal` is required: every run and step is recorded
 ([journal.md](journal.md)). The input is optional, and is given to the workflow
-as a JSON string; a file must be UTF-8 of at most 1 MiB.
+as a JSON string; a file must be UTF-8 of at most 10 MiB. The limit holds for the
+JSON string too, which is larger than the file if it has many characters that
+JSON escapes ([large content](#large-content)).
 
 Standard output holds only the result, so it can be redirected. Progress and
 questions go to standard error. Progress begins with the catalog file that was
@@ -125,6 +127,23 @@ agency metrics --journal DIR --run ID --by step
 
 A call on a subscription plan has no per-token charge, and unknown cost is never
 shown as zero.
+
+### Large content
+
+An input or a step's output that is larger than 4 KiB as JSON is stored once, in
+a file named by its SHA-256 in the `content` directory below the journal
+directory. The records and the saved state of the run hold a
+[reference](journal.md#content) to it. Agents, approvals and the result get the
+value itself.
+
+One value is at most 10 MiB as JSON. A larger input is refused, and a larger
+output fails its step. A file that is missing or damaged stops the step that
+needs it: the step fails, no model is called and nobody is asked. An output that
+cannot be read for the result is left out, and the run is `failed`. With the
+file back, the run can be resumed.
+
+Nothing deletes content. A journal directory must be copied as a whole: its
+records are not complete without `content`.
 
 ## Resuming a run
 
