@@ -50,11 +50,13 @@ callback.
 **External actions.** A host may declare action types that are finished from
 outside; none of them has an adapter. Such an action is saved as `waiting`, and
 the runner goes on with timers, events and other actions. `Complete` takes the
-action ID and records the completion and its result event in one commit, also
-while an action runs or the runner is paused. It goes by the saved status, not
-the configuration. A digest of the completion is saved, so that the same one
-submitted again has no effect and a different one is refused. Who may complete
-an action is for the host to decide.
+action ID and records the completion in one commit, together with its result
+event unless the result type is empty, also while an action runs or the runner
+is paused. It goes by the saved status, not the configuration. A digest of the
+completion is saved, so that the same one submitted again has no effect and a
+different one is refused. Completions are compared byte for byte: a retry that
+changes only JSON whitespace is a different completion. Who may complete an
+action is for the host to decide.
 
 ## Consequences
 
