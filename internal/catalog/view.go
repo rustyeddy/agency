@@ -57,7 +57,8 @@ type SkillInfo struct {
 	Workflows    []string `json:"workflows"`
 }
 
-// RoleInfo is a role of some agent and the route it runs on.
+// RoleInfo is a role of some agent, or one allowed to registered workflows, and
+// the route it runs on.
 type RoleInfo struct {
 	Name     string      `json:"name"`
 	OwnRoute bool        `json:"own_route"` // False if it is the default llm.
@@ -65,6 +66,8 @@ type RoleInfo struct {
 	Model    string      `json:"model"`
 	Fallback *RouteInfo  `json:"fallback"`
 	Agents   []RoleAgent `json:"agents"`
+	// Registered says that registered workflows may use the role.
+	Registered bool `json:"registered,omitempty"`
 }
 
 // RouteInfo is a provider and model. It leaves out the rest of a route.
@@ -160,7 +163,8 @@ func (c Catalog) Skills() []SkillInfo {
 	return out
 }
 
-// Roles returns the roles of all agents, sorted by name.
+// Roles returns the roles of all agents and those allowed to registered
+// workflows, sorted by name.
 func (c Catalog) Roles() []RoleInfo {
 	agents := map[string][]RoleAgent{}
 	for _, b := range c.Bundles {
@@ -168,10 +172,20 @@ func (c Catalog) Roles() []RoleInfo {
 			agents[a.Role] = append(agents[a.Role], RoleAgent{Name: name, Workflow: b.Workflow.ID})
 		}
 	}
+	registered := map[string]bool{}
+	if r := c.Operator.Registered; r != nil {
+		for _, role := range r.Roles {
+			registered[role] = true
+			if agents[role] == nil {
+				agents[role] = []RoleAgent{}
+			}
+		}
+	}
 	out := []RoleInfo{}
 	for _, role := range slices.Sorted(maps.Keys(agents)) {
 		llm, own, _ := c.Operator.Route(role) // Load checked that there is one.
-		info := RoleInfo{Name: role, OwnRoute: own, Provider: llm.Provider, Model: llm.Model, Agents: agents[role]}
+		info := RoleInfo{Name: role, OwnRoute: own, Provider: llm.Provider, Model: llm.Model, Agents: agents[role],
+			Registered: registered[role]}
 		if f := llm.Fallback; f != nil {
 			info.Fallback = &RouteInfo{Provider: f.Provider, Model: f.Model}
 		}

@@ -86,6 +86,14 @@ func ReadSkill(root *os.Root, id string) (Skill, error) {
 	return parseSkill(id, string(data))
 }
 
+// ParseSkill parses the text of the SKILL.md of a skill.
+func ParseSkill(id, text string) (Skill, error) {
+	if !validSkillID(id) {
+		return Skill{}, fmt.Errorf("invalid skill id %q", id)
+	}
+	return parseSkill(id, text)
+}
+
 func parseSkill(id, text string) (Skill, error) {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	if len(lines) == 0 || lines[0] != "---" {

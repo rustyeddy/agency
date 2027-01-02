@@ -50,6 +50,8 @@ type Options struct {
 	// hosted says that the run is a Host's: its approvals are decided from
 	// outside, and it has a mode and a store of its own.
 	hosted bool
+	// registered says that the workflow is a registered one, not of the catalog.
+	registered bool
 }
 
 // Approval is what the operator is asked to decide.
@@ -507,7 +509,8 @@ func (r *runner) runRecord(id string, sw workflow.Stopwatch) runRecord {
 	rec := runRecord{
 		Run: workflow.Run{ID: id, Workflow: r.o.Workflow, Objective: text, Mode: mode,
 			Status: statusRunning, StartedAt: sw.Started, Results: []workflow.Result{}},
-		Version: r.bundle.Workflow.Version,
+		Version:    r.bundle.Workflow.Version,
+		Registered: r.o.registered,
 	}
 	if s := r.session; s != nil {
 		rec.Repository, rec.Branch, rec.Base = s.Repo.Remote, s.Branch, s.Base

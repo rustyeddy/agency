@@ -74,6 +74,8 @@ type HostedRun struct {
 
 	// WaitingFor is approval or worker while the status is waiting.
 	WaitingFor string `json:"waiting_for,omitempty"`
+	// Registered says that the workflow was registered, not of the catalog.
+	Registered bool `json:"registered,omitempty"`
 }
 
 // RunDetail is a run with its content.
@@ -90,9 +92,12 @@ type RunDetail struct {
 type Host struct {
 	o       HostOptions
 	journal *journal.Files  // For reading.
-	steps   journal.Journal // For reading the step record of a decision.
+	steps   journal.Journal // For the step record of a decision, and for registering.
 	content content.Store
 	slots   chan struct{} // One for each agent step under way.
+
+	// registering makes one of several equal registrations the one that created.
+	registering sync.Mutex
 
 	ctx    context.Context // Of every run; canceled by Close.
 	cancel context.CancelFunc
@@ -206,7 +211,7 @@ func (h *Host) load(ctx context.Context) ([]pending, error) {
 			continue
 		}
 		run := &hostRun{info: HostedRun{RunID: id, Workflow: first.Workflow, Version: first.Version,
-			StartedAt: first.StartedAt}}
+			StartedAt: first.StartedAt, Registered: first.Registered}}
 		h.runs[id] = run
 		status, err := h.recorded(run)
 		if err != nil {
@@ -518,11 +523,17 @@ func (h *Host) Start(ctx context.Context, workflow string, input json.RawMessage
 	if i < 0 {
 		return "", fmt.Errorf("no workflow %q in the catalog", workflow)
 	}
+	return h.start(ctx, h.o.Catalog.Bundles[i], false, input)
+}
+
+// start begins a run of a bundle that nothing refused yet. The caller has called
+// h.enter.
+func (h *Host) start(ctx context.Context, bundle catalog.Bundle, registered bool, input json.RawMessage) (string, error) {
 	o := h.options()
-	o.Workflow, o.Input = workflow, slices.Clone(input)
+	o.Workflow, o.Input, o.registered = bundle.Workflow.ID, slices.Clone(input), registered
 	ctx, stop := h.preparing(ctx)
 	defer stop()
-	r, cleanup, err := prepare(ctx, o, h.o.Catalog.Bundles[i], repo.Options{})
+	r, cleanup, err := prepare(ctx, o, bundle, repo.Options{})
 	defer cleanup() // There is no checkout to keep.
 	if h.ctx.Err() != nil {
 		return "", ErrHostClosed // Nothing begins once Close has.
@@ -543,7 +554,7 @@ func (h *Host) Start(ctx context.Context, workflow string, input json.RawMessage
 		return "", err
 	}
 	run := &hostRun{busy: true, info: HostedRun{RunID: id, Workflow: s.record.Workflow, Version: s.record.Version,
-		Status: statusRunning, StartedAt: s.record.StartedAt.Round(0)}}
+		Status: statusRunning, StartedAt: s.record.StartedAt.Round(0), Registered: s.record.Registered}}
 	if s.openErr != nil {
 		res, err := r.conclude(context.Background(), s, s.openErr)
 		if s.instance != nil {
