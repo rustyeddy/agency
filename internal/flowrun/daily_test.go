@@ -222,16 +222,20 @@ func TestDailyCapClosedAndReopened(t *testing.T) {
 	before := today(t, h)
 	closeHost(t, h)
 	noGoroutines(t)
-	unchanged := func() {
+	// Only taking up the run writes a record, and that it is running.
+	unchanged := func(want int) {
 		t.Helper()
-		if n := revisions(t, o.Journal, "run", id); n != 1 {
-			t.Errorf("run has %d revisions", n)
+		if n := revisions(t, o.Journal, "run", id); n != want {
+			t.Errorf("run has %d revisions, want %d", n, want)
+		}
+		if p := payload(t, o.Journal, "run", id, want); p["status"] != "running" {
+			t.Errorf("run = %v", p)
 		}
 		if got := records(t, o.Journal, "step"); !slices.Equal(got, []string{id + "/step-1"}) {
 			t.Errorf("steps = %v", got)
 		}
 	}
-	unchanged()
+	unchanged(1)
 
 	h = openHost(t, o)
 	onCap(t, h, id)
@@ -240,7 +244,7 @@ func TestDailyCapClosedAndReopened(t *testing.T) {
 	}
 	stillCalls(t, m, 1)
 	closeHost(t, h)
-	unchanged()
+	unchanged(2)
 
 	higher := *o.Catalog.Operator.Daily
 	higher.MaxTokens = 100

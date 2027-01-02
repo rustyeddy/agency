@@ -124,6 +124,7 @@ type hostRun struct {
 	info    HostedRun
 	busy    bool   // It is carried out, or being taken up.
 	changed uint64 // Number of its latest change.
+	capped  bool   // Its goroutine waits for the daily cap; guarded by Host.mu.
 
 	// decide serializes the decisions of the run. It guards live, which is nil
 	// unless the run is carried out.
@@ -415,6 +416,10 @@ func (h *Host) refresh(l *liveRun) {
 	h.update(l.run, func(i *HostedRun) {
 		i.State, i.Step, i.Error = stateName(string(s.State)), s.Data.Step, ""
 		i.Status, i.WaitingFor = statusOf(s.Actions)
+		// A decision or a report may be told after the run began to wait.
+		if l.run.capped {
+			i.Status, i.WaitingFor = statusWaiting, waitingForCap
+		}
 	})
 }
 

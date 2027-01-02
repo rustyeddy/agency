@@ -189,6 +189,10 @@ func (h *Host) admit(ctx context.Context, run *hostRun) (release func(), err err
 				continue
 			case <-ctx.Done():
 				t.Stop()
+				// The status stays; a later session of the run does not wait yet.
+				h.mu.Lock()
+				run.capped = false
+				h.mu.Unlock()
 				return nil, ctx.Err()
 			}
 		}
@@ -216,6 +220,7 @@ func (h *Host) admit(ctx context.Context, run *hostRun) (release func(), err err
 // capWaits tells that a run begins or ends to wait for the daily cap.
 func (h *Host) capWaits(run *hostRun, waits bool) {
 	h.update(run, func(i *HostedRun) {
+		run.capped = waits
 		if waits {
 			i.Status, i.WaitingFor = statusWaiting, waitingForCap
 		} else {
