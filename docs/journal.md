@@ -9,7 +9,9 @@ journal write fails the run closed and no further agents run.
 Set the directory with `journal_dir` in the configuration file (relative to the
 file) or `agency run --journal DIR`, which wins. `agency run` records only when
 a directory is set. `--runtime model` refuses to start without one.
-`agency serve`, `plan` and `validate` never open a journal.
+`plan`, `validate` and `agency serve` without `--execute` never open a journal.
+[`agency serve --execute --journal DIR`](architecture.md#executing-workflows)
+opens one, and records hosted runs in it.
 
 ## Records
 
@@ -96,7 +98,10 @@ revision, and old revisions are never rewritten.
   Such a run may have several `running` revisions in a row, as closing the host
   writes no final one and the next host appends another. Every revision of a run
   of a [registered workflow](catalog.md#registered-workflows) has `registered`,
-  `true`, which is otherwise absent.
+  `true`, which is otherwise absent. Revision 1 of a run that a
+  [request with an ID](architecture.md#executing-workflows) began has `request`:
+  `{"id", "sha256"}`, the digest of the workflow ID, version and input without
+  white space. One write keeps the request and the run.
 
   The `input` of a `run` record and the `output` of a `step` record can be a
   [reference](#content) instead of the value. Revision 1 has `input_stored`,
@@ -418,7 +423,12 @@ exists. Those worktrees may hold uncommitted edits.
 <dir>/records/<kind>/<id>/<revision>.json one file per revision (id is path-escaped)
 <dir>/revisions/<revision_id>.json        hard link to the same file
 <dir>/.tmp/                               scratch space for writes
+<dir>/host.lock                           locked by the workflow host
 ```
+
+The [workflow host](architecture.md#executing-workflows) holds an exclusive
+`flock` on `host.lock`, an empty file, from before it reads the journal until it
+is closed, so that a journal has one host at a time.
 
 A revision is written to a synced temporary file and hard-linked into place,
 which fails rather than overwriting. The `revisions/` link makes revision IDs

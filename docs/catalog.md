@@ -7,7 +7,8 @@ against the operator's configuration
 `agency catalog` lists and shows it, [`agency catalog run`](#run) runs one of
 its workflows, and [`agency catalog resume`](#resuming-a-run) carries on with a
 run that did not finish. The configuration file of `agency run`, `validate`, `plan` and
-`serve` is unchanged and separate.
+`serve` is unchanged and separate. [`agency serve --execute`](architecture.md#executing-workflows)
+runs the workflows of the catalog, and registered ones, over HTTP.
 
 `examples/catalog/` is a complete example.
 
@@ -254,8 +255,9 @@ day:
 
 Without `daily` there is no cap. `max_tokens` and `max_cost_usd` are both
 required and above 0; a 0 is not "no limit". **Only hosted runs count towards
-the cap and obey it, and no command starts a hosted run yet.** `agency catalog
-run` and `resume` are not affected.
+the cap and obey it.** [`agency serve --execute`](architecture.md#executing-workflows)
+starts them, and is refused without `daily`. `agency catalog run` and `resume`
+are not affected.
 
 **What counts.** The usage is that of the `model_call` records
 ([journal.md](journal.md)): every attempt, retries and failed calls included.
@@ -284,6 +286,10 @@ carries on with any run. If a record it needs cannot be read, it does not open,
 as it could overspend without it. As with the limits of a run, a call that was
 cut off before its record was written is not counted.
 
+**A known limit:** if the clock is set back over midnight before a run ends, the
+run's final record is dated the day before, and its calls of the new day may be
+missing from the usage after a restart.
+
 **To raise the cap**, edit the file and open the host again; the file is not
 read again while it is open.
 
@@ -302,8 +308,8 @@ are granted to every registered workflow; `grants` is for the workflows of
 `workflows` only. With `registered`, `workflows` may be empty or left out.
 `agency catalog role list` and `role show` include these roles and say which
 they are. `workflow list` and `show` do not show registered workflows, and
-`agency catalog run` does not run them. **No command and no network call
-registers a workflow yet.**
+`agency catalog run` does not run them. They are registered and started over
+the HTTP API of [`agency serve --execute`](architecture.md#executing-workflows).
 
 A registered bundle is one JSON object of at most 1 MiB in all:
 

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,17 +16,50 @@ func Serve(ctx context.Context, address string, handler http.Handler) error {
 	if err != nil {
 		return err
 	}
+	slog.Info("agency listening", "address", listener.Addr(), "mode", "dry-run")
+	return serve(ctx, ctx, listener, handler)
+}
+
+// ListenLoopback listens on a loopback address, and refuses any other.
+func ListenLoopback(address string) (net.Listener, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	// The address listened on, not the text, which may be a name or lack a host.
+	if a, ok := listener.Addr().(*net.TCPAddr); !ok || !a.IP.IsLoopback() {
+		_ = listener.Close()
+		return nil, fmt.Errorf("listen address %q is not a loopback address: use 127.0.0.1, [::1] or localhost", address)
+	}
+	return listener, nil
+}
+
+// ServeExecute serves the executing API until ctx is done or the server fails.
+// Requests under way when ctx is done are not canceled by it: a start is carried
+// out to its answer. It closes the listener.
+func ServeExecute(ctx context.Context, listener net.Listener, handler http.Handler, tokenPath string) error {
+	slog.Info("agency listening", "address", listener.Addr(), "mode", "execute", "token_file", tokenPath)
+	err := serve(ctx, context.WithoutCancel(ctx), listener, handler)
+	if err != nil && ctx.Err() != nil {
+		slog.Warn("the server did not stop cleanly", "error", err)
+		return nil
+	}
+	return err
+}
+
+// serve serves on listener until ctx is done or the server fails. Requests have
+// the context base.
+func serve(ctx, base context.Context, listener net.Listener, handler http.Handler) error {
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      70 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return base },
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	slog.Info("agency listening", "address", listener.Addr(), "mode", "dry-run")
 	select {
 	case err := <-done:
 		if errors.Is(err, http.ErrServerClosed) {

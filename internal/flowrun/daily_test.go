@@ -105,23 +105,28 @@ func stillCalls(t *testing.T, m *models, want int) {
 	}
 }
 
-// toldOfCap reads the watch until it tells of the run as waiting for the cap.
-func toldOfCap(t *testing.T, h *Host, w *Watch, id string) {
+// toldOfCap reads the watch until the run is at its agent step, lets the cap be
+// reached, and reads until the watch tells of the run as waiting for it. The
+// run must have no other change after reach than that wait.
+func toldOfCap(t *testing.T, h *Host, w *Watch, id string, reach func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	for {
-		ids, err := w.Next(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Contains(ids, id) {
-			continue
-		}
-		if r := summary(t, h, id); r.Status == statusWaiting && r.WaitingFor == "daily_cap" {
-			return
+	told := func(want func(HostedRun) bool) {
+		t.Helper()
+		for {
+			ids, err := w.Next(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(ids, id) && want(summary(t, h, id)) {
+				return
+			}
 		}
 	}
+	told(func(r HostedRun) bool { return r.Status == statusRunning && r.State == "drafting" })
+	reach()
+	told(func(r HostedRun) bool { return r.Status == statusWaiting && r.WaitingFor == "daily_cap" })
 }
 
 // The calls are added in another order after a restart.
@@ -209,12 +214,23 @@ func TestDailyCapReached(t *testing.T) {
 		"dollars": {spec{extra: dailyCapped(1000000, 2), llm: dear}, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
-			m, o, _ := cappedHost(t, tc.s, nil)
+			inCall, release := make(chan struct{}, 1), make(chan struct{})
+			m, o, _ := cappedHost(t, tc.s, func(s sent, r *http.Request) string {
+				inCall <- struct{}{}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+				return byAgent(s)
+			})
+			o.MaxAgents = 1
 			h := openHost(t, o)
+			id := start(t, h, "x")
+			<-inCall // Its call holds the only slot, and will reach the cap.
 			w := h.Watch()
 			defer w.Close()
-			id := start(t, h, "x")
-			toldOfCap(t, h, w, id)
+			second := start(t, h, "y")
+			toldOfCap(t, h, w, second, func() { close(release) })
 			if r := onCap(t, h, id); r.State != "reviewing" || r.Step != 2 || r.Error != "" {
 				t.Errorf("run = %+v", r)
 			}

@@ -93,9 +93,16 @@ type RunDetail struct {
 	Work     *WorkDetail                // Set while the present step is a worker's.
 }
 
+// hostLockFile is locked, in the journal directory, by the one Host of it.
+const hostLockFile = "host.lock"
+
 // Host owns the hosted runs of a journal. Its methods are safe for concurrent
-// use. One host per journal is the rule.
+// use. A journal has one host at a time.
 type Host struct {
+	unlock func() error // Releases the journal.
+	// starting serializes the calls of StartOnce.
+	starting sync.Mutex
+
 	o       HostOptions
 	journal *journal.Files  // For reading.
 	steps   journal.Journal // For the step record of a decision, and for registering.
@@ -117,6 +124,8 @@ type Host struct {
 	runs    map[string]*hostRun
 	watches map[*Watch]struct{}
 	changes uint64 // Number of changes told.
+	// requests are those that began a run, by their ID.
+	requests map[string]keptRequest
 }
 
 // hostRun is one run the host knows.
@@ -148,8 +157,8 @@ type liveRun struct {
 
 // OpenHost takes up the hosted runs of a journal. Those that did not finish or
 // fail are carried on with. It returns an error matching durable.ErrLocked if
-// one of them has another owner.
-func OpenHost(ctx context.Context, o HostOptions) (*Host, error) {
+// the journal has another host or one of the runs has another owner.
+func OpenHost(ctx context.Context, o HostOptions) (_ *Host, err error) {
 	switch {
 	case o.Journal == "":
 		return nil, errors.New("a journal directory is required")
@@ -162,12 +171,23 @@ func OpenHost(ctx context.Context, o HostOptions) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Before anything is read.
+	unlock, err := lockHost(o.Journal)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = unlock()
+		}
+	}()
 	files, err := journal.Open(o.Journal)
 	if err != nil {
 		return nil, err
 	}
 	h := &Host{o: o, journal: files, content: content.New(filepath.Join(o.Journal, contentDir)), daily: daily,
-		slots: make(chan struct{}, o.MaxAgents), runs: map[string]*hostRun{}, watches: map[*Watch]struct{}{}}
+		slots: make(chan struct{}, o.MaxAgents), runs: map[string]*hostRun{}, watches: map[*Watch]struct{}{},
+		unlock: unlock, requests: map[string]keptRequest{}}
 	h.ctx, h.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	h.steps = files
 	if o.wrapJournal != nil {
@@ -229,6 +249,9 @@ func (h *Host) load(ctx context.Context) ([]pending, error) {
 		run := &hostRun{info: HostedRun{RunID: id, Workflow: first.Workflow, Version: first.Version,
 			StartedAt: first.StartedAt, Registered: first.Registered}}
 		h.runs[id] = run
+		if q := first.Request; q != nil {
+			h.requests[q.ID] = keptRequest{runID: id, sha256: q.SHA256}
+		}
 		status, err := h.recorded(run)
 		if err != nil {
 			h.unopened(run, err)
@@ -547,12 +570,13 @@ func (h *Host) Start(ctx context.Context, workflow string, input json.RawMessage
 	if i < 0 {
 		return "", fmt.Errorf("no workflow %q in the catalog", workflow)
 	}
-	return h.start(ctx, h.o.Catalog.Bundles[i], false, input)
+	return h.start(ctx, h.o.Catalog.Bundles[i], false, input, nil)
 }
 
-// start begins a run of a bundle that nothing refused yet. The caller has called
-// h.enter.
-func (h *Host) start(ctx context.Context, bundle catalog.Bundle, registered bool, input json.RawMessage) (string, error) {
+// start begins a run of a bundle that nothing refused yet. request is that of
+// StartOnce, or nil. The caller has called h.enter.
+func (h *Host) start(ctx context.Context, bundle catalog.Bundle, registered bool, input json.RawMessage,
+	request *requestRecord) (string, error) {
 	o := h.options()
 	o.Workflow, o.Input, o.registered = bundle.Workflow.ID, slices.Clone(input), registered
 	ctx, stop := h.preparing(ctx)
@@ -568,17 +592,23 @@ func (h *Host) start(ctx context.Context, bundle catalog.Bundle, registered bool
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	r.request = request
 	s, err := r.begin()
 	if err != nil {
 		return "", err
 	}
 	id := s.record.ID
-	if err := r.openNew(&s); err != nil {
-		r.runtime.FinishRun(id)
-		return "", err
-	}
 	run := &hostRun{busy: true, info: HostedRun{RunID: id, Workflow: s.record.Workflow, Version: s.record.Version,
 		Status: statusRunning, StartedAt: s.record.StartedAt.Round(0), Registered: s.record.Registered}}
+	if err := r.openNew(&s); err != nil {
+		r.runtime.FinishRun(id)
+		// The record keeps the request, so a repeated one must find the run.
+		if request != nil {
+			run.busy, run.info.Status, run.info.Error = false, statusFailed, err.Error()
+			h.add(run, request)
+		}
+		return "", err
+	}
 	if s.openErr != nil {
 		res, err := r.conclude(context.Background(), s, s.openErr)
 		if s.instance != nil {
@@ -586,20 +616,23 @@ func (h *Host) start(ctx context.Context, bundle catalog.Bundle, registered bool
 		}
 		r.runtime.FinishRun(id)
 		run.busy, run.info.Status, run.info.Error = false, res.Status, res.Error
-		h.add(run)
+		h.add(run, request)
 		return id, err
 	}
 	l := h.newLive(run, r, s.instance)
-	h.add(run)
+	h.add(run, request)
 	h.launch(l, s)
 	return id, nil
 }
 
-// add makes a new run known.
-func (h *Host) add(run *hostRun) {
+// add makes a new run known, and the request that began it, if one did.
+func (h *Host) add(run *hostRun, request *requestRecord) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.runs[run.info.RunID] = run
+	if request != nil {
+		h.requests[request.ID] = keptRequest{runID: run.info.RunID, sha256: request.SHA256}
+	}
 	h.tell(run)
 }
 
@@ -890,6 +923,7 @@ func (h *Host) Close() error {
 		// Calls first, as they start the goroutines of runs.
 		h.calls.Wait()
 		h.active.Wait()
+		_ = h.unlock() // Nothing is written from here on.
 	})
 	return nil
 }

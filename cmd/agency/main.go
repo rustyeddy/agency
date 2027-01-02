@@ -41,14 +41,15 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer) error
 }
 
 func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
-	var configPath, workflowID, objective, address, runtimeName, journalDir string
+	var configPath, workflowID, objective, runtimeName, journalDir string
 	var repoPath, baseBranch string
 	var prNumber, issueNumber int
 
 	root := &cobra.Command{
-		Use:           "agency",
-		Short:         "Run agent workflows defined in a JSON configuration",
-		Long:          "Run and serve use the dry-run runtime unless run is given --runtime model.\nTools run only under --runtime model, never in a dry run or under serve.",
+		Use:   "agency",
+		Short: "Run agent workflows defined in a JSON configuration",
+		Long: "Run and serve use the dry-run runtime unless run is given --runtime model or serve\n" +
+			"--execute. Tools run only with real models, never in a dry run.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -182,19 +183,13 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	run.Flags().IntVar(&issueNumber, "issue", 0, "with --repo: the issue to plan")
 	run.Flags().StringVar(&runtimeName, "runtime", "dry-run", `runtime: "dry-run" or "model" (calls the LLMs configured in the config file)`)
 
-	serveCmd := &cobra.Command{
-		Use:   "serve",
-		Short: "Serve the HTTP API in the foreground",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			app, err := open(cmd.Context(), false, false)
-			if err != nil {
-				return err
-			}
-			return transport.Serve(cmd.Context(), address, transport.Handler(app))
-		},
-	}
-	serveCmd.Flags().StringVar(&address, "listen", "127.0.0.1:8090", "HTTP listen address")
+	serveCmd := newServeCommand(stderr, func(cmd *cobra.Command, address string) error {
+		app, err := open(cmd.Context(), false, false)
+		if err != nil {
+			return err
+		}
+		return transport.Serve(cmd.Context(), address, transport.Handler(app))
+	})
 
 	root.AddCommand(validate, plan, run, serveCmd, newMetricsCommand(stdout), newResolveCommand(stdout), newDevelopCommand(stdout, stderr), newCatalogCommand(stdout, stderr))
 	version.Add(root)

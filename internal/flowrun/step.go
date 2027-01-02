@@ -81,6 +81,8 @@ type runRecord struct {
 	// InputStored says that Input is a reference. A run saved before content
 	// was stored has its input inline, and it may look like one.
 	InputStored bool `json:"input_stored,omitempty"`
+	// Request is the one of StartOnce that began the run.
+	Request *requestRecord `json:"request,omitempty"`
 }
 
 // savedBundle is a catalog.Bundle as a run record keeps it.

@@ -61,8 +61,11 @@ build/agency version
 it exercises the orchestration and makes no model calls. `run --runtime model`
 calls the LLMs named in the configuration, which costs money. It needs a
 journal (`journal_dir` in the configuration or `--journal`) and
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the API providers (the `codex` and `claude-code` plan providers use the CLIs' own logins). `serve` always uses the dry-run
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the API providers (the `codex` and `claude-code` plan providers use the CLIs' own logins). `serve` uses the dry-run
 runtime and has no authentication, so keep it on a loopback address.
+`serve --execute --journal DIR` instead runs the workflows of the catalog over an
+authenticated, loopback-only [HTTP API](docs/architecture.md#executing-workflows);
+it calls real models, which costs money.
 
 `resolve` confirms one issue or pull request and prints it as JSON. It takes a
 shortcut from the operator's [repository map](docs/setup.md#2-repository-map)
@@ -295,7 +298,7 @@ wording is a plain failure, not a switch.
 Agents can call tools under `--runtime model`: a tool with a `command` is a
 read-only executable the operator declares, run without a shell, with a
 timeout, bounded output and an explicit environment. Dry runs and `serve`
-never execute tools. See [Tools](docs/architecture.md#tools), and
+without `--execute` never execute tools. See [Tools](docs/architecture.md#tools), and
 `examples/tool-use/` for a workflow that reads a file with `cat`.
 
 `make help` lists the make targets. `make install` builds `agency` and copies it
