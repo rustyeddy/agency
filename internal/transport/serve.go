@@ -38,7 +38,8 @@ func ListenLoopback(address string) (net.Listener, error) {
 // Requests under way when ctx is done are not canceled by it: a start is carried
 // out to its answer. It closes the listener.
 func ServeExecute(ctx context.Context, listener net.Listener, handler http.Handler, tokenPath string) error {
-	slog.Info("agency listening", "address", listener.Addr(), "mode", "execute", "token_file", tokenPath)
+	// As text: a JSON handler would write the address as an object.
+	slog.Info("agency listening", "address", listener.Addr().String(), "mode", "execute", "token_file", tokenPath)
 	err := serve(ctx, context.WithoutCancel(ctx), listener, handler)
 	if err != nil && ctx.Err() != nil {
 		slog.Warn("the server did not stop cleanly", "error", err)
