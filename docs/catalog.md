@@ -75,10 +75,11 @@ questions go to standard error. Progress begins with the catalog file that was
 used, as `catalog PATH`. A long agent step says every minute that it is
 still running.
 
-A run is refused, with nothing written and no model called, for an unknown
-workflow, a workflow with a worker step (workers cannot run yet), an approval
-step without a terminal, a missing credential, CLI or tool executable, and a
-repository or journal that cannot be used.
+A run is refused, with no run recorded, no result on standard output and no
+model called, for an unknown workflow, a workflow with a worker step (workers
+cannot run yet), an approval step without a terminal, a missing credential, CLI
+or tool executable, and a repository or journal that cannot be used. Standard
+error may already show the `catalog PATH` line, followed by the error.
 
 ### Statuses
 
