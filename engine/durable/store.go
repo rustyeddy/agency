@@ -159,6 +159,7 @@ const (
 	statusStarted actionStatus = "started"
 	statusDone    actionStatus = "done"
 	statusWaiting actionStatus = "waiting" // to be finished from outside
+	statusLost    actionStatus = "lost"    // its last claim expired
 )
 
 type storedAction struct {
@@ -169,8 +170,19 @@ type storedAction struct {
 	Status   actionStatus `json:"status"`
 	Evidence []byte       `json:"evidence"`
 
-	// Digest identifies the completion given to [Runner.Complete].
+	// Digest identifies the completion given to [Runner.Complete] or
+	// [Runner.CompleteClaim].
 	Digest []byte `json:"digest,omitempty"`
+
+	// Claim is the current claim, or the last one of a finished or lost action.
+	Claim    *storedClaim `json:"claim,omitempty"`
+	Attempts int          `json:"attempts,omitempty"` // claims made
+}
+
+type storedClaim struct {
+	Token   string    `json:"token"`
+	Worker  text      `json:"worker"`
+	Expires time.Time `json:"expires"`
 }
 
 type storedTimer struct {
