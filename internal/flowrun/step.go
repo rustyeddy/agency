@@ -60,6 +60,7 @@ const (
 	stepSucceeded = "succeeded"
 	kindAgent     = "agent"
 	kindApproval  = "approval"
+	kindWorker    = "worker"
 )
 
 // runRecord is the payload of a run record.
@@ -100,7 +101,7 @@ type stepRecord struct {
 	RunID  string               `json:"run_id"`
 	Step   uint64               `json:"step"`
 	State  string               `json:"state"`
-	Kind   string               `json:"kind"` // agent or approval.
+	Kind   string               `json:"kind"` // agent, approval or worker.
 	Name   string               `json:"name"`
 	Role   string               `json:"role,omitempty"`
 	Skills *[]workflow.SkillRef `json:"skills,omitempty"` // Of an agent.
@@ -113,6 +114,11 @@ type stepRecord struct {
 	StartedAt  time.Time       `json:"started_at"`
 	FinishedAt time.Time       `json:"finished_at"`
 	ElapsedNS  *int64          `json:"elapsed_ns,omitempty"`
+
+	// Of a worker step only.
+	Worker      string             `json:"worker,omitempty"`  // Who claimed it last.
+	Attempt     int                `json:"attempt,omitempty"` // Of that claim.
+	Settlements []recordSettlement `json:"settlements,omitempty"`
 }
 
 // adapter carries out the agent and approval actions of one run.

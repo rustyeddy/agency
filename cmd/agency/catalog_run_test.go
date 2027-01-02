@@ -287,6 +287,20 @@ func TestCatalogRunRefusals(t *testing.T) {
 	}
 }
 
+// A host offers worker steps, and this command still refuses them, before it
+// calls an agent or writes anything.
+func TestCatalogRunRefusesAWorkerStep(t *testing.T) {
+	r := newRunRig(t, `{"work": {"do": {"agent": "writer"}, "on": {"ok": "building"}},
+		"building": {"do": {"worker": "build"}, "on": {"built": "done"}}, "done": {"end": true}}`, plainAnswer)
+	stdout, stderr, err := r.run("--input", "the topic")
+	if err == nil || !strings.Contains(err.Error(), `state "building" needs worker "build"`) || stdout != "" {
+		t.Errorf("%q, %v\n%s", stdout, err, stderr)
+	}
+	if _, err := os.Stat(r.journal); !errors.Is(err, os.ErrNotExist) || r.calls() != 0 {
+		t.Errorf("journal: %v, %d calls", err, r.calls())
+	}
+}
+
 const writeTwice = `{"work": {"do": {"agent": "writer"}, "on": {"ok": "again"}},
 	"again": {"do": {"agent": "writer"}, "on": {"ok": "done"}}, "done": {"end": true}}`
 

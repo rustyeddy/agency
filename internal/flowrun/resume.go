@@ -247,7 +247,8 @@ func prepareSaved(ctx context.Context, runID string, first runRecord, o Options)
 // r.runtime.FinishRun, unless there is an error.
 func (r *runner) resume(runID string, first runRecord, inst *durable.Runner[flow.Data]) (_ session, err error) {
 	var none session
-	if err := inst.Status().Err; err != nil {
+	// A lost worker step of a hosted run waits for the operator.
+	if err := inst.Status().Err; err != nil && !errors.Is(err, durable.ErrLost) {
 		return none, fmt.Errorf("run %s: %w", runID, err)
 	}
 	latest, revision, err := latestRun(r.journal, runID)

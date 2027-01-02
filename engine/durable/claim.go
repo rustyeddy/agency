@@ -21,7 +21,8 @@ type Claim struct {
 	Token   string
 	Worker  string
 	Expires time.Time
-	Attempt int // Counts the claims of the action, from 1.
+	Attempt int       // Counts the claims of the action, from 1.
+	Claimed time.Time // When the claim was made; a renewal does not change it.
 }
 
 // Claim takes a waiting action for a worker, for d, or [DefaultClaim] if d is
@@ -61,7 +62,8 @@ func (r *Runner[C]) Claim(ctx context.Context, actionID, worker string, d time.D
 	if err != nil {
 		return Claim{}, err
 	}
-	next.Actions[i].Claim = &storedClaim{Token: rand.Text(), Worker: text(worker), Expires: r.clock.Now().Add(d)}
+	now := r.clock.Now()
+	next.Actions[i].Claim = &storedClaim{Token: rand.Text(), Worker: text(worker), Expires: now.Add(d), Claimed: now}
 	next.Actions[i].Attempts++
 	return r.commitClaim(next, i)
 }
@@ -114,12 +116,8 @@ func (r *Runner[C]) CompleteClaim(ctx context.Context, actionID, token string, c
 	}
 	a := r.snap.Actions[i]
 	digest := completionDigest(c)
-	// A finished action keeps its last claim, to recognize its holder.
-	if a.Status == statusDone && a.Claim != nil && a.Claim.Token == token {
-		if !bytes.Equal(a.Digest, digest) {
-			return fmt.Errorf("%w: %q", ErrFinished, actionID)
-		}
-		return nil
+	if lastHolder(a, token) {
+		return again(a, digest)
 	}
 	if !holds(a, token, r.clock.Now()) {
 		return fmt.Errorf("%w: %q", ErrClaimEnded, actionID)
@@ -161,7 +159,25 @@ func (r *Runner[C]) outside(actionID string) (int, error) {
 	case a.Status == statusWaiting, a.Status == statusLost, a.Status == statusDone && a.Digest != nil:
 		return i, nil
 	}
-	return 0, fmt.Errorf("durable: action %q is not finished from outside", actionID)
+	return 0, errNotOutside(actionID)
+}
+
+func errNotOutside(actionID string) error {
+	return fmt.Errorf("durable: action %q is not finished from outside", actionID)
+}
+
+// lastHolder reports whether token is that of the last claim of a finished
+// action, which keeps it to recognize its holder.
+func lastHolder(a storedAction, token string) bool {
+	return a.Status == statusDone && a.Claim != nil && a.Claim.Token == token
+}
+
+// again answers another completion of a finished action.
+func again(a storedAction, digest []byte) error {
+	if !bytes.Equal(a.Digest, digest) {
+		return fmt.Errorf("%w: %q", ErrFinished, string(a.ID))
+	}
+	return nil
 }
 
 // holds reports whether token is that of the claim of a, and that claim is
@@ -188,7 +204,7 @@ func publicClaim(a storedAction) *Claim {
 	if a.Claim == nil {
 		return nil
 	}
-	return &Claim{Worker: string(a.Claim.Worker), Expires: a.Claim.Expires, Attempt: a.Attempts}
+	return &Claim{Worker: string(a.Claim.Worker), Expires: a.Claim.Expires, Attempt: a.Attempts, Claimed: a.Claim.Claimed}
 }
 
 // nextExpiry returns the waiting action whose claim expires first, then by the
