@@ -92,6 +92,10 @@ func TestDeleteFileAfterResume(t *testing.T) {
 	if listing(t, filepath.Join(dir, "extra.txt")) != "absent" || listing(t, filepath.Join(opts.Dir, "extra.txt")) == "absent" {
 		t.Error("the wrong worktree lost the file")
 	}
+	got, err := Load(f.journal, report.RunID)
+	if err != nil || len(got.Rounds) != 2 || !slices.Equal(got.Rounds[1].Deletions, []Deletion{{Path: "extra.txt"}}) {
+		t.Errorf("loaded %+v, %v", got, err)
+	}
 }
 
 func TestDeleteScratchFileAndTellTheNextRound(t *testing.T) {
@@ -121,6 +125,14 @@ func TestDeleteRefusedAloneIsNoChange(t *testing.T) {
 	report, err := r.deliver(t, context.Background())
 	want(t, report, err, OutcomeStopped, "no change")
 	want(t, report, err, OutcomeStopped, `not deleted: "doc.txt" (the plan's base has it)`)
+}
+
+func TestRefusalsNameLongPathsInFull(t *testing.T) {
+	long := strings.Repeat("d/", 150)
+	got := refusals([]Deletion{{Path: long + "a", Refused: "no"}, {Path: "gone"}, {Path: long + "b", Refused: "no"}})
+	if want := `"` + long + `a" (no), "` + long + `b" (no)`; got != want {
+		t.Errorf("%s, want %s", got, want)
+	}
 }
 
 func TestDeletionsOfADroppedRound(t *testing.T) {

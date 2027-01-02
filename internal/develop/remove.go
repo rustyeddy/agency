@@ -47,7 +47,7 @@ func refusals(list []Deletion) string {
 	var out []string
 	for _, d := range list {
 		if d.Refused != "" {
-			out = append(out, fmt.Sprintf("%.200q (%s)", d.Path, d.Refused))
+			out = append(out, fmt.Sprintf("%q (%s)", d.Path, d.Refused))
 		}
 	}
 	return strings.Join(out, ", ")
