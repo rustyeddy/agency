@@ -36,9 +36,6 @@ type assignmentView struct {
 	Outputs  map[string]json.RawMessage `json:"outputs"`
 }
 
-// stepHandler answers a request about a step of a run.
-type stepHandler func(w http.ResponseWriter, r *http.Request, runID string, step uint64)
-
 // stepNumber is the number of a step in its plain form.
 func stepNumber(text string) (uint64, bool) {
 	n, err := strconv.ParseUint(text, 10, 64)

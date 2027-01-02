@@ -36,6 +36,14 @@ func with(token string) func(*http.Request) {
 	return as(token)
 }
 
+// gone makes a request whose client is gone at once, so that a stream of events
+// ends after ready.
+func gone(r *http.Request) {
+	ctx, cancel := context.WithCancel(r.Context())
+	cancel()
+	*r = *r.WithContext(ctx)
+}
+
 func TestExecuteWorkTokens(t *testing.T) {
 	h := ExecuteHandler(&fakeHost{}, testTokens)
 	operators := map[string]bool{stepsPath + "decide": true, stepsPath + "offer": true,
@@ -82,12 +90,6 @@ func TestExecuteWorkTokens(t *testing.T) {
 	}
 	if w := call(h, "GET", "/api/v1/offers", "", noToken); w.Code != 401 {
 		t.Errorf("offers: %d", w.Code)
-	}
-	// The client is gone at once, so the stream ends after ready.
-	gone := func(r *http.Request) {
-		ctx, cancel := context.WithCancel(r.Context())
-		cancel()
-		*r = *r.WithContext(ctx)
 	}
 	events := watching(make(chan []string))
 	for token, status := range map[string]int{testToken: 200, operatorToken: 200, "": 401} {

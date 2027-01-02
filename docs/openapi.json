@@ -1,0 +1,637 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "agency serve --execute",
+    "version": "1",
+    "description": "The API of `agency serve --execute`, whose runs call real models, which can cost money. Every request needs a Host header that names localhost or a loopback address, and no Origin header. The status codes of errors and the limits of requests are in docs/architecture.md."
+  },
+  "servers": [{"url": "http://127.0.0.1:8090"}],
+  "paths": {
+    "/api/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Say that the server is there.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The server is there.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"ok": {"type": "boolean"}, "mode": {"type": "string"}},
+                  "required": ["ok", "mode"]
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/workflows": {
+      "get": {
+        "operationId": "listWorkflows",
+        "summary": "List the workflows of the catalog and the registered ones.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "responses": {
+          "200": {
+            "description": "The workflows.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "workflows": {"type": "array", "items": {"$ref": "#/components/schemas/HostedWorkflow"}}
+                  },
+                  "required": ["workflows"]
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "post": {
+        "operationId": "registerWorkflow",
+        "summary": "Register a version of a workflow.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Bundle"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The version was registered before with the same content.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Registration"}}}
+          },
+          "201": {
+            "description": "The version is registered.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Registration"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs": {
+      "get": {
+        "operationId": "listRuns",
+        "summary": "List the runs, oldest first.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "responses": {
+          "200": {
+            "description": "The runs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"runs": {"type": "array", "items": {"$ref": "#/components/schemas/Run"}}},
+                  "required": ["runs"]
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "post": {
+        "operationId": "startRun",
+        "summary": "Start a run, once for each request ID.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StartRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The run that the same request began before.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Run"}}}
+          },
+          "201": {
+            "description": "The run began.",
+            "headers": {"Location": {"description": "The path of the run.", "schema": {"type": "string"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Run"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}],
+      "get": {
+        "operationId": "getRun",
+        "summary": "Look at a run.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "responses": {
+          "200": {
+            "description": "The run with its content.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunDetail"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/usage": {
+      "get": {
+        "operationId": "getUsage",
+        "summary": "What was used today against the daily cap.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "responses": {
+          "200": {
+            "description": "The usage of the day.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Usage"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/offers": {
+      "get": {
+        "operationId": "listOffers",
+        "summary": "List the worker steps that can be claimed.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "parameters": [
+          {
+            "name": "worker",
+            "in": "query",
+            "description": "Only the steps of the worker that the workflow names so.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The offers, those of the oldest run first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "offers": {"type": "array", "items": {"$ref": "#/components/schemas/Offer"}}
+                  },
+                  "required": ["offers"]
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "streamEvents",
+        "summary": "A stream of server-sent events that says which runs changed.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "responses": {
+          "200": {
+            "description": "The events ready and runs, until the client or the server ends the stream.",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}/steps/{step}/claim": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}, {"$ref": "#/components/parameters/step"}],
+      "post": {
+        "operationId": "claimStep",
+        "summary": "Claim a worker step.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The step with its content and the secret of the claim.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Assignment"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}/steps/{step}/renew": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}, {"$ref": "#/components/parameters/step"}],
+      "post": {
+        "operationId": "renewClaim",
+        "summary": "Make a claim hold longer.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RenewRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "When the claim expires now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"expires": {"type": "string", "format": "date-time"}},
+                  "required": ["expires"]
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}/steps/{step}/report": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}, {"$ref": "#/components/parameters/step"}],
+      "post": {
+        "operationId": "reportStep",
+        "summary": "Report the result of a claimed step.",
+        "security": [{"clientToken": []}, {"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReportRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The result is taken.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Done"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}/steps/{step}/decide": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}, {"$ref": "#/components/parameters/step"}],
+      "post": {
+        "operationId": "decideApproval",
+        "summary": "Decide an approval.",
+        "security": [{"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DecideRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The decision is taken.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Done"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}/steps/{step}/offer": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}, {"$ref": "#/components/parameters/step"}],
+      "post": {
+        "operationId": "offerStepAgain",
+        "summary": "Offer a lost step again.",
+        "security": [{"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OfferAgainRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The step is offered.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Done"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}/steps/{step}/settle": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}, {"$ref": "#/components/parameters/step"}],
+      "post": {
+        "operationId": "settleStep",
+        "summary": "Finish a lost step with a given result.",
+        "security": [{"operatorToken": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SettleRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The step is finished.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Done"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/runs/{run_id}/resume": {
+      "parameters": [{"$ref": "#/components/parameters/run_id"}],
+      "post": {
+        "operationId": "resumeRun",
+        "summary": "Take up a failed run again.",
+        "security": [{"operatorToken": []}],
+        "responses": {
+          "200": {
+            "description": "The run is carried out again.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Done"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "run_id": {"name": "run_id", "in": "path", "required": true, "schema": {"type": "string"}},
+      "step": {"name": "step", "in": "path", "required": true, "schema": {"type": "integer"}}
+    },
+    "securitySchemes": {
+      "clientToken": {"type": "http", "scheme": "bearer", "description": "The token of clients and workers."},
+      "operatorToken": {"type": "http", "scheme": "bearer", "description": "The token of the operator."}
+    },
+    "responses": {
+      "Error": {
+        "description": "The request failed. The codes are in docs/architecture.md.",
+        "content": {
+          "application/json": {
+            "schema": {"type": "object", "properties": {"error": {"type": "string"}}, "required": ["error"]}
+          }
+        }
+      }
+    },
+    "schemas": {
+      "HostedWorkflow": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string"},
+          "version": {"type": "string"},
+          "description": {"type": "string"},
+          "registered": {"type": "boolean"},
+          "registered_at": {"type": "string", "format": "date-time"}
+        },
+        "required": ["id", "version", "description", "registered"]
+      },
+      "Registration": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string"},
+          "version": {"type": "string"},
+          "created": {"type": "boolean"}
+        },
+        "required": ["id", "version", "created"]
+      },
+      "Run": {
+        "type": "object",
+        "properties": {
+          "run_id": {"type": "string"},
+          "workflow": {"type": "string"},
+          "workflow_version": {"type": "string"},
+          "status": {"type": "string", "description": "running, waiting, lost, finished or failed."},
+          "state": {"type": "string"},
+          "step": {"type": "integer"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "error": {"type": "string"},
+          "waiting_for": {
+            "type": "string",
+            "description": "approval, worker or daily_cap, while the status is waiting."
+          },
+          "registered": {"type": "boolean"}
+        },
+        "required": ["run_id", "workflow", "workflow_version", "status", "state", "step", "started_at"]
+      },
+      "RunDetail": {
+        "type": "object",
+        "properties": {
+          "run_id": {"type": "string"},
+          "workflow": {"type": "string"},
+          "workflow_version": {"type": "string"},
+          "status": {"type": "string", "description": "running, waiting, lost, finished or failed."},
+          "state": {"type": "string"},
+          "step": {"type": "integer"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "error": {"type": "string"},
+          "waiting_for": {
+            "type": "string",
+            "description": "approval, worker or daily_cap, while the status is waiting."
+          },
+          "registered": {"type": "boolean"},
+          "input": {"description": "Any JSON value: the input of the run."},
+          "outputs": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Result"}},
+          "approval": {"$ref": "#/components/schemas/Approval"},
+          "work": {"$ref": "#/components/schemas/Work"}
+        },
+        "required": [
+          "run_id",
+          "workflow",
+          "workflow_version",
+          "status",
+          "state",
+          "step",
+          "started_at",
+          "input",
+          "outputs"
+        ]
+      },
+      "Result": {
+        "type": "object",
+        "properties": {
+          "outcome": {"type": "string"},
+          "reason": {"type": "string"},
+          "output": {"description": "Any JSON value: what the step produced."}
+        },
+        "required": ["outcome", "reason"]
+      },
+      "Approval": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "state": {"type": "string"},
+          "step": {"type": "integer"},
+          "outcomes": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["name", "state", "step", "outcomes"]
+      },
+      "Work": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "state": {"type": "string"},
+          "step": {"type": "integer"},
+          "outcomes": {"type": "array", "items": {"type": "string"}},
+          "attempts": {"type": "integer"},
+          "lost": {"type": "boolean"},
+          "worker": {"type": "string", "description": "While the step is claimed."},
+          "expires": {"type": "string", "format": "date-time", "description": "While the step is claimed."}
+        },
+        "required": ["name", "state", "step", "outcomes", "attempts", "lost"]
+      },
+      "Usage": {
+        "type": "object",
+        "properties": {
+          "day": {"type": "string"},
+          "tokens": {"type": "integer"},
+          "cost_usd": {"type": "number"},
+          "unknown_cost": {"type": "boolean"},
+          "max_tokens": {"type": "integer"},
+          "max_cost_usd": {"type": "number"},
+          "reached": {"type": "boolean"}
+        },
+        "required": ["day", "tokens", "cost_usd", "unknown_cost", "max_tokens", "max_cost_usd", "reached"]
+      },
+      "Offer": {
+        "type": "object",
+        "properties": {
+          "run_id": {"type": "string"},
+          "workflow": {"type": "string"},
+          "worker": {"type": "string"},
+          "state": {"type": "string"},
+          "step": {"type": "integer"},
+          "attempt": {"type": "integer"}
+        },
+        "required": ["run_id", "workflow", "worker", "state", "step", "attempt"]
+      },
+      "Assignment": {
+        "type": "object",
+        "properties": {
+          "run_id": {"type": "string"},
+          "workflow": {"type": "string"},
+          "worker": {"type": "string"},
+          "state": {"type": "string"},
+          "step": {"type": "integer"},
+          "attempt": {"type": "integer"},
+          "workflow_version": {"type": "string"},
+          "claim": {"type": "string", "description": "The secret of the claim."},
+          "expires": {"type": "string", "format": "date-time"},
+          "outcomes": {"type": "array", "items": {"type": "string"}},
+          "input": {"description": "Any JSON value: the input of the run."},
+          "outputs": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Result"}}
+        },
+        "required": [
+          "run_id",
+          "workflow",
+          "worker",
+          "state",
+          "step",
+          "attempt",
+          "workflow_version",
+          "claim",
+          "expires",
+          "outcomes",
+          "input",
+          "outputs"
+        ]
+      },
+      "Done": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+      "Bundle": {
+        "type": "object",
+        "properties": {
+          "description": {"type": "string"},
+          "workflow": {"$ref": "#/components/schemas/Definition"},
+          "agents": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Agent"}},
+          "skills": {
+            "type": "object",
+            "description": "The text of each SKILL.md by its ID.",
+            "additionalProperties": {"type": "string"}
+          }
+        },
+        "required": ["workflow"],
+        "additionalProperties": false
+      },
+      "Definition": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string"},
+          "version": {"type": "string"},
+          "initial": {"type": "string"},
+          "states": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/State"}}
+        },
+        "required": ["id", "version", "initial", "states"],
+        "additionalProperties": false
+      },
+      "State": {
+        "type": "object",
+        "properties": {
+          "do": {"$ref": "#/components/schemas/Do"},
+          "on": {"type": "object", "additionalProperties": {"type": "string"}},
+          "end": {"type": "boolean"},
+          "max_visits": {"type": "integer"},
+          "exhausted": {"type": "string"}
+        },
+        "additionalProperties": false
+      },
+      "Do": {
+        "type": "object",
+        "properties": {
+          "agent": {"type": "string"},
+          "worker": {"type": "string"},
+          "approval": {"type": "string"},
+          "attempts": {"type": "integer"}
+        },
+        "additionalProperties": false
+      },
+      "Agent": {
+        "type": "object",
+        "properties": {
+          "role": {"type": "string"},
+          "description": {"type": "string"},
+          "instructions": {"type": "string"},
+          "skills": {"type": "array", "items": {"type": "string"}},
+          "tools": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["role"],
+        "additionalProperties": false
+      },
+      "StartRequest": {
+        "type": "object",
+        "properties": {
+          "request_id": {"type": "string"},
+          "workflow": {"$ref": "#/components/schemas/WorkflowRef"},
+          "input": {"description": "Any JSON value."}
+        },
+        "required": ["request_id", "workflow"],
+        "additionalProperties": false
+      },
+      "WorkflowRef": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "version": {"type": "string"}},
+        "required": ["id", "version"],
+        "additionalProperties": false
+      },
+      "ClaimRequest": {
+        "type": "object",
+        "properties": {"worker": {"type": "string"}, "seconds": {"type": "integer"}},
+        "required": ["worker"],
+        "additionalProperties": false
+      },
+      "RenewRequest": {
+        "type": "object",
+        "properties": {"claim": {"type": "string"}, "seconds": {"type": "integer"}},
+        "required": ["claim"],
+        "additionalProperties": false
+      },
+      "ReportRequest": {
+        "type": "object",
+        "properties": {
+          "claim": {"type": "string"},
+          "outcome": {"type": "string"},
+          "reason": {"type": "string"},
+          "output": {"description": "Any JSON value."}
+        },
+        "required": ["claim", "outcome"],
+        "additionalProperties": false
+      },
+      "DecideRequest": {
+        "type": "object",
+        "properties": {"outcome": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["outcome"],
+        "additionalProperties": false
+      },
+      "OfferAgainRequest": {
+        "type": "object",
+        "properties": {"by": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["by", "reason"],
+        "additionalProperties": false
+      },
+      "SettleRequest": {
+        "type": "object",
+        "properties": {
+          "by": {"type": "string"},
+          "reason": {"type": "string"},
+          "outcome": {"type": "string"},
+          "output": {"description": "Any JSON value."}
+        },
+        "required": ["by", "reason", "outcome"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

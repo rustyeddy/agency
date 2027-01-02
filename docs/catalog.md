@@ -338,6 +338,7 @@ are granted to every registered workflow; `grants` is for the workflows of
 they are. `workflow list` and `show` do not show registered workflows, and
 `agency catalog run` does not run them. They are registered and started over
 the HTTP API of [`agency serve --execute`](architecture.md#executing-workflows).
+[`examples/python-worker/`](../examples/python-worker/README.md) does both.
 
 A registered bundle is one JSON object of at most 1 MiB in all:
 
