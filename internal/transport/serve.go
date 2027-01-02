@@ -17,7 +17,8 @@ func Serve(ctx context.Context, address string, handler http.Handler) error {
 		return err
 	}
 	slog.Info("agency listening", "address", listener.Addr(), "mode", "dry-run")
-	return serve(ctx, ctx, listener, handler)
+	return serve(ctx, listener, &http.Server{Handler: handler,
+		BaseContext: func(net.Listener) context.Context { return ctx }})
 }
 
 // ListenLoopback listens on a loopback address, and refuses any other.
@@ -40,7 +41,10 @@ func ListenLoopback(address string) (net.Listener, error) {
 func ServeExecute(ctx context.Context, listener net.Listener, handler http.Handler, tokenPath string) error {
 	// As text: a JSON handler would write the address as an object.
 	slog.Info("agency listening", "address", listener.Addr().String(), "mode", "execute", "token_file", tokenPath)
-	err := serve(ctx, context.WithoutCancel(ctx), listener, handler)
+	base := context.WithoutCancel(ctx)
+	// OPTIONS * is for the handler too, which checks every request.
+	err := serve(ctx, listener, &http.Server{Handler: handler, DisableGeneralOptionsHandler: true,
+		BaseContext: func(net.Listener) context.Context { return base }})
 	if err != nil && ctx.Err() != nil {
 		slog.Warn("the server did not stop cleanly", "error", err)
 		return nil
@@ -48,17 +52,12 @@ func ServeExecute(ctx context.Context, listener net.Listener, handler http.Handl
 	return err
 }
 
-// serve serves on listener until ctx is done or the server fails. Requests have
-// the context base.
-func serve(ctx, base context.Context, listener net.Listener, handler http.Handler) error {
-	server := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      70 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return base },
-	}
+// serve runs server on listener until ctx is done or the server fails.
+func serve(ctx context.Context, listener net.Listener, server *http.Server) error {
+	server.ReadHeaderTimeout = 5 * time.Second
+	server.ReadTimeout = 10 * time.Second
+	server.WriteTimeout = 70 * time.Second
+	server.IdleTimeout = 60 * time.Second
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	select {

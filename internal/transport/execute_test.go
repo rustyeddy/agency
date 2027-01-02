@@ -1,10 +1,13 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -128,15 +131,80 @@ func TestExecuteBodies(t *testing.T) {
 		"key twice":          {"/api/v1/runs", `{"request_id":"a","request_id":"b"}`, 400},
 		"unknown field":      {"/api/v1/runs", `{"path":"/etc"}`, 400},
 		"other case":         {"/api/v1/runs", `{"Request_ID":"a"}`, 400},
-		"unknown of a ref":   {"/api/v1/runs", `{"workflow":{"dir":"x"}}`, 400},
+		"unknown of a ref":   {"/api/v1/runs", `{"request_id":"a","workflow":{"id":"w","version":"1","dir":"x"}}`, 400},
 		"wrong type":         {"/api/v1/runs", `{"request_id":1}`, 400},
 		"large start":        {"/api/v1/runs", strings.Repeat(" ", content.MaxBytes+1<<17), 413},
 		"large bundle":       {"/api/v1/workflows", strings.Repeat(" ", 1<<20+1), 413},
 		"largest bundle":     {"/api/v1/workflows", strings.Repeat(" ", 1<<20), 200},
-		"input is not there": {"/api/v1/runs", `{"request_id":"a"}`, 200},
+		"input is not there": {"/api/v1/runs", `{"request_id":"a","workflow":{"id":"w","version":"1"}}`, 200},
+		"input is null":      {"/api/v1/runs", `{"request_id":"a","workflow":{"id":"w","version":"1"},"input":null}`, 200},
+		"no request ID":      {"/api/v1/runs", `{"workflow":{"id":"w","version":"1"}}`, 400},
+		"null request ID":    {"/api/v1/runs", `{"request_id":null,"workflow":{"id":"w","version":"1"}}`, 400},
+		"no workflow":        {"/api/v1/runs", `{"request_id":"a"}`, 400},
+		"null workflow":      {"/api/v1/runs", `{"request_id":"a","workflow":null}`, 400},
+		"no workflow ID":     {"/api/v1/runs", `{"request_id":"a","workflow":{"version":"1"}}`, 400},
+		"null workflow ID":   {"/api/v1/runs", `{"request_id":"a","workflow":{"id":null,"version":"1"}}`, 400},
+		"no version":         {"/api/v1/runs", `{"request_id":"a","workflow":{"id":"w"}}`, 400},
+		"null version":       {"/api/v1/runs", `{"request_id":"a","workflow":{"id":"w","version":null}}`, 400},
+		"largest input":      {"/api/v1/runs", startWith(`"` + strings.Repeat("a", content.MaxBytes-2) + `"`), 200},
+		"input too large":    {"/api/v1/runs", startWith(`"` + strings.Repeat("a", content.MaxBytes-1) + `"`), 413},
+		"white space inside": {"/api/v1/runs", startWith("[" + strings.Repeat(" ", content.MaxBytes-1) + "]"), 413},
 	} {
 		if w := call(h, "POST", tc.path, tc.body); w.Code != tc.status {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+}
+
+// startWith is a good start with an input.
+func startWith(input string) string {
+	return `{"request_id":"a","workflow":{"id":"w","version":"1"},"input":` + input + `}`
+}
+
+// The server must not answer anything itself.
+func TestServeExecuteOptionsAsterisk(t *testing.T) {
+	listener, err := ListenLoopback("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ServeExecute(ctx, listener, ExecuteHandler(&fakeHost{}, testToken), "token") }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, tc := range []struct {
+		header string
+		status int
+	}{
+		{"Host: localhost", 401},
+		{"Host: example.com", 403},
+		{"Host: localhost\r\nOrigin: null", 403},
+		{"Host: localhost\r\nAuthorization: Bearer " + testToken, 404},
+	} {
+		header, status := tc.header, tc.status
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, "OPTIONS * HTTP/1.1\r\n"+header+"\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if err != nil || res.StatusCode != status || !strings.Contains(string(body), `"error"`) {
+			t.Errorf("%q: %d %s %v", header, res.StatusCode, body, err)
 		}
 	}
 }

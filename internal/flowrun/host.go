@@ -606,6 +606,7 @@ func (h *Host) start(ctx context.Context, bundle catalog.Bundle, registered bool
 		if request != nil {
 			run.busy, run.info.Status, run.info.Error = false, statusFailed, err.Error()
 			h.add(run, request)
+			return id, err // For StartOnce, it began and failed.
 		}
 		return "", err
 	}

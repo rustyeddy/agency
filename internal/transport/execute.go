@@ -203,6 +203,12 @@ func (a api) start(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Here, with its white space: the body may be longer than the input, and a
+	// repeated start is answered without preparing it.
+	if len(request.Input) > content.MaxBytes {
+		fail(w, http.StatusRequestEntityTooLarge, "the input is too large")
+		return
+	}
 	run, created, err := a.host.StartOnce(r.Context(), request)
 	if err != nil {
 		failWith(w, err)
@@ -248,7 +254,7 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool
 }
 
 // decodeStart decodes the body of a start. Every field is known by its exact
-// name and no key is given twice.
+// name and no key is given twice. All but input must be there and not be null.
 func decodeStart(body []byte) (flowrun.StartRequest, error) {
 	var none flowrun.StartRequest
 	if err := strictjson.CheckObject(body); err != nil {
@@ -258,38 +264,41 @@ func decodeStart(body []byte) (flowrun.StartRequest, error) {
 	if err := json.Unmarshal(body, &fields); err != nil {
 		return none, errors.New("not one JSON object")
 	}
-	var r flowrun.StartRequest
-	for name, value := range fields {
-		var err error
-		switch name {
-		case "request_id":
-			err = json.Unmarshal(value, &r.ID)
-		case "workflow":
-			err = json.Unmarshal(value, &ref)
-		case "input":
-			r.Input = value
-		default:
+	for name := range fields {
+		if name != "request_id" && name != "workflow" && name != "input" {
 			return none, errors.New("unknown field: the fields are request_id, workflow and input")
 		}
-		if err != nil {
-			return none, errors.New(name + " has the wrong type")
-		}
 	}
-	for name, value := range ref {
-		var err error
-		switch name {
-		case "id":
-			err = json.Unmarshal(value, &r.Workflow.ID)
-		case "version":
-			err = json.Unmarshal(value, &r.Workflow.Version)
-		default:
+	r := flowrun.StartRequest{Input: fields["input"]}
+	if err := required(fields["request_id"], "request_id", &r.ID); err != nil {
+		return none, err
+	}
+	if err := required(fields["workflow"], "workflow", &ref); err != nil {
+		return none, err
+	}
+	for name := range ref {
+		if name != "id" && name != "version" {
 			return none, errors.New("unknown field: the fields of workflow are id and version")
 		}
-		if err != nil {
-			return none, errors.New("workflow." + name + " has the wrong type")
-		}
+	}
+	if err := required(ref["id"], "workflow.id", &r.Workflow.ID); err != nil {
+		return none, err
+	}
+	if err := required(ref["version"], "workflow.version", &r.Workflow.Version); err != nil {
+		return none, err
 	}
 	return r, nil
+}
+
+// required decodes the value of a field that must be there.
+func required(value json.RawMessage, name string, into any) error {
+	switch {
+	case value == nil:
+		return errors.New(name + " is missing")
+	case string(value) == "null" || json.Unmarshal(value, into) != nil:
+		return errors.New(name + " has the wrong type")
+	}
+	return nil
 }
 
 // failWith answers with the error of a host. The cause of an unexpected one is

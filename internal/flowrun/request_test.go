@@ -177,6 +177,32 @@ func TestStartOnceFailedAtOnce(t *testing.T) {
 	}
 }
 
+// movedOn is a journal in which a run has a record more than was written here, as
+// if another process had resumed it.
+type movedOn struct{ journal.Journal }
+
+func (j movedOn) Latest(kind, id string) (journal.Record, error) {
+	rec, err := j.Journal.Latest(kind, id)
+	if kind == "run" {
+		rec.Revision++
+	}
+	return rec, err
+}
+
+// A run that began and could not be opened is a run from the first answer on.
+func TestStartOnceNotOpened(t *testing.T) {
+	m, o := hosting(t, load(t, spec{states: oneAgent}), nil)
+	o.wrapJournal = func(j journal.Journal) journal.Journal { return movedOn{j} }
+	h := openHost(t, o)
+	run, created := once(t, h, asked("a", `1`))
+	if !created || run.RunID == "" || run.Status != statusFailed || run.Error == "" || m.calls() != 0 {
+		t.Fatalf("%+v, %v", run, created)
+	}
+	if again, created := once(t, h, asked("a", `1`)); created || again.RunID != run.RunID {
+		t.Errorf("%+v, %v", again, created)
+	}
+}
+
 func TestStartOnceRegistered(t *testing.T) {
 	_, o := hosting(t, elsewhere(t, leaveBoth), nil)
 	h := openHost(t, o)

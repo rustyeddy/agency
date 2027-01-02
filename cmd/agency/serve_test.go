@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,10 +11,14 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rustyeddy/agency/internal/develop"
 )
 
 // capRig gives the rig's catalog a daily cap.
@@ -70,44 +75,87 @@ func TestServeRefusals(t *testing.T) {
 			t.Fatalf("%s: a journal was made: %v", name, err)
 		}
 	}
+
+	dir, err := develop.StateDir("serve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(dir, "token")
+	writeFile(t, tokenPath, "short\n")
+	if err := os.Chmod(tokenPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	err = execute(ctx, executing(), &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), tokenPath) || !strings.Contains(err.Error(), "delete it") {
+		t.Errorf("invalid token file: %v", err)
+	}
+	if _, err := os.Stat(r.journal); !os.IsNotExist(err) {
+		t.Errorf("invalid token file: a journal was made: %v", err)
+	}
 }
 
-// logged passes on every line of the log.
-type logged chan []byte
+// The environment of a process that is `agency serve`.
+const (
+	serveJournal = "AGENCY_TEST_SERVE_JOURNAL"
+	serveCatalog = "AGENCY_TEST_SERVE_CATALOG"
+)
 
-func (l logged) Write(p []byte) (int, error) {
-	select {
-	case l <- bytes.Clone(p):
-	default:
+// TestServeProcess is no test of its own: it is the command, in a process that
+// startServe can signal.
+func TestServeProcess(t *testing.T) {
+	if os.Getenv(serveJournal) == "" {
+		return
 	}
-	return len(p), nil
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	os.Args = []string{"agency", "serve", "--execute", "--journal", os.Getenv(serveJournal),
+		"--catalog", os.Getenv(serveCatalog), "--listen", "127.0.0.1:0"}
+	main() // It exits with status 1 if the command fails.
 }
 
 // served is a running `serve --execute`.
 type served struct {
 	t           *testing.T
 	base, token string
-	stop        context.CancelFunc
-	done        chan error
+	process     *os.Process
+	done        chan error // Of the exit of the process.
 }
 
 func startServe(t *testing.T, r *runRig) *served {
 	t.Helper()
-	log := make(logged, 100)
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(log, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &served{t: t, stop: cancel, done: make(chan error, 1)}
-	t.Cleanup(cancel)
+	read, write := io.Pipe()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestServeProcess$")
+	cmd.Env = append(os.Environ(), serveJournal+"="+r.journal, serveCatalog+"="+r.catalog)
+	cmd.Stderr = write
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &served{t: t, process: cmd.Process, done: make(chan error, 1)}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	go func() {
-		s.done <- execute(ctx, []string{"serve", "--execute", "--journal", r.journal, "--catalog", r.catalog,
-			"--listen", "127.0.0.1:0"}, io.Discard, io.Discard)
+		err := cmd.Wait() // Everything is written to the pipe by then.
+		_ = write.Close()
+		s.done <- err
 	}()
+	log := make(chan []byte, 100)
+	go func() {
+		defer close(log)
+		for lines := bufio.NewScanner(read); lines.Scan(); {
+			select {
+			case log <- bytes.Clone(lines.Bytes()):
+			default:
+			}
+		}
+	}()
+	var seen []byte
 	deadline := time.After(time.Minute)
 	for {
 		select {
-		case line := <-log:
+		case line, open := <-log:
+			if !open {
+				t.Fatalf("serve ended: %v\n%s", <-s.done, seen)
+			}
+			seen = append(append(seen, line...), '\n')
 			var entry struct {
 				Msg, Address, Mode string
 				TokenFile          string `json:"token_file"`
@@ -124,8 +172,6 @@ func startServe(t *testing.T, r *runRig) *served {
 				t.Fatalf("log: %s", line)
 			}
 			return s
-		case err := <-s.done:
-			t.Fatalf("serve ended: %v", err)
 		case <-deadline:
 			t.Fatal("serve did not listen")
 		}
@@ -166,9 +212,12 @@ func (s *served) onApproval(id string) {
 	}
 }
 
-func (s *served) signal() {
+// signal sends sig to the process, which must then exit with status 0.
+func (s *served) signal(sig os.Signal) {
 	s.t.Helper()
-	s.stop()
+	if err := s.process.Signal(sig); err != nil {
+		s.t.Fatal(err)
+	}
 	select {
 	case err := <-s.done:
 		if err != nil {
@@ -193,7 +242,7 @@ func TestServeExecute(t *testing.T) {
 		t.Fatalf("%d %v", code, run)
 	}
 	s.onApproval(id)
-	s.signal()
+	s.signal(os.Interrupt)
 	token := s.token
 
 	s = startServe(t, r)
@@ -207,7 +256,7 @@ func TestServeExecute(t *testing.T) {
 	if code, run = s.call("POST", "/api/v1/runs", body); code != 200 || run["run_id"] != id {
 		t.Errorf("%d %v", code, run)
 	}
-	s.signal()
+	s.signal(syscall.SIGTERM)
 	if r.calls() != 1 {
 		t.Errorf("%d calls", r.calls())
 	}

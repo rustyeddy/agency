@@ -27,6 +27,38 @@ func TestTokenMadeAndKept(t *testing.T) {
 	}
 }
 
+func TestTokenLongKeptWhole(t *testing.T) {
+	dir := t.TempDir()
+	long := strings.Repeat("a", 5<<10)
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte(long+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if token, _, err := LoadToken(dir); err != nil || token != long {
+		t.Errorf("%d letters, %v", len(token), err)
+	}
+}
+
+// A test cannot give a file away, so the user is another one.
+func TestTokenOfAnotherUser(t *testing.T) {
+	dir := t.TempDir()
+	_, path, err := LoadToken(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := userID
+	userID = func() int { return old() + 1 }
+	t.Cleanup(func() { userID = old })
+	token, _, err := LoadToken(dir)
+	if err == nil || token != "" {
+		t.Fatalf("%q, %v", token, err)
+	}
+	for _, want := range []string{path, "not owned by you", "delete it"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Error(err)
+		}
+	}
+}
+
 func TestTokenRefused(t *testing.T) {
 	good := strings.Repeat("a1", 13)
 	file := func(text string, mode os.FileMode) func(*testing.T, string) {
@@ -40,12 +72,14 @@ func TestTokenRefused(t *testing.T) {
 		}
 	}
 	for name, prepare := range map[string]func(*testing.T, string){
-		"empty":         file("", 0o600),
-		"short":         file(good[:25]+"\n", 0o600),
-		"two tokens":    file(good+"\n"+good+"\n", 0o600),
-		"other letters": file(good+"-\n", 0o600),
-		"group reads":   file(good+"\n", 0o640),
-		"others read":   file(good+"\n", 0o604),
+		"empty":                    file("", 0o600),
+		"short":                    file(good[:25]+"\n", 0o600),
+		"two tokens":               file(good+"\n"+good+"\n", 0o600),
+		"other letters":            file(good+"-\n", 0o600),
+		"second token after 4 KiB": file(strings.Repeat("a", 4<<10)+"\n"+good+"\n", 0o600),
+		"bad letter after 4 KiB":   file(strings.Repeat("a", 4<<10)+"-\n", 0o600),
+		"group reads":              file(good+"\n", 0o640),
+		"others read":              file(good+"\n", 0o604),
 		"directory": func(t *testing.T, path string) {
 			if err := os.Mkdir(path, 0o700); err != nil {
 				t.Fatal(err)

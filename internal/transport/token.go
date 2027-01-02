@@ -77,7 +77,8 @@ func readToken(path string) (string, error) {
 	case fi.Mode().Perm()&0o077 != 0:
 		return "", errors.New("its group or others have permissions on it")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 4<<10))
+	// All of it: the file holds the token and nothing else.
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return "", err
 	}
