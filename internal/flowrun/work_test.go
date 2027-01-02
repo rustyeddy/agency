@@ -129,6 +129,16 @@ func TestWorkToTheEnd(t *testing.T) {
 			t.Errorf("the state holds the output of %s", state)
 		}
 	}
+	reference := func(v any) bool {
+		m, ok := v.(map[string]any)
+		return ok && m["$content"] != nil
+	}
+	if first := payload(t, o.Journal, "run", id, 1); !reference(first["input"]) || first["input_stored"] != true {
+		t.Errorf("run record input = %.200v", first["input"])
+	}
+	if agent := payload(t, o.Journal, "step", id+"/step-1", 1); !reference(agent["output"]) {
+		t.Errorf("agent record output = %.200v", agent["output"])
+	}
 	p := payload(t, o.Journal, "step", id+"/step-2", 1)
 	if p["kind"] != "worker" || p["name"] != "build" || p["state"] != "building" || p["status"] != "succeeded" ||
 		p["outcome"] != "built" || p["reason"] != "ok" || p["worker"] != "process-1" || p["attempt"] != float64(1) ||
@@ -136,7 +146,7 @@ func TestWorkToTheEnd(t *testing.T) {
 		p["skills"] != nil || p["settlements"] != nil || p["error"] != nil {
 		t.Errorf("record = %v", p)
 	}
-	if output, ok := p["output"].(map[string]any); !ok || output["$content"] == nil {
+	if !reference(p["output"]) {
 		t.Errorf("record output = %.200v", p["output"])
 	}
 	contentFile(t, o.Journal, "BUILT-")
@@ -589,7 +599,10 @@ func TestWorkContentMissingAtAClaim(t *testing.T) {
 	if _, err := h.Claim(ctx, id, 2, "p", 0); !errors.Is(err, content.ErrMissing) {
 		t.Fatalf("Claim: %v", err)
 	}
-	until(t, h, id, statusFailed)
+	// At once, without waiting.
+	if r := summary(t, h, id); r.Status != statusFailed || r.WaitingFor != "" || r.Error == "" {
+		t.Errorf("run = %+v", r)
+	}
 	restore()
 	if d := inspect(t, h, id); d.Work == nil || d.Work.Attempts != 0 || d.Work.Worker != "" {
 		t.Errorf("work = %+v", d.Work)
@@ -715,6 +728,8 @@ func TestWorkInACycle(t *testing.T) {
 	}
 }
 
+// The command's refusal is the "worker" case of TestCatalogRunRefusals in
+// cmd/agency.
 func TestWorkIsRefusedByRun(t *testing.T) {
 	m := newModels(t, "")
 	o := options(t, load(t, spec{states: workStates("")}), m)

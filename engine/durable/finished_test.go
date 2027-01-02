@@ -128,10 +128,8 @@ func TestFinishedAdapter(t *testing.T) {
 	if len(list) != 1 || list[0].ID != id || list[0].Claim != nil || list[0].Settlements != nil {
 		t.Fatalf("finished = %+v", list)
 	}
-	err := PeekCompleted(h.dir, "doc", id, "t", review())
-	want := h.r.CompleteClaim(context.Background(), id, "t", review())
-	if err == nil || want == nil || err.Error() != want.Error() {
-		t.Fatalf("PeekCompleted = %v, CompleteClaim = %v", err, want)
+	if err := PeekCompleted(h.dir, "doc", id, "t", review()); !errors.Is(err, ErrClaimEnded) {
+		t.Fatalf("PeekCompleted of an adapter action = %v", err)
 	}
 }
 

@@ -205,6 +205,7 @@ func offerOf(run HostedRun, req flow.Request, attempt int) Offer {
 // attempt is used.
 func (h *Host) Claim(ctx context.Context, runID string, step uint64, by string, d time.Duration) (Assignment, error) {
 	var out Assignment
+	var failed <-chan struct{} // Of a run that this claim fails.
 	err := h.onWork(ctx, runID, step, func(run *hostRun, l *liveRun, w work) error {
 		if w.pending == nil {
 			return fmt.Errorf("run %s, step %d: %w", runID, step, ErrNotOffered)
@@ -221,6 +222,7 @@ func (h *Host) Claim(ctx context.Context, runID string, step uint64, by string, 
 				err = fmt.Errorf("step %d (%s): %w", w.req.Step, w.req.State, err)
 				l.failure = err
 				l.fail(err)
+				failed = l.done
 				return err
 			}
 		}
@@ -236,6 +238,10 @@ func (h *Host) Claim(ctx context.Context, runID string, step uint64, by string, 
 			Expires: c.Expires, Outcomes: slices.Clone(w.req.Outcomes), Input: slices.Clone(input), Outputs: maps.Clone(outputs)}
 		return nil
 	}, nil)
+	// The run ends on its own goroutine, which needs the lock that onWork held.
+	if failed != nil {
+		<-failed
+	}
 	return out, err
 }
 

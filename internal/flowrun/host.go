@@ -129,6 +129,8 @@ type liveRun struct {
 	fail    context.CancelCauseFunc
 	failure error      // Given to fail by a decision; guarded by run.decide.
 	view    sync.Mutex // Keeps an older status from replacing a newer one.
+	// done is closed once the run has ended and its status says how.
+	done chan struct{}
 }
 
 // OpenHost takes up the hosted runs of a journal. Those that did not finish or
@@ -329,7 +331,7 @@ func (h *Host) takeUp(p pending) error {
 }
 
 func (h *Host) newLive(run *hostRun, r *runner, inst *durable.Runner[flow.Data]) *liveRun {
-	l := &liveRun{run: run, r: r, inst: inst}
+	l := &liveRun{run: run, r: r, inst: inst, done: make(chan struct{})}
 	l.ctx, l.fail = context.WithCancelCause(h.ctx)
 	r.slots = h.slots
 	r.stepped = func() { h.refresh(l) }
@@ -417,6 +419,7 @@ func (h *Host) carry(l *liveRun, s session) {
 // end finishes the session of a run that came to err, and releases its instance.
 func (h *Host) end(l *liveRun, s session, err error) {
 	id := s.record.ID
+	defer close(l.done)
 
 	// A decision under way ends first.
 	l.run.decide.Lock()

@@ -73,10 +73,8 @@ func PeekCompleted(dir, instance, actionID, token string, c Completion) error {
 	if i < 0 {
 		return fmt.Errorf("%w: %q", ErrUnknownAction, actionID)
 	}
-	switch a := snap.Actions[i]; {
-	case a.Status == statusDone && a.Digest == nil:
-		return errNotOutside(actionID)
-	case lastHolder(a, token):
+	// An action that an adapter finished has no claim, so no token is its holder's.
+	if a := snap.Actions[i]; lastHolder(a, token) {
 		return again(a, completionDigest(c))
 	}
 	return fmt.Errorf("%w: %q", ErrClaimEnded, actionID)
