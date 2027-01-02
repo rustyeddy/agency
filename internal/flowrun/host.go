@@ -79,7 +79,8 @@ type RunDetail struct {
 // use. One host per journal is the rule.
 type Host struct {
 	o       HostOptions
-	journal *journal.Files // For reading.
+	journal *journal.Files  // For reading.
+	steps   journal.Journal // For reading the step record of a decision.
 	content content.Store
 	slots   chan struct{} // One for each agent step under way.
 
@@ -89,16 +90,18 @@ type Host struct {
 	active sync.WaitGroup // The goroutines of the runs.
 	once   sync.Once      // Of Close.
 
-	mu      sync.Mutex // Guards the fields below, and info and busy of each run.
+	mu      sync.Mutex // Guards the fields below, and info, busy and changed of each run.
 	closed  bool
 	runs    map[string]*hostRun
 	watches map[*Watch]struct{}
+	changes uint64 // Number of changes told.
 }
 
 // hostRun is one run the host knows.
 type hostRun struct {
-	info HostedRun
-	busy bool // It is carried out, or being taken up.
+	info    HostedRun
+	busy    bool   // It is carried out, or being taken up.
+	changed uint64 // Number of its latest change.
 
 	// decide serializes the decisions of the run. It guards live, which is nil
 	// unless the run is carried out.
@@ -113,9 +116,9 @@ type liveRun struct {
 	inst *durable.Runner[flow.Data]
 	ctx  context.Context
 	// fail ends the run with an error that did not come from its goroutine.
-	fail   context.CancelCauseFunc
-	failed bool       // fail was called; guarded by run.decide.
-	view   sync.Mutex // Keeps an older status from replacing a newer one.
+	fail    context.CancelCauseFunc
+	failure error      // Given to fail by a decision; guarded by run.decide.
+	view    sync.Mutex // Keeps an older status from replacing a newer one.
 }
 
 // OpenHost takes up the hosted runs of a journal. Those that did not finish or
@@ -137,6 +140,10 @@ func OpenHost(ctx context.Context, o HostOptions) (*Host, error) {
 	h := &Host{o: o, journal: files, content: content.New(filepath.Join(o.Journal, contentDir)),
 		slots: make(chan struct{}, o.MaxAgents), runs: map[string]*hostRun{}, watches: map[*Watch]struct{}{}}
 	h.ctx, h.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	h.steps = files
+	if o.wrapJournal != nil {
+		h.steps = o.wrapJournal(files)
+	}
 
 	// Every instance is taken before anything is written or called, so that a
 	// second host on the journal does neither.
@@ -189,31 +196,53 @@ func (h *Host) load(ctx context.Context) ([]pending, error) {
 		run := &hostRun{info: HostedRun{RunID: id, Workflow: first.Workflow, Version: first.Version,
 			StartedAt: first.StartedAt}}
 		h.runs[id] = run
-		// What cannot be read here is an error of Inspect, or of reopening.
-		if saved, found, err := h.peek(id); err == nil && found {
-			run.info.State, run.info.Step = stateName(string(saved.State)), saved.Data.Step
-		}
-		latest, _, err := latestRun(h.journal, id)
+		status, err := h.recorded(run)
 		if err != nil {
 			h.unopened(run, err)
 			continue
 		}
-		run.info.Status, run.info.Error = latest.Status, latest.Error
-		if latest.Status != statusRunning {
+		if status != statusRunning {
 			continue
 		}
 		p, err := h.open(ctx, id, first)
 		if errors.Is(err, durable.ErrLocked) {
 			return opened, fmt.Errorf("run %s: %w", id, err)
 		}
-		if err != nil {
-			h.unopened(run, err)
+		// Read again, now that the instance is held: its owner may have ended the
+		// run before it released it, and that run is not taken up.
+		status, readErr := h.recorded(run)
+		switch {
+		case err == nil && readErr == nil && status == statusRunning:
+			p.run, run.busy = run, true
+			opened = append(opened, p)
 			continue
+		case err == nil:
+			_ = p.inst.Close()
 		}
-		p.run, run.busy = run, true
-		opened = append(opened, p)
+		switch {
+		case readErr != nil:
+			h.unopened(run, readErr)
+		case status == statusRunning:
+			h.unopened(run, err)
+		}
 	}
 	return opened, nil
+}
+
+// recorded takes the summary of a run from its latest record and saved state,
+// and returns the status.
+func (h *Host) recorded(run *hostRun) (string, error) {
+	id := run.info.RunID
+	// What cannot be read here is an error of Inspect, or of reopening.
+	if saved, found, err := h.peek(id); err == nil && found {
+		h.update(run, func(i *HostedRun) { i.State, i.Step = stateName(string(saved.State)), saved.Data.Step })
+	}
+	latest, _, err := latestRun(h.journal, id)
+	if err != nil {
+		return "", err
+	}
+	h.update(run, func(i *HostedRun) { i.Status, i.Error = latest.Status, latest.Error })
+	return latest.Status, nil
 }
 
 // unopened lists a run that cannot be carried on with as failed. Nothing is
@@ -236,6 +265,10 @@ func (h *Host) open(ctx context.Context, runID string, first runRecord) (pending
 	r, cleanup, err := prepareSaved(ctx, runID, first, h.options())
 	defer cleanup() // There is no checkout to keep.
 	if err != nil {
+		// That the run has another owner is said first.
+		if held := h.held(runID, first); held != nil {
+			return pending{}, held
+		}
 		return pending{}, err
 	}
 	inst, err := r.open(runID)
@@ -243,6 +276,27 @@ func (h *Host) open(ctx context.Context, runID string, first runRecord) (pending
 		return pending{}, err
 	}
 	return pending{r: r, inst: inst, first: first}, nil
+}
+
+// held reports, with an error matching durable.ErrLocked, that a run that cannot
+// be prepared has another owner. It writes nothing.
+func (h *Host) held(runID string, first runRecord) error {
+	if _, found, err := h.peek(runID); err != nil || !found {
+		return nil
+	}
+	// The saved definition does not need the catalog.
+	def, err := first.Bundle.Workflow.Compile()
+	if err != nil {
+		return nil
+	}
+	inst, err := (&runner{o: h.options(), def: def}).open(runID)
+	if errors.Is(err, durable.ErrLocked) {
+		return err
+	}
+	if err == nil {
+		_ = inst.Close()
+	}
+	return nil
 }
 
 // takeUp begins a session of an opened run and carries it out. With an error the
@@ -256,9 +310,11 @@ func (h *Host) takeUp(p pending) error {
 	}
 	l := h.newLive(p.run, p.r, p.inst)
 	// Before the status is told, so that it is right.
-	err = l.recover(id)
-	l.failed = err != nil // Nothing is decided of a run that only fails.
-	h.launch(l, s, err)
+	if err := l.recover(id); err != nil {
+		h.end(l, s, err) // It only fails, and its status says so on return.
+		return nil
+	}
+	h.launch(l, s)
 	return nil
 }
 
@@ -301,15 +357,14 @@ func (l *liveRun) recover(runID string) error {
 	return nil
 }
 
-// launch tells the status of a run and starts its goroutine. With an error the
-// run only fails.
-func (h *Host) launch(l *liveRun, s session, err error) {
+// launch tells the status of a run and starts its goroutine.
+func (h *Host) launch(l *liveRun, s session) {
 	l.run.decide.Lock()
 	l.run.live = l
 	l.run.decide.Unlock()
 	h.refresh(l)
 	h.active.Add(1)
-	go h.carry(l, s, err)
+	go h.carry(l, s)
 }
 
 // refresh takes the summary of a run from its instance.
@@ -327,22 +382,25 @@ func (h *Host) refresh(l *liveRun) {
 }
 
 // carry is the goroutine of a run.
-func (h *Host) carry(l *liveRun, s session, err error) {
+func (h *Host) carry(l *liveRun, s session) {
 	defer h.active.Done()
+	h.end(l, s, l.r.drive(l.ctx, s.record.ID, l.inst))
+}
+
+// end finishes the session of a run that came to err, and releases its instance.
+func (h *Host) end(l *liveRun, s session, err error) {
 	id := s.record.ID
-	if err == nil {
-		err = l.r.drive(l.ctx, id, l.inst)
-	}
-	if err != nil && h.ctx.Err() == nil && l.ctx.Err() != nil {
-		err = context.Cause(l.ctx)
-	}
 
 	// A decision under way ends first.
 	l.run.decide.Lock()
 	l.run.live = nil
+	if l.failure != nil {
+		err = l.failure
+	}
 	// A run that Close cut off has no final record, so that the next host takes
-	// it up.
-	closing := err != nil && h.ctx.Err() != nil
+	// it up. One that had failed by then is not such a run.
+	closing := err != nil && h.ctx.Err() != nil && l.failure == nil && l.r.journal.err() == nil &&
+		(l.r.interrupted || errors.Is(err, context.Canceled))
 	var res Result
 	var step uint64
 	if !closing {
@@ -371,14 +429,15 @@ func (h *Host) update(run *hostRun, change func(*HostedRun)) {
 	old := run.info
 	change(&run.info)
 	if run.info != old {
-		h.tell(run.info.RunID)
+		h.tell(run)
 	}
 }
 
 // tell notes a change for every watch. h.mu must be held.
-func (h *Host) tell(runID string) {
+func (h *Host) tell(run *hostRun) {
+	h.changes++
+	run.changed = h.changes
 	for w := range h.watches {
-		w.changed[runID] = true
 		select {
 		case w.signal <- struct{}{}:
 		default:
@@ -408,6 +467,16 @@ func (h *Host) lookup(runID string) (*hostRun, error) {
 	return run, nil
 }
 
+// preparing is ctx, which Close cancels too. The caller calls stop.
+func (h *Host) preparing(ctx context.Context) (_ context.Context, stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	unhook := context.AfterFunc(h.ctx, cancel)
+	return ctx, func() {
+		unhook()
+		cancel()
+	}
+}
+
 // Start begins a run of a workflow of the catalog. It returns no ID if the run
 // was refused. With an ID and an error, the run began and failed.
 func (h *Host) Start(ctx context.Context, workflow string, input json.RawMessage) (string, error) {
@@ -421,8 +490,13 @@ func (h *Host) Start(ctx context.Context, workflow string, input json.RawMessage
 	}
 	o := h.options()
 	o.Workflow, o.Input = workflow, slices.Clone(input)
+	ctx, stop := h.preparing(ctx)
+	defer stop()
 	r, cleanup, err := prepare(ctx, o, h.o.Catalog.Bundles[i], repo.Options{})
 	defer cleanup() // There is no checkout to keep.
+	if h.ctx.Err() != nil {
+		return "", ErrHostClosed // Nothing begins once Close has.
+	}
 	if err != nil {
 		return "", err
 	}
@@ -452,7 +526,7 @@ func (h *Host) Start(ctx context.Context, workflow string, input json.RawMessage
 	}
 	l := h.newLive(run, r, s.instance)
 	h.add(run)
-	h.launch(l, s, nil)
+	h.launch(l, s)
 	return id, nil
 }
 
@@ -461,7 +535,7 @@ func (h *Host) add(run *hostRun) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.runs[run.info.RunID] = run
-	h.tell(run.info.RunID)
+	h.tell(run)
 }
 
 // Runs returns every hosted run of the journal, oldest first. It returns none
@@ -505,17 +579,28 @@ func (h *Host) Inspect(runID string) (RunDetail, error) {
 	if err != nil {
 		return none, err
 	}
-	h.mu.Lock()
-	d := RunDetail{HostedRun: run.info, Outputs: map[string]json.RawMessage{}}
-	h.mu.Unlock()
 	first, err := readFirst(h.journal, runID)
 	if err != nil {
 		return none, err
 	}
 	values := &runner{content: h.content, inputStored: first.InputStored}
-	saved, _, err := h.peek(runID)
+	info, saved, err := h.snapshot(run, runID)
 	if err != nil {
 		return none, fmt.Errorf("run %s: %w", runID, err)
+	}
+	d := RunDetail{HostedRun: info}
+	// All that changes as a run goes on is taken from the one saved state, which
+	// may be ahead of the summary.
+	d.State, d.Step = stateName(string(saved.State)), saved.Data.Step
+	_, req, waiting, err := waitingAction(saved.Actions)
+	if err != nil {
+		return none, fmt.Errorf("run %s: %w", runID, err)
+	}
+	if d.Status == statusRunning || d.Status == statusWaiting {
+		d.Status = statusRunning
+		if waiting {
+			d.Status = statusWaiting
+		}
 	}
 	d.Input, d.Outputs, err = values.values(flow.Request{Input: first.Input, Outputs: maps.Clone(saved.Data.Outputs)})
 	if err != nil {
@@ -527,14 +612,6 @@ func (h *Host) Inspect(runID string) (RunDetail, error) {
 	if d.Status != statusWaiting {
 		return d, nil
 	}
-	_, req, found, err := waitingAction(saved.Actions)
-	if err != nil {
-		return none, fmt.Errorf("run %s: %w", runID, err)
-	}
-	if !found {
-		d.Status = statusRunning // It moved on meanwhile.
-		return d, nil
-	}
 	input, outputs, err := values.values(req)
 	if err != nil {
 		return none, fmt.Errorf("run %s: %w", runID, err)
@@ -542,6 +619,23 @@ func (h *Host) Inspect(runID string) (RunDetail, error) {
 	d.Approval = &Approval{Name: req.Name, State: req.State, Step: req.Step,
 		Outcomes: slices.Clone(req.Outcomes), Input: input, Outputs: outputs}
 	return d, nil
+}
+
+// snapshot returns the summary and saved state of a run, read while the summary
+// did not change.
+func (h *Host) snapshot(run *hostRun, runID string) (HostedRun, durable.Saved[flow.Data], error) {
+	for {
+		h.mu.Lock()
+		info, changed := run.info, run.changed
+		h.mu.Unlock()
+		saved, _, err := h.peek(runID)
+		h.mu.Lock()
+		same := run.changed == changed
+		h.mu.Unlock()
+		if same || err != nil {
+			return info, saved, err
+		}
+	}
 }
 
 // waitingAction is the approval that waits, if one does. A hosted run has no
@@ -579,35 +673,48 @@ func (h *Host) Decide(ctx context.Context, runID string, step uint64, d Decision
 		return fmt.Errorf("the reason cannot be recorded: %v", err)
 	}
 
-	// The step record tells what was decided, however long ago.
-	switch last, err := h.journal.Latest("step", stepID(runID, step)); {
-	case errors.Is(err, journal.ErrNotFound):
-	case err != nil:
-		return fmt.Errorf("journal: %w", err)
-	default:
-		var rec stepRecord
-		if err := json.Unmarshal(last.Payload, &rec); err != nil {
-			return fmt.Errorf("journal: %w", err)
-		}
-		if rec.Kind == kindApproval && rec.Status == stepSucceeded {
-			if rec.Outcome == d.Outcome && rec.Reason != nil && *rec.Reason == d.Reason {
-				return nil
-			}
-			return fmt.Errorf("%w: run %s, step %d", ErrDecided, runID, step)
-		}
-	}
-
-	notWaiting := fmt.Errorf("%w: run %s, step %d", ErrNotWaiting, runID, step)
+	// The approval that waits at the step, if one does.
 	l := run.live
-	if l == nil || l.failed {
-		return notWaiting
+	var action durable.PendingAction
+	var req flow.Request
+	waiting := false
+	if l != nil && l.failure == nil {
+		if action, req, waiting, err = waitingAction(l.inst.Status().Actions); err != nil {
+			return err
+		}
+		waiting = waiting && req.Step == step
 	}
-	action, req, found, err := waitingAction(l.inst.Status().Actions)
-	if err != nil {
+	// fail ends the run with the error of its decision.
+	fail := func(err error) error {
+		err = fmt.Errorf("step %d (%s): %w", req.Step, req.State, err)
+		l.failure = err
+		l.fail(err)
 		return err
 	}
-	if !found || req.Step != step {
-		return notWaiting
+
+	// The step record tells what was decided, however long ago.
+	var rec stepRecord
+	last, err := h.steps.Latest("step", stepID(runID, step))
+	if err == nil {
+		err = json.Unmarshal(last.Payload, &rec)
+	}
+	switch {
+	case errors.Is(err, journal.ErrNotFound):
+	case err != nil:
+		err = fmt.Errorf("journal: %w", err)
+		if waiting && slices.Contains(req.Outcomes, d.Outcome) {
+			return fail(err)
+		}
+		return err
+	case rec.Kind == kindApproval && rec.Status == stepSucceeded:
+		if rec.Outcome == d.Outcome && rec.Reason != nil && *rec.Reason == d.Reason {
+			return nil
+		}
+		return fmt.Errorf("%w: run %s, step %d", ErrDecided, runID, step)
+	}
+
+	if !waiting {
+		return fmt.Errorf("%w: run %s, step %d", ErrNotWaiting, runID, step)
 	}
 	if !slices.Contains(req.Outcomes, d.Outcome) {
 		return fmt.Errorf("%w: %q is not one of %q", ErrBadOutcome, d.Outcome, req.Outcomes)
@@ -624,10 +731,7 @@ func (h *Host) Decide(ctx context.Context, runID string, step uint64, d Decision
 		}
 	}
 	if err != nil {
-		err = fmt.Errorf("step %d (%s): %w", req.Step, req.State, err)
-		l.failed = true
-		l.fail(err)
-		return err
+		return fail(err)
 	}
 	h.refresh(l)
 	return nil
@@ -665,7 +769,15 @@ func (h *Host) resume(ctx context.Context, run *hostRun, runID string) error {
 	if err != nil {
 		return err
 	}
+	ctx, stop := h.preparing(ctx)
+	defer stop()
 	p, err := h.open(ctx, runID, first)
+	if h.ctx.Err() != nil {
+		if err == nil {
+			_ = p.inst.Close()
+		}
+		return ErrHostClosed // Nothing begins once Close has.
+	}
 	if errors.Is(err, durable.ErrLocked) {
 		return errUnderWay(runID)
 	}
@@ -703,15 +815,18 @@ type Watch struct {
 	done   chan struct{} // Closed by Close.
 	once   sync.Once
 
-	changed map[string]bool // Guarded by h.mu.
+	// seen is the number of the last change told, so that a watch that is not
+	// read holds nothing more, however many runs change. Guarded by h.mu.
+	seen uint64
 }
 
 // Watch returns a Watch of the changes from now on. Close it when it is no longer
 // read.
 func (h *Host) Watch() *Watch {
-	w := &Watch{h: h, signal: make(chan struct{}, 1), done: make(chan struct{}), changed: map[string]bool{}}
+	w := &Watch{h: h, signal: make(chan struct{}, 1), done: make(chan struct{})}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	w.seen = h.changes
 	h.watches[w] = struct{}{}
 	return w
 }
@@ -722,8 +837,13 @@ func (w *Watch) Next(ctx context.Context) ([]string, error) {
 		w.h.mu.Lock()
 		closed := w.h.closed
 		var ids []string
-		if !closed {
-			ids = slices.Sorted(maps.Keys(w.changed))
+		if !closed && w.seen != w.h.changes {
+			for id, run := range w.h.runs {
+				if run.changed > w.seen {
+					ids = append(ids, id)
+				}
+			}
+			slices.Sort(ids)
 		}
 		select {
 		case <-w.done:
@@ -734,8 +854,8 @@ func (w *Watch) Next(ctx context.Context) ([]string, error) {
 			return nil, errWatchClosed
 		default:
 		}
-		if len(ids) > 0 {
-			clear(w.changed)
+		if !closed {
+			w.seen = w.h.changes
 		}
 		w.h.mu.Unlock()
 		switch {

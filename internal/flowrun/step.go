@@ -303,6 +303,7 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 		rec.Status, rec.Error = statusFailed, err.Error()
 		if broken == nil && (ctx.Err() != nil || errors.Is(err, ErrNotAnswered)) {
 			rec.Status = statusCanceled
+			r.interrupted = true
 		}
 		rec.Outcome, rec.Reason, rec.Output = "", nil, nil
 	}

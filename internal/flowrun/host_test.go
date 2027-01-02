@@ -368,8 +368,28 @@ func TestHostKilledBeforeTheInstanceExists(t *testing.T) {
 	}
 }
 
+// publishStates has an agent's step after the approval.
+const publishStates = `{
+ "drafting": {"do": {"agent": "writer"}, "on": {"ready": "reviewing"}, "max_visits": 3, "exhausted": "gave-up"},
+ "reviewing": {"do": {"agent": "reviewer"}, "on": {"passed": "approval", "rejected": "drafting"}},
+ "approval": {"do": {"approval": "publish"}, "on": {"changes": "drafting", "granted": "publishing"}},
+ "publishing": {"do": {"agent": "writer"}, "on": {"ready": "done"}},
+ "done": {"end": true},
+ "gave-up": {"end": true}
+}`
+
 func TestHostDecide(t *testing.T) {
-	_, o := hosting(t, load(t, spec{}), nil)
+	var hold atomic.Bool
+	release := make(chan struct{})
+	_, o := hosting(t, load(t, spec{states: publishStates}), func(s sent, r *http.Request) string {
+		if hold.Load() {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		return byAgent(s)
+	})
 	h := openHost(t, o)
 	ctx := context.Background()
 	id := start(t, h, "x")
@@ -410,10 +430,16 @@ func TestHostDecide(t *testing.T) {
 			}
 		}
 	}
+	// The run cannot finish before it is released.
+	hold.Store(true)
 	if err := h.Decide(ctx, id, 3, granted("ok")); err != nil {
 		t.Fatal(err)
 	}
 	check()
+	if r := summary(t, h, id); r.Status != statusRunning {
+		t.Errorf("run = %+v", r)
+	}
+	close(release)
 	until(t, h, id, statusFinished)
 	check()
 	closeHost(t, h)
@@ -627,6 +653,161 @@ func TestHostSecondOnTheSameJournal(t *testing.T) {
 		t.Error("something was written")
 	}
 	grant(t, h, id)
+}
+
+// A run that cannot be prepared is still another host's.
+func TestHostSecondWithoutTheWorkflow(t *testing.T) {
+	c := load(t, spec{})
+	other := c.Bundles[0]
+	other.Workflow.ID = "v"
+	_, o := hosting(t, c, nil)
+	h := openHost(t, o)
+	id := start(t, h, "x")
+	until(t, h, id, statusWaiting)
+	before := files(t, o.Journal)
+	without := o
+	without.Catalog.Bundles = []catalog.Bundle{other}
+	if second, err := OpenHost(context.Background(), without); !errors.Is(err, durable.ErrLocked) {
+		t.Fatalf("OpenHost = %v, %v", second, err)
+	}
+	if !reflect.DeepEqual(files(t, o.Journal), before) {
+		t.Error("something was written")
+	}
+	grant(t, h, id)
+}
+
+// The owner of a run may fail it between the reading of its record and the
+// taking of its instance.
+func TestHostRunThatFailedBeforeItWasTaken(t *testing.T) {
+	m, o := hosting(t, load(t, spec{}), nil)
+	h := openHost(t, o)
+	id := start(t, h, "x")
+	until(t, h, id, statusWaiting)
+	closeHost(t, h)
+
+	calls := m.calls()
+	o.onRuntime = func(r *model.Runtime) {
+		m.hook(r)
+		j, err := journal.Open(o.Journal)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		latest, revision, err := latestRun(j, id)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		latest.Status, latest.Error = statusFailed, "failed meanwhile"
+		if err := (&runner{journal: &watched{Journal: j}}).append("run", id, revision+1, latest.StartedAt, latest); err != nil {
+			t.Error(err)
+		}
+	}
+	h = openHost(t, o)
+	if r := summary(t, h, id); r.Status != statusFailed || r.Error != "failed meanwhile" {
+		t.Errorf("run = %+v", r)
+	}
+	closeHost(t, h)
+	if n := revisions(t, o.Journal, "run", id); n != 2 || m.calls() != calls {
+		t.Errorf("%d revisions, %d calls", n, m.calls()-calls)
+	}
+}
+
+// A run that failed before Close has its final record.
+func TestHostClosedAfterAFailedDecision(t *testing.T) {
+	_, o := hosting(t, load(t, spec{}), nil)
+	fail := new(atomic.Bool)
+	o.wrapJournal = func(j journal.Journal) journal.Journal { return flaky{j, fail} }
+	h := openHost(t, o)
+	id := start(t, h, "x")
+	until(t, h, id, statusWaiting)
+	fail.Store(true)
+	if err := h.Decide(context.Background(), id, 3, granted("ok")); err == nil {
+		t.Fatal("no error")
+	}
+	closeHost(t, h)
+	if n := revisions(t, o.Journal, "run", id); n != 2 {
+		t.Fatalf("run has %d revisions", n)
+	}
+	if p := payload(t, o.Journal, "run", id, 2); p["status"] != "failed" {
+		t.Errorf("run = %v", p)
+	}
+}
+
+// A recorded decision that cannot be recovered has failed the run by the time
+// OpenHost returns.
+func TestHostDecisionThatCannotBeRecovered(t *testing.T) {
+	_, o := hosting(t, load(t, spec{}), nil)
+	dir := filepath.Join(t.TempDir(), "copy")
+	o.wrapJournal = func(j journal.Journal) journal.Journal {
+		return copying{Journal: j, do: func() { copyDir(t, o.Journal, dir) }, when: func(r journal.Record) bool {
+			return r.Kind == "step" && strings.HasSuffix(r.ID, "/step-3")
+		}}
+	}
+	h := openHost(t, o)
+	id := start(t, h, "x")
+	until(t, h, id, statusWaiting)
+	grant(t, h, id)
+	closeHost(t, h)
+
+	fail := new(atomic.Bool)
+	fail.Store(true)
+	o.Journal = dir
+	o.wrapJournal = func(j journal.Journal) journal.Journal { return unreadable{j, fail} }
+	h = openHost(t, o)
+	if r := summary(t, h, id); r.Status != statusFailed || !strings.Contains(r.Error, "bad sector") {
+		t.Errorf("run = %+v", r)
+	}
+}
+
+// unreadable fails to read the record of step 3, once, when fail is set.
+type unreadable struct {
+	journal.Journal
+	fail *atomic.Bool
+}
+
+func (u unreadable) Latest(kind, id string) (journal.Record, error) {
+	if kind == "step" && strings.HasSuffix(id, "/step-3") && u.fail.CompareAndSwap(true, false) {
+		return journal.Record{}, errors.New("bad sector")
+	}
+	return u.Journal.Latest(kind, id)
+}
+
+func TestHostJournalThatCannotBeReadAtADecision(t *testing.T) {
+	_, o := hosting(t, load(t, spec{}), nil)
+	fail := new(atomic.Bool)
+	o.wrapJournal = func(j journal.Journal) journal.Journal { return unreadable{j, fail} }
+	h := openHost(t, o)
+	id := start(t, h, "x")
+	until(t, h, id, statusWaiting)
+	fail.Store(true)
+	failsAtTheDecision(t, h, id, func() { fail.Store(false) },
+		func(err error) bool { return strings.Contains(err.Error(), "bad sector") })
+}
+
+func TestHostClosedWhilePreparing(t *testing.T) {
+	m, o := hosting(t, load(t, spec{}), nil)
+	var h *Host
+	var closing atomic.Bool
+	closed := make(chan error, 1)
+	o.onRuntime = func(r *model.Runtime) {
+		m.hook(r)
+		if closing.Load() {
+			go func() { closed <- h.Close() }()
+			<-h.ctx.Done()
+		}
+	}
+	h = openHost(t, o)
+	closing.Store(true)
+	if id, err := h.Start(context.Background(), "w", nil); id != "" || !errors.Is(err, ErrHostClosed) {
+		t.Errorf("Start = %q, %v", id, err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if got := records(t, o.Journal, "run"); len(got) != 0 {
+		t.Errorf("runs = %v", got)
+	}
 }
 
 func TestHostWatch(t *testing.T) {

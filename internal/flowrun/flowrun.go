@@ -201,6 +201,9 @@ type runner struct {
 	slots   chan struct{}
 	stepped func()
 	idle    func(context.Context) error
+
+	// interrupted says that a step was recorded as canceled.
+	interrupted bool
 }
 
 // session is one call of Run or Resume, once its running record is written.
