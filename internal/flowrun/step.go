@@ -74,6 +74,9 @@ type runRecord struct {
 	// Of revision 1 only: what a resumed run needs besides the fields above.
 	Bundle *savedBundle    `json:"bundle,omitempty"`
 	Input  json.RawMessage `json:"input,omitempty"`
+	// InputStored says that Input is a reference. A run saved before content
+	// was stored has its input inline, and it may look like one.
+	InputStored bool `json:"input_stored,omitempty"`
 }
 
 // savedBundle is a catalog.Bundle as a run record keeps it.
@@ -300,12 +303,18 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 // values are the input and outputs of a request, with what is stored read. They
 // are for an agent or the operator only: no record or state holds them.
 func (r *runner) values(req flow.Request) (json.RawMessage, map[string]json.RawMessage, error) {
-	input, err := r.content.Get(req.Input)
-	if err != nil {
-		return nil, nil, fmt.Errorf("the input: %w", err)
+	input := req.Input
+	if r.inputStored {
+		var err error
+		if input, err = r.content.Get(input); err != nil {
+			return nil, nil, fmt.Errorf("the input: %w", err)
+		}
 	}
+	// An output is always an object of an agent's or approval's own members, so
+	// an inline one of an older run cannot look like a reference.
 	outputs := maps.Clone(req.Outputs)
 	for _, state := range slices.Sorted(maps.Keys(outputs)) {
+		var err error
 		if outputs[state], err = r.content.Get(outputs[state]); err != nil {
 			return nil, nil, fmt.Errorf("the output of state %q: %w", state, err)
 		}

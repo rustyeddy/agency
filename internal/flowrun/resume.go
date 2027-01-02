@@ -195,7 +195,7 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	r.o.Input = first.Input
+	r.o.Input, r.inputStored = first.Input, first.InputStored
 
 	// Only the instance's lock makes resuming safe, so nothing is written
 	// before it is held.
@@ -224,7 +224,7 @@ func Resume(ctx context.Context, runID string, o Options) (Result, error) {
 
 	sw := workflow.StartStopwatch(nil)
 	rec := first
-	rec.Bundle, rec.Input, rec.Status = nil, nil, statusRunning
+	rec.Bundle, rec.Input, rec.InputStored, rec.Status = nil, nil, false, statusRunning
 	// In an end state there is nothing to carry out, so the session has only its
 	// final record.
 	next := revision + 1

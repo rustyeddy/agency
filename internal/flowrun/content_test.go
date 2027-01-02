@@ -4,8 +4,11 @@ package flowrun
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -280,17 +283,16 @@ func TestOutputMissingForTheResult(t *testing.T) {
 	}
 }
 
-// A run saved before large values were stored has them in its records and state.
-func TestResumeOfInlineValues(t *testing.T) {
-	m := largeModels(t)
-	o := largeOptions(t, m)
+// savedInline makes a run as a version before content was stored did: the first
+// record, and an instance that has accepted the input. It returns its ID.
+func savedInline(t *testing.T, o Options) string {
+	t.Helper()
 	input := o.Input
 	r, cleanup, err := prepare(context.Background(), o, o.Catalog.Bundles[0], repo.Options{})
 	defer cleanup()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The run's first record, and an instance that has accepted the input.
 	const id = "OLDRUN"
 	rec := r.runRecord(id, workflow.StartStopwatch(nil))
 	rec.Bundle, rec.Input = saveBundle(r.bundle), input
@@ -307,6 +309,57 @@ func TestResumeOfInlineValues(t *testing.T) {
 	if err := inst.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return id
+}
+
+// An input saved inline is used as given, even if it looks like a reference.
+func TestResumeOfInlineInputLikeAReference(t *testing.T) {
+	const other = `"ANOTHER-RUNS-CONTENT"`
+	sum := sha256.Sum256([]byte(other))
+	digest := hex.EncodeToString(sum[:])
+	for name, input := range map[string]string{
+		"not a valid one": `{"$content":1}`,
+		"of a file":       fmt.Sprintf(`{"$content":{"sha256":%q,"size":%d}}`, digest, len(other)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := happy(t)
+			o := options(t, load(t, spec{}), m)
+			o.Input = json.RawMessage(input)
+			dir := filepath.Join(o.Journal, contentDir)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, digest+".json"), []byte(other), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			id := savedInline(t, o)
+
+			resumed := again(o, o.Journal)
+			resumed.Approve = func(_ context.Context, a Approval) (Decision, error) {
+				if string(a.Input) != input {
+					t.Errorf("approval input = %s", a.Input)
+				}
+				return Decision{Outcome: "granted"}, nil
+			}
+			res, err := Resume(context.Background(), id, resumed)
+			finished(t, res, err)
+			if strings.Contains(m.sent[0].prompt, "ANOTHER-RUNS-CONTENT") || !strings.Contains(m.sent[0].prompt, "$content") {
+				t.Errorf("prompt = %s", m.sent[0].prompt)
+			}
+			for revision := 1; revision <= 3; revision++ {
+				if got := payload(t, o.Journal, "run", id, revision)["objective"]; got != input {
+					t.Errorf("revision %d: objective = %v", revision, got)
+				}
+			}
+		})
+	}
+}
+
+// A run saved before large values were stored has them in its records and state.
+func TestResumeOfInlineValues(t *testing.T) {
+	m := largeModels(t)
+	o := largeOptions(t, m)
+	id := savedInline(t, o)
 
 	resumed := again(o, o.Journal)
 	asked := 0

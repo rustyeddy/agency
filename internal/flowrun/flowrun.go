@@ -112,11 +112,13 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if r.o.Input, err = r.content.Put(r.o.Input); err != nil {
 		return Result{}, fmt.Errorf("the input: %w", err)
 	}
+	// Put returns nothing that looks like a reference but its own.
+	r.inputStored = content.IsReference(r.o.Input)
 	sw := workflow.StartStopwatch(nil)
 	id := rand.Text()
 	rec := r.runRecord(id, sw)
 	first := rec
-	first.Bundle, first.Input = saveBundle(r.bundle), r.o.Input
+	first.Bundle, first.Input, first.InputStored = saveBundle(r.bundle), r.o.Input, r.inputStored
 	if err := r.append("run", id, 1, sw.Started, first); err != nil {
 		return Result{}, err // The run did not begin.
 	}
@@ -151,7 +153,9 @@ type runner struct {
 	tools   map[string]workflow.ToolFunc
 	journal *watched
 	content content.Store
-	session *repo.Session // Nil without a repository.
+	// inputStored says that the run's input is a reference.
+	inputStored bool
+	session     *repo.Session // Nil without a repository.
 	// cause is the error of an adapter, which the durable runner wraps in its
 	// own texts.
 	cause error
@@ -411,8 +415,12 @@ func (r *runner) read(res *Result, s durable.Status[flow.Data]) error {
 }
 
 func (r *runner) runRecord(id string, sw workflow.Stopwatch) runRecord {
+	text := ""
+	if !r.inputStored {
+		text = objective(r.o.Input)
+	}
 	rec := runRecord{
-		Run: workflow.Run{ID: id, Workflow: r.o.Workflow, Objective: objective(r.o.Input), Mode: "catalog",
+		Run: workflow.Run{ID: id, Workflow: r.o.Workflow, Objective: text, Mode: "catalog",
 			Status: statusRunning, StartedAt: sw.Started, Results: []workflow.Result{}},
 		Version: r.bundle.Workflow.Version,
 	}
@@ -423,9 +431,9 @@ func (r *runner) runRecord(id string, sw workflow.Stopwatch) runRecord {
 }
 
 // objective is the input as text: a JSON string's own, else compact JSON. It is
-// empty without an input, and for one that is stored.
+// empty without an input.
 func objective(input json.RawMessage) string {
-	if len(input) == 0 || content.IsReference(input) {
+	if len(input) == 0 {
 		return ""
 	}
 	var s *string // Stays nil for null, which is not a string.

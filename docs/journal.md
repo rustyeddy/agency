@@ -78,8 +78,10 @@ revision, and old revisions are never rewritten.
   instance per run, named by the run ID.
 
   The `input` of a `run` record and the `output` of a `step` record can be a
-  [reference](#content) instead of the value. `objective` is then empty for the
-  input: it is the input as text only if the input is in the record.
+  [reference](#content) instead of the value. Revision 1 has `input_stored`,
+  `true`, if its `input` is one; without it the `input` is the value, whatever it
+  looks like. `objective` is empty for a stored input: it is the input as text
+  only if the input is in the record.
 - `repo_check`, ID `<run id>/repo-check`: written by `agency run --repo` after
   the run: the repository (`host/owner/repo`), base branch and commit, pinned
   and current head, `stale`, the review `verdict`, why it is incomplete, and the
