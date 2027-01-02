@@ -152,6 +152,9 @@ type PendingAction struct {
 	// Claim is the claim of the action, without its token, or nil.
 	Claim *Claim
 
+	// Attempts counts the claims made, also those that are no more.
+	Attempts int
+
 	// Lost reports that the last claim expired and no attempt is left. Waiting
 	// is then false.
 	Lost bool
@@ -678,9 +681,14 @@ func (s *snapshot) applyTimer(actionType string, p engine.TimerExpiry) {
 }
 
 func (r *Runner[C]) scheduled(a storedAction) engine.ScheduledAction {
+	return scheduledAction(r.instance, a)
+}
+
+// scheduledAction is a copy of the action of an instance.
+func scheduledAction(instance string, a storedAction) engine.ScheduledAction {
 	return engine.ScheduledAction{
 		ID:      string(a.ID),
-		Target:  r.instance,
+		Target:  instance,
 		CauseID: string(a.CauseID),
 		Action:  engine.Action{Type: string(a.Type), Data: bytes.Clone(a.Data)},
 	}
@@ -841,10 +849,36 @@ func (r *Runner[C]) Status() Status[C] {
 	for _, a := range r.snap.Actions {
 		if a.Status != statusDone {
 			s.Actions = append(s.Actions, PendingAction{ScheduledAction: r.scheduled(a), Started: a.Status == statusStarted, Waiting: a.Status == statusWaiting,
-				Claim: publicClaim(a), Lost: a.Status == statusLost, Settlements: publicSettlements(a)})
+				Claim: publicClaim(a), Attempts: a.Attempts, Lost: a.Status == statusLost, Settlements: publicSettlements(a)})
 		}
 	}
 	return s
+}
+
+// FinishedAction is an action that is recorded as finished.
+type FinishedAction struct {
+	engine.ScheduledAction
+	Claim       *Claim       // The last one, without its token, or nil.
+	Settlements []Settlement // Oldest first.
+}
+
+// Finished returns the finished actions, in execution order.
+func (r *Runner[C]) Finished() []FinishedAction {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return finishedActions(r.instance, r.snap.Actions)
+}
+
+// finishedActions returns copies of the finished ones of actions.
+func finishedActions(instance string, actions []storedAction) []FinishedAction {
+	var out []FinishedAction
+	for _, a := range actions {
+		if a.Status == statusDone {
+			out = append(out, FinishedAction{ScheduledAction: scheduledAction(instance, a),
+				Claim: publicClaim(a), Settlements: publicSettlements(a)})
+		}
+	}
+	return out
 }
 
 // Close waits for a step in progress and releases ownership of the instance. It

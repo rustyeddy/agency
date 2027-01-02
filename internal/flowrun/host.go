@@ -52,19 +52,28 @@ var (
 	errWatchClosed = errors.New("the watch is closed")
 )
 
-// statusWaiting is of a hosted run whose approval waits. No record has it.
-const statusWaiting = "waiting"
+// The statuses of a hosted run that no record has.
+const (
+	statusWaiting = "waiting" // For an approval, or for a worker to claim a step.
+	statusLost    = "lost"    // The last claim of a worker step expired.
+
+	waitingForApproval = "approval"
+	waitingForWorker   = "worker"
+)
 
 // HostedRun is the summary of a run of a Host.
 type HostedRun struct {
 	RunID     string    `json:"run_id"`
 	Workflow  string    `json:"workflow"`
 	Version   string    `json:"workflow_version"`
-	Status    string    `json:"status"` // running, waiting, finished or failed.
+	Status    string    `json:"status"` // running, waiting, lost, finished or failed.
 	State     string    `json:"state"`  // Empty before the first.
 	Step      uint64    `json:"step"`   // Number of the state entered last.
 	StartedAt time.Time `json:"started_at"`
 	Error     string    `json:"error,omitempty"`
+
+	// WaitingFor is approval or worker while the status is waiting.
+	WaitingFor string `json:"waiting_for,omitempty"`
 }
 
 // RunDetail is a run with its content.
@@ -73,6 +82,7 @@ type RunDetail struct {
 	Input    json.RawMessage
 	Outputs  map[string]json.RawMessage // Latest, by state.
 	Approval *Approval                  // What is to be decided; nil unless waiting.
+	Work     *WorkDetail                // Set while the present step is a worker's.
 }
 
 // Host owns the hosted runs of a journal. Its methods are safe for concurrent
@@ -249,7 +259,7 @@ func (h *Host) recorded(run *hostRun) (string, error) {
 // written for it.
 func (h *Host) unopened(run *hostRun, err error) {
 	h.update(run, func(i *HostedRun) {
-		i.Status, i.Error = statusFailed, err.Error()
+		i.Status, i.Error, i.WaitingFor = statusFailed, err.Error(), ""
 		run.busy = false
 	})
 }
@@ -327,11 +337,15 @@ func (h *Host) newLive(run *hostRun, r *runner, inst *durable.Runner[flow.Data])
 		s := inst.Status()
 		// A decision may have been taken since the step.
 		if len(s.Events) == 0 && !r.ended(s.State) &&
-			!slices.ContainsFunc(s.Actions, func(a durable.PendingAction) bool { return a.Waiting }) {
+			!slices.ContainsFunc(s.Actions, func(a durable.PendingAction) bool { return a.Waiting || a.Lost }) {
 			return fmt.Errorf("internal error: nothing left to do in state %q, which is no end state", s.State)
 		}
 		inst.Wait(ctx)
 		return context.Cause(ctx)
+	}
+	r.hold = func() func() {
+		run.decide.Lock()
+		return run.decide.Unlock
 	}
 	return l
 }
@@ -341,7 +355,7 @@ func (h *Host) newLive(run *hostRun, r *runner, inst *durable.Runner[flow.Data])
 func (l *liveRun) recover(runID string) error {
 	a := adapter{r: l.r, runID: runID}
 	for _, action := range l.inst.Status().Actions {
-		if !action.Waiting {
+		if !action.Waiting || action.Action.Type != flow.ActionApproval {
 			continue
 		}
 		found, err := a.Reconcile(l.ctx, action.ScheduledAction)
@@ -374,11 +388,24 @@ func (h *Host) refresh(l *liveRun) {
 	s := l.inst.Status()
 	h.update(l.run, func(i *HostedRun) {
 		i.State, i.Step, i.Error = stateName(string(s.State)), s.Data.Step, ""
-		i.Status = statusRunning
-		if slices.ContainsFunc(s.Actions, func(a durable.PendingAction) bool { return a.Waiting }) {
-			i.Status = statusWaiting
-		}
+		i.Status, i.WaitingFor = statusOf(s.Actions)
 	})
+}
+
+// statusOf is the status of a run that is carried out, and what it waits for.
+func statusOf(actions []durable.PendingAction) (status, waitingFor string) {
+	for _, a := range actions {
+		switch {
+		case a.Lost:
+			return statusLost, ""
+		case !a.Waiting || a.Claim != nil:
+		case a.Action.Type == flow.ActionWorker:
+			return statusWaiting, waitingForWorker
+		default:
+			return statusWaiting, waitingForApproval
+		}
+	}
+	return statusRunning, ""
 }
 
 // carry is the goroutine of a run.
@@ -417,7 +444,7 @@ func (h *Host) end(l *liveRun, s session, err error) {
 		return
 	}
 	h.update(l.run, func(i *HostedRun) {
-		i.Status, i.Error, i.State, i.Step = res.Status, res.Error, res.FinalState, step
+		i.Status, i.Error, i.State, i.Step, i.WaitingFor = res.Status, res.Error, res.FinalState, step, ""
 		l.run.busy = false
 	})
 }
@@ -596,11 +623,12 @@ func (h *Host) Inspect(runID string) (RunDetail, error) {
 	if err != nil {
 		return none, fmt.Errorf("run %s: %w", runID, err)
 	}
-	if d.Status == statusRunning || d.Status == statusWaiting {
-		d.Status = statusRunning
-		if waiting {
-			d.Status = statusWaiting
-		}
+	switch d.Status {
+	case statusRunning, statusWaiting, statusLost:
+		d.Status, d.WaitingFor = statusOf(saved.Actions)
+	}
+	if d.Work, err = workDetail(saved.Actions); err != nil {
+		return none, fmt.Errorf("run %s: %w", runID, err)
 	}
 	d.Input, d.Outputs, err = values.values(flow.Request{Input: first.Input, Outputs: maps.Clone(saved.Data.Outputs)})
 	if err != nil {
@@ -609,7 +637,7 @@ func (h *Host) Inspect(runID string) (RunDetail, error) {
 	if d.Outputs == nil {
 		d.Outputs = map[string]json.RawMessage{}
 	}
-	if d.Status != statusWaiting {
+	if d.Status != statusWaiting || !waiting {
 		return d, nil
 	}
 	input, outputs, err := values.values(req)
@@ -638,11 +666,31 @@ func (h *Host) snapshot(run *hostRun, runID string) (HostedRun, durable.Saved[fl
 	}
 }
 
-// waitingAction is the approval that waits, if one does. A hosted run has no
-// other action that is finished from outside.
+// workDetail describes the unfinished worker step, or is nil.
+func workDetail(actions []durable.PendingAction) (*WorkDetail, error) {
+	i := slices.IndexFunc(actions, func(a durable.PendingAction) bool { return a.Action.Type == flow.ActionWorker })
+	if i < 0 {
+		return nil, nil
+	}
+	a := actions[i]
+	var req flow.Request
+	if err := json.Unmarshal(a.Action.Data, &req); err != nil {
+		return nil, fmt.Errorf("internal error: request of action %q: %w", a.ID, err)
+	}
+	d := &WorkDetail{Name: req.Name, State: req.State, Step: req.Step, Outcomes: req.Outcomes,
+		Attempts: a.Attempts, Lost: a.Lost, Settlements: a.Settlements}
+	if c := a.Claim; c != nil {
+		d.Worker, d.Expires = c.Worker, c.Expires
+	}
+	return d, nil
+}
+
+// waitingAction is the approval that waits, if one does.
 func waitingAction(actions []durable.PendingAction) (durable.PendingAction, flow.Request, bool, error) {
 	var req flow.Request
-	i := slices.IndexFunc(actions, func(a durable.PendingAction) bool { return a.Waiting })
+	i := slices.IndexFunc(actions, func(a durable.PendingAction) bool {
+		return a.Waiting && a.Action.Type == flow.ActionApproval
+	})
 	if i < 0 {
 		return durable.PendingAction{}, req, false, nil
 	}

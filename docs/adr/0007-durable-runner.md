@@ -60,7 +60,8 @@ action is for the host to decide.
 
 **Claims.** A worker may claim a waiting action for a limited time, five minutes
 if none is given and at most an hour, and renews or completes it with a secret
-token until the claim expires. A renewal sets the expiry to now plus the
+token until the claim expires. A claimed action may be of any external type, so
+the host must keep workers from claiming what is the operator's. A renewal sets the expiry to now plus the
 duration, so it may also shorten the claim. After a successful completion, its
 holder may repeat the same one with the same token, however late, without
 effect. While an action is claimed, `Complete` refuses it. An expired claim is

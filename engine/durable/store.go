@@ -193,6 +193,7 @@ type storedClaim struct {
 	Token   string    `json:"token"`
 	Worker  text      `json:"worker"`
 	Expires time.Time `json:"expires"`
+	Claimed time.Time `json:"claimed,omitzero"`
 }
 
 type storedTimer struct {

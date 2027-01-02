@@ -197,10 +197,12 @@ type runner struct {
 
 	// Of a hosted run only, else nil. slots limits the agent steps of all runs
 	// at once. stepped is called after every step of the durable runner. idle
-	// waits while there is nothing to do.
+	// waits while there is nothing to do. hold keeps reports of workers out until
+	// it is released.
 	slots   chan struct{}
 	stepped func()
 	idle    func(context.Context) error
+	hold    func() (release func())
 
 	// interrupted says that a step was recorded as canceled.
 	interrupted bool
@@ -254,7 +256,7 @@ func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Opt
 		if do == nil {
 			continue
 		}
-		if do.Worker != "" {
+		if do.Worker != "" && !o.hosted {
 			return nil, cleanup, fmt.Errorf("workflow %q cannot run yet: state %q needs worker %q", o.Workflow, name, do.Worker)
 		}
 		approval = approval || do.Approval != ""
@@ -363,10 +365,11 @@ func (r *runner) open(runID string) (*durable.Runner[flow.Data], error) {
 		Adapters: map[string]durable.Adapter{flow.ActionAgent: a, flow.ActionApproval: a},
 	}
 	// A hosted approval is finished from outside, so that one that waits holds
-	// nothing.
+	// nothing, and so is a worker step.
 	if r.o.hosted {
 		delete(cfg.Adapters, flow.ActionApproval)
-		cfg.External = []string{flow.ActionApproval}
+		cfg.External = []string{flow.ActionApproval, flow.ActionWorker}
+		cfg.Attempts = r.bundle.Workflow.Attempts
 	}
 	return durable.Open(cfg)
 }
@@ -423,7 +426,8 @@ func (r *runner) conclude(ctx context.Context, s session, err error) (Result, er
 // it is in an end state.
 func (r *runner) drive(ctx context.Context, runID string, inst *durable.Runner[flow.Data]) error {
 	status := inst.Status()
-	if status.Err != nil {
+	// Only a hosted run has actions that can be lost, and it goes on.
+	if status.Err != nil && !errors.Is(status.Err, durable.ErrLost) {
 		return status.Err
 	}
 	if r.ended(status.State) {
@@ -438,7 +442,13 @@ func (r *runner) drive(ctx context.Context, runID string, inst *durable.Runner[f
 		if r.ended(state) {
 			return nil
 		}
-		progressed, err := inst.Step(ctx)
+		var progressed bool
+		var err error
+		if r.hold != nil {
+			progressed, err = r.workStep(ctx, runID, inst)
+		} else {
+			progressed, err = inst.Step(ctx)
+		}
 		switch {
 		case r.cause != nil:
 			return r.cause

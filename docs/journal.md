@@ -73,6 +73,20 @@ revision, and old revisions are never rewritten.
   agent, `status` (`succeeded`, `failed` or `canceled`), `outcome`, `reason`,
   `output` (a JSON object), `error`, the times and `elapsed_ns`.
 
+  A [hosted run](architecture.md), whose `mode` is `hosted`, also has steps of
+  `kind` `worker`. Such a record is written only when the step succeeded, from
+  what the saved state holds, before the workflow moves on. Its `name` is the
+  worker the workflow names, its `status` is `succeeded`, and `outcome`,
+  `reason` and `output` are as for an agent; `output` has the member `output`
+  only if one was given, which may be any JSON value. `started_at` is when the
+  last claim was made, `finished_at` is when the result was accepted, and there
+  is no `elapsed_ns`. Only this kind has `worker` (who claimed it last),
+  `attempt` (the number of that claim) and, if the step was lost,
+  `settlements`: the operator's decisions, oldest first, each with `by`,
+  `reason`, `time` and `offered` (whether it was offered again rather than
+  finished). A claim that expires and a step that is offered again write no
+  record of their own.
+
   The state of these runs is not in these records. It is in the `catalog-runs`
   directory below the journal directory, a store of the durable runner with one
   instance per run, named by the run ID.
