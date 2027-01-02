@@ -1,6 +1,7 @@
 package main
 
-// Commands over the workflow catalog. All but `run` (catalog_run.go) only read.
+// Commands over the workflow catalog and its runs. All but `run` and `resume`
+// (catalog_run.go) only read.
 // Bundle text comes from workflow authors, so the readable output escapes every
 // value of a bundle or of the operator's file.
 
@@ -47,8 +48,8 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "catalog",
 		Short: "List, show and run the workflow catalog",
 		Long: "List, show and run the workflow catalog.\n\n" +
-			"The list and show commands only read. run does not: it calls the configured models,\n" +
-			"which can cost money.",
+			"The list, show and runs commands only read. run and resume do not: they call the\n" +
+			"configured models, which can cost money.",
 	}
 	cmd.PersistentFlags().StringVar(&file, "catalog", "", "the operator's catalog file (default ~/.config/agency/catalog/agency.json)")
 	cmd.PersistentFlags().BoolVar(&asJSON, "json", false, "print JSON")
@@ -211,7 +212,9 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 			return output(found, func(b *strings.Builder) error { writeSkills(b, found); return nil })
 		})
 
-	cmd.AddCommand(newCatalogRunCommand(stdout, stderr, load, &asJSON))
+	cmd.AddCommand(newCatalogRunCommand(stdout, stderr, load, &asJSON),
+		newCatalogResumeCommand(stdout, stderr, load, &asJSON),
+		newCatalogRunsCommand(output))
 	return cmd
 }
 

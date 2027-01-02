@@ -30,7 +30,7 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 | `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `catalog` lists and shows the workflow catalog, and `catalog run` runs one of its workflows through `internal/flowrun`. `develop` does not use the engine or the service. `plan TARGET` uses `internal/planner` to write a plan and `internal/delivery` to post it. |
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
 | `internal/catalog` | Loads workflow bundles (state machine, agents, skills) and checks them against the operator's file. Runs nothing; `agency catalog` lists and shows it. See [catalog.md](catalog.md). |
-| `internal/flowrun` | Runs one workflow of the catalog, its agents and approvals, on the model runtime and `engine` machine, and journals every step. It asks and prints nothing; `agency catalog run` does. |
+| `internal/flowrun` | Runs one workflow of the catalog, its agents and approvals, on the model runtime and `engine/durable`, journals every step, and lists and resumes saved runs. It asks and prints nothing; `agency catalog run`, `runs` and `resume` do. |
 | `internal/service` | The application boundary for workflow use cases. `Open` builds the runtime, the tools, the journal and the engine from the configuration. It knows nothing about transports. |
 | `internal/transport` | HTTP handler over the service, and the HTTP server loop. Transports must not bypass the service. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
@@ -55,7 +55,7 @@ keeps its own limits and persistence:
 | | `internal/model` (`agency run`) | `internal/develop` (`agency develop`) |
 | --- | --- | --- |
 | Tally | One per run, in memory, under the runtime's lock; dropped by `FinishRun`. `RestoreRun` can rebuild it from the journal's records. | One per delivery, rebuilt on resume from the recorded calls. |
-| Persistence | A `model_call` journal record after each attempt, for reports and for `RestoreRun`. `agency run` has no resume and does not use it. A call cut off before its record was written is not counted. | The calls in the run's `delivery` record, the only persisted source: appended before a call is dispatched and again with its result. |
+| Persistence | A `model_call` journal record after each attempt, for reports and for `RestoreRun`. `agency catalog resume` uses `RestoreRun`; `agency run` has no resume and does not use it. A call cut off before its record was written is not counted. | The calls in the run's `delivery` record, the only persisted source: appended before a call is dispatched and again with its result. |
 | Admission | Call and token limits; a cap on known metered spend, which does not stop plan calls; a fallback's own cap per role. | A call limit; a dollar cap that refuses metered calls of unknown cost; a quote before each paid call, held to 110% of the cap. |
 
 Tool calls are counted apart from model calls, by `internal/model` alone.

@@ -1,7 +1,7 @@
 // Package flowrun runs one workflow of the catalog, its agents and approvals,
-// from start to end in this process, and journals every step. It asks and prints
-// nothing: the caller decides an approval and shows the progress. See
-// docs/catalog.md.
+// in this process, and journals every step. The state of a run is saved, so one
+// that did not finish can be resumed. It asks and prints nothing: the caller
+// decides an approval and shows the progress. See docs/catalog.md.
 package flowrun
 
 import (
@@ -13,10 +13,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 
 	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/engine/flow"
 	"github.com/rustyeddy/agency/internal/catalog"
 	"github.com/rustyeddy/agency/internal/journal"
@@ -29,9 +31,9 @@ import (
 // Options say what to run.
 type Options struct {
 	Catalog  catalog.Catalog
-	Workflow string
+	Workflow string          // Ignored by Resume.
 	Journal  string          // Directory; required.
-	Input    json.RawMessage // May be empty.
+	Input    json.RawMessage // May be empty. Ignored by Resume.
 	Checkout string          // Of the target repository; empty means none.
 	GitHub   string          // OWNER/NAME that Checkout must be a clone of.
 
@@ -65,6 +67,14 @@ const (
 	statusCanceled = "canceled"
 )
 
+const (
+	// storeDir holds the saved state of the runs, below the journal directory.
+	storeDir = "catalog-runs"
+	// stateVersion names the form of that state.
+	stateVersion = "catalog-run/1"
+	startEventID = "start"
+)
+
 // Result is what a run came to.
 type Result struct {
 	RunID      string                     `json:"run_id"`
@@ -81,15 +91,48 @@ type Result struct {
 var ErrNotAnswered = errors.New("the approval was not answered")
 
 // Run runs a workflow. It returns a Result with an empty RunID and the error if
-// the run was refused before it began. After that, it returns the result
-// together with the error of a failed or canceled run.
+// the run was refused before it began, or if another process resumed it before
+// its first step. Otherwise it returns the result together with the error of a
+// failed or canceled run.
 func Run(ctx context.Context, o Options) (Result, error) {
-	r, cleanup, err := prepare(ctx, o)
+	i := bundleIndex(o.Catalog, o.Workflow)
+	if i < 0 {
+		return Result{}, fmt.Errorf("no workflow %q in the catalog", o.Workflow)
+	}
+	r, cleanup, err := prepare(ctx, o, o.Catalog.Bundles[i], repo.Options{})
 	defer cleanup()
 	if err != nil {
 		return Result{}, err
 	}
-	return r.run(ctx)
+
+	sw := workflow.StartStopwatch(nil)
+	id := rand.Text()
+	rec := r.runRecord(id, sw)
+	first := rec
+	first.Bundle, first.Input = saveBundle(r.bundle), r.o.Input
+	if err := r.append("run", id, 1, sw.Started, first); err != nil {
+		return Result{}, err // The run did not begin.
+	}
+	defer r.runtime.FinishRun(id)
+	// The record makes the run one that can be resumed, so another process may
+	// have taken it up by now. Its records are then that process's to write.
+	inst, err := r.open(id)
+	if errors.Is(err, durable.ErrLocked) {
+		return Result{}, errUnderWay(id)
+	}
+	if err == nil {
+		defer func() { _ = inst.Close() }()
+		var revision int
+		if _, revision, err = latestRun(r.journal, id); err == nil && revision != 1 {
+			return Result{}, fmt.Errorf("run %s was resumed by another process", id)
+		}
+	}
+	var before int64 // No earlier session.
+	return r.carryOn(ctx, session{record: rec, watch: sw, revision: 2, before: &before, instance: inst, openErr: err})
+}
+
+func bundleIndex(c catalog.Catalog, id string) int {
+	return slices.IndexFunc(c.Bundles, func(b catalog.Bundle) bool { return b.Workflow.ID == id })
 }
 
 // runner is a run that nothing refused.
@@ -101,6 +144,19 @@ type runner struct {
 	tools   map[string]workflow.ToolFunc
 	journal *watched
 	session *repo.Session // Nil without a repository.
+	// cause is the error of an adapter, which the durable runner wraps in its
+	// own texts.
+	cause error
+}
+
+// session is one call of Run or Resume, once its running record is written.
+type session struct {
+	record   runRecord // The running record, without bundle and input.
+	watch    workflow.Stopwatch
+	revision int    // Of the session's final run record.
+	before   *int64 // Time of the earlier sessions; nil if unknown.
+	instance *durable.Runner[flow.Data]
+	openErr  error // Why there is no instance.
 }
 
 // watched is the run's journal. It remembers the first write that failed, which
@@ -128,14 +184,12 @@ func (w *watched) err() error {
 }
 
 // prepare does everything that can refuse a run, before anything is written to
-// the journal or a model is called. The caller calls cleanup, also on error.
-func prepare(ctx context.Context, o Options) (_ *runner, cleanup func(), err error) {
+// the journal or a model is called. pin says which commit of the checkout to
+// read; without one it is the default branch's. The caller calls cleanup, also
+// on error.
+func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Options) (_ *runner, cleanup func(), err error) {
 	cleanup = func() {}
-	i := slices.IndexFunc(o.Catalog.Bundles, func(b catalog.Bundle) bool { return b.Workflow.ID == o.Workflow })
-	if i < 0 {
-		return nil, cleanup, fmt.Errorf("no workflow %q in the catalog", o.Workflow)
-	}
-	r := &runner{o: o, bundle: o.Catalog.Bundles[i]}
+	r := &runner{o: o, bundle: bundle}
 	states := r.bundle.Workflow.States
 	approval := false
 	for _, name := range slices.Sorted(maps.Keys(states)) {
@@ -172,7 +226,8 @@ func prepare(ctx context.Context, o Options) (_ *runner, cleanup func(), err err
 		if err := local.OnlyOrigin(ctx, "github.com/"+o.GitHub); err != nil {
 			return nil, cleanup, err
 		}
-		if r.session, err = repo.Prepare(ctx, repo.Options{Path: o.Checkout}); err != nil {
+		pin.Path = o.Checkout
+		if r.session, err = repo.Prepare(ctx, pin); err != nil {
 			return nil, cleanup, err
 		}
 		if err := r.session.CheckJournal(o.Journal); err != nil {
@@ -233,19 +288,32 @@ func config(o catalog.Operator, b catalog.Bundle) workflow.Config {
 	return c
 }
 
-// run runs the workflow to an end state, an error or a cancellation.
-func (r *runner) run(ctx context.Context) (Result, error) {
-	sw := workflow.StartStopwatch(nil)
-	res := Result{RunID: rand.Text(), Workflow: r.o.Workflow, Version: r.bundle.Workflow.Version,
-		Status: statusRunning, Outputs: map[string]json.RawMessage{}}
-	rec := r.runRecord(res.RunID, sw)
-	if err := r.append("run", res.RunID, 1, sw.Started, rec); err != nil {
-		return Result{}, err // The run did not begin.
+// open takes ownership of the run's saved state, creating it if there is none.
+func (r *runner) open(runID string) (*durable.Runner[flow.Data], error) {
+	store, err := durable.OpenStore(filepath.Join(r.o.Journal, storeDir))
+	if err != nil {
+		return nil, err
 	}
-	defer r.runtime.FinishRun(res.RunID)
+	a := adapter{r: r, runID: runID}
+	return durable.Open(durable.Config[flow.Data]{
+		Store: store, Instance: runID, Version: stateVersion, Definition: r.def, Initial: flow.StateNew,
+		Adapters: map[string]durable.Adapter{flow.ActionAgent: a, flow.ActionApproval: a},
+	})
+}
+
+// carryOn takes the run to an end state, an error or a cancellation, and writes
+// the session's final record.
+func (r *runner) carryOn(ctx context.Context, s session) (Result, error) {
+	rec := s.record
+	res := Result{RunID: rec.ID, Workflow: rec.Workflow, Version: rec.Version,
+		Status: statusRunning, Outputs: map[string]json.RawMessage{}}
 	r.progress(RunStarted{RunID: res.RunID, Limits: r.runtime.Limits()})
 
-	err := r.drive(ctx, &res)
+	err := s.openErr
+	if err == nil {
+		err = r.drive(ctx, res.RunID, s.instance)
+		r.read(&res, s.instance.Status())
+	}
 	switch {
 	case err == nil:
 		res.Status = statusFinished
@@ -254,56 +322,66 @@ func (r *runner) run(ctx context.Context) (Result, error) {
 	default:
 		res.Status, res.Error = statusFailed, err.Error()
 	}
-	rec.FinishedAt, rec.ElapsedNS = sw.Stop()
+	var elapsed *int64
+	rec.FinishedAt, elapsed = s.watch.Stop()
+	if elapsed != nil && s.before != nil {
+		total := *s.before + *elapsed
+		rec.ElapsedNS = &total
+	}
 	rec.Status, rec.Error = res.Status, res.Error
 	rec.FinalState, rec.Steps = res.FinalState, &res.Steps
-	if jerr := r.append("run", res.RunID, 2, rec.FinishedAt, rec); jerr != nil {
+	if jerr := r.append("run", res.RunID, s.revision, rec.FinishedAt, rec); jerr != nil {
 		err = errors.Join(err, jerr)
 		res.Status, res.Error = statusFailed, err.Error()
 	}
 	return res, err
 }
 
-// drive gives the machine one event after another until it enters an end state.
-func (r *runner) drive(ctx context.Context, res *Result) error {
-	machine := r.def.New(flow.StateNew, flow.Data{})
-	event := engine.Event{Type: flow.EventStart, Data: r.o.Input}
-	for revision := uint64(0); ; revision++ {
-		d, err := machine.Decide(event, revision)
-		if err != nil {
-			return err
-		}
-		if !d.Handled {
-			return fmt.Errorf("internal error: state %q does not handle event %q", d.From, event.Type)
-		}
-		if err := machine.Commit(d); err != nil {
-			return err
-		}
-		res.FinalState = string(d.To)
-		maps.Copy(res.Outputs, d.Data.Outputs)
-		if r.bundle.Workflow.States[res.FinalState].End {
+// drive starts the run, unless it was, and does one thing after another until
+// it is in an end state.
+func (r *runner) drive(ctx context.Context, runID string, inst *durable.Runner[flow.Data]) error {
+	status := inst.Status()
+	if status.Err != nil {
+		return status.Err
+	}
+	if r.ended(status.State) {
+		return nil
+	}
+	// Ignored by an instance that has accepted it before.
+	if err := inst.Submit(ctx, engine.Event{ID: startEventID, Type: flow.EventStart, Target: runID, Data: r.o.Input}); err != nil {
+		return err
+	}
+	for {
+		state := inst.Status().State
+		if r.ended(state) {
 			return nil
 		}
-		if len(d.Actions) != 1 {
-			return fmt.Errorf("internal error: state %q requested %d actions", res.FinalState, len(d.Actions))
-		}
-		var req flow.Request
-		if err := json.Unmarshal(d.Actions[0].Data, &req); err != nil {
-			return fmt.Errorf("internal error: request of state %q: %w", res.FinalState, err)
-		}
-		if err := ctx.Err(); err != nil {
+		progressed, err := inst.Step(ctx)
+		switch {
+		case r.cause != nil:
+			return r.cause
+		case err != nil:
 			return err
+		case !progressed:
+			return fmt.Errorf("internal error: nothing left to do in state %q, which is no end state", state)
 		}
-		res.Steps++
-		outcome, output, err := r.step(ctx, res.RunID, d.Actions[0].Type, req)
-		if err != nil {
-			return fmt.Errorf("step %d (%s): %w", req.Step, req.State, err)
-		}
-		data, err := json.Marshal(flow.Report{Step: req.Step, Output: output})
-		if err != nil {
-			return err
-		}
-		event = engine.Event{Type: engine.EventType(outcome), Data: data}
+	}
+}
+
+func (r *runner) ended(state engine.State) bool { return r.bundle.Workflow.States[string(state)].End }
+
+// read fills the result from the run's saved state.
+func (r *runner) read(res *Result, s durable.Status[flow.Data]) {
+	if s.State != flow.StateNew {
+		res.FinalState = string(s.State)
+	}
+	maps.Copy(res.Outputs, s.Data.Outputs)
+	res.Steps = s.Data.Step
+	// Neither the entry to an end state nor an action that was not started is
+	// a step that began.
+	unstarted := slices.ContainsFunc(s.Actions, func(a durable.PendingAction) bool { return !a.Started })
+	if res.Steps > 0 && (r.ended(s.State) || unstarted) {
+		res.Steps--
 	}
 }
 

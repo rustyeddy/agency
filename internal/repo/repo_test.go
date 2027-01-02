@@ -281,6 +281,22 @@ func TestPrepareErrors(t *testing.T) {
 	}
 }
 
+func TestPrepareAtACommit(t *testing.T) {
+	f := newFixture(t, fixtureOpts{lang: "go"})
+	ctx := context.Background()
+	git(t, f.Dir, "update-ref", "refs/remotes/origin/main", f.Head) // The branch moved on.
+	s, err := Prepare(ctx, Options{Path: f.Dir, Base: "main", Commit: f.Base})
+	if err != nil || s.Base != f.Base || s.Branch != "main" || !strings.Contains(s.Objective, "pinned at commit "+f.Base) {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	for _, commit := range []string{strings.Repeat("0", 40), f.Base[:12], "HEAD"} {
+		_, err := Prepare(ctx, Options{Path: f.Dir, Base: "main", Commit: commit})
+		if err == nil || !strings.Contains(err.Error(), "missing from the checkout") || !strings.Contains(err.Error(), "never fetches") {
+			t.Errorf("%q: %v", commit, err)
+		}
+	}
+}
+
 func TestJournalMustBeOutsideTheRepository(t *testing.T) {
 	f := newFixture(t, fixtureOpts{lang: "go"})
 	s, err := Prepare(context.Background(), Options{Path: f.Dir, Issue: 1})

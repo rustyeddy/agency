@@ -33,6 +33,9 @@ type Options struct {
 	PR    int    // --pr: review this pull request. Zero for a plan.
 	Issue int    // --issue: plan this issue. Zero for a review.
 	Base  string // --base: branch to read settings from, instead of origin/HEAD.
+	// Commit, if set, is the full SHA to pin the base to, in place of the
+	// branch's tip. The checkout must have it.
+	Commit string
 	// Resolve asks GitHub (through gh) for the pull request's head and base
 	// branch. A dry run leaves it false and contacts nothing.
 	Resolve bool
@@ -94,7 +97,12 @@ func Prepare(ctx context.Context, o Options) (*Session, error) {
 			return nil, fmt.Errorf("pull request head %.12s is not in the checkout; run `git fetch origin pull/%d/head` first (this program never fetches)", s.Head, o.PR)
 		}
 	}
-	if s.Base, err = r.branchCommit(ctx, s.Branch); err != nil {
+	if o.Commit != "" {
+		if !r.hasCommit(ctx, o.Commit) {
+			return nil, fmt.Errorf("commit %q is missing from the checkout; fetch it (this program never fetches)", o.Commit)
+		}
+		s.Base = o.Commit
+	} else if s.Base, err = r.branchCommit(ctx, s.Branch); err != nil {
 		return nil, err
 	}
 	if s.Settings, s.FromFile, err = r.settingsAt(ctx, s.Base, s.Branch); err != nil {

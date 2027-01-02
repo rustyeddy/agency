@@ -51,14 +51,31 @@ revision, and old revisions are never rewritten.
   same kinds. Its `run` payload has `id`, `workflow`, `workflow_version`,
   `objective` (the input), `mode` `catalog`, `status` (`running`, then
   `finished`, `failed` or `canceled`), the times, `elapsed_ns`, an empty
-  `results` and `error`; revision 2 adds `final_state` and `steps` (agent and
-  approval steps begun). With `--repo` it has `repository`, `base_branch` and
-  `base_commit`. Its step ID is `<run id>/step-<n>`, one per step when it ends,
-  failed ones included, written before the workflow moves on. The payload has
-  `run_id`, `step`, `state`, `kind` (`agent` or `approval`), `name`, `role` and
-  `skills` for an agent, `status` (`succeeded`, `failed` or `canceled`),
-  `outcome`, `reason`, `output` (a JSON object), `error`, the times and
-  `elapsed_ns`.
+  `results` and `error`. With `--repo` it has `repository`, `base_branch` and
+  `base_commit`.
+
+  Revision 1 also has what [a resumed run](catalog.md#resuming-a-run) needs:
+  `bundle`, an object with the `description`, `workflow`, `agents` and `skills`
+  of the bundle, and `input`, the JSON input, absent if there is none. Later
+  revisions do not repeat them. Each session, the first run and every resume,
+  appends a `running` revision (the first session's is revision 1) and a final
+  one, which adds `final_state` and `steps` (agent and approval steps begun).
+  Each supersedes the one before. The exception is a resume of a run whose saved
+  state is already an end state: it takes no step and appends only the final
+  revision. A session whose process died has no final revision. `started_at` stays that of revision 1. The final `elapsed_ns` is the
+  sum over all sessions; it is absent if an earlier session has no final
+  revision, as its time is unknown.
+
+  Its step ID is `<run id>/step-<n>`, written when the step ends, failed ones
+  included, before the workflow moves on. A step that is carried out again
+  writes the next revision of the same ID. The payload has `run_id`, `step`,
+  `state`, `kind` (`agent` or `approval`), `name`, `role` and `skills` for an
+  agent, `status` (`succeeded`, `failed` or `canceled`), `outcome`, `reason`,
+  `output` (a JSON object), `error`, the times and `elapsed_ns`.
+
+  The state of these runs is not in these records. It is in the `catalog-runs`
+  directory below the journal directory, a store of the durable runner with one
+  instance per run, named by the run ID.
 - `repo_check`, ID `<run id>/repo-check`: written by `agency run --repo` after
   the run: the repository (`host/owner/repo`), base branch and commit, pinned
   and current head, `stale`, the review `verdict`, why it is incomplete, and the

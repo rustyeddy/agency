@@ -208,12 +208,11 @@ func (c Catalog) check() error {
 	roles, workflows := map[string]bool{}, map[string]bool{}
 	for _, b := range c.Bundles {
 		workflows[b.Workflow.ID] = true
-		for _, name := range slices.Sorted(maps.Keys(b.Agents)) {
-			role := b.Agents[name].Role
-			roles[role] = true
-			if _, _, ok := o.Route(role); !ok {
-				return fmt.Errorf("bundle %s: agent %q: role %q has no entry in roles and there is no llm", b.Dir, name, role)
-			}
+		for _, a := range b.Agents {
+			roles[a.Role] = true
+		}
+		if err := o.checkRoutes(b); err != nil {
+			return err
 		}
 	}
 	for _, role := range slices.Sorted(maps.Keys(o.Roles)) {
@@ -246,22 +245,46 @@ func (c Catalog) check() error {
 	}
 
 	for _, b := range c.Bundles {
-		id := b.Workflow.ID
-		for _, name := range slices.Sorted(maps.Keys(b.Agents)) {
-			a := b.Agents[name]
-			for _, tool := range a.Tools {
-				if _, ok := tools[tool]; !ok {
-					return fmt.Errorf("bundle %s: agent %q: tool %q is not declared", b.Dir, name, tool)
-				}
-				if !slices.Contains(o.Grants[id], tool) {
-					return fmt.Errorf("bundle %s: agent %q: tool %q is not granted to workflow %q", b.Dir, name, tool, id)
-				}
+		if err := o.CheckBundle(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckBundle applies the rules that one bundle must satisfy under the
+// operator's file: every role has a route, and every tool is declared, granted
+// to the workflow and usable on the route.
+func (o Operator) CheckBundle(b Bundle) error {
+	if err := o.checkRoutes(b); err != nil {
+		return err
+	}
+	id := b.Workflow.ID
+	for _, name := range slices.Sorted(maps.Keys(b.Agents)) {
+		a := b.Agents[name]
+		for _, tool := range a.Tools {
+			if !slices.ContainsFunc(o.Tools, func(t workflow.Tool) bool { return t.ID == tool }) {
+				return fmt.Errorf("bundle %s: agent %q: tool %q is not declared", b.Dir, name, tool)
 			}
-			// As in workflow.Config: a plan provider's CLI cannot call agency
-			// tools, so they need an API fallback.
-			if l, _, _ := o.Route(a.Role); l.IsPlan() && len(a.Tools) > 0 && l.Fallback == nil {
-				return fmt.Errorf("bundle %s: agent %q declares tools, but its role %q runs on plan provider %q, which cannot call agency tools: add a fallback, which receives them", b.Dir, name, a.Role, l.Provider)
+			if !slices.Contains(o.Grants[id], tool) {
+				return fmt.Errorf("bundle %s: agent %q: tool %q is not granted to workflow %q", b.Dir, name, tool, id)
 			}
+		}
+		// As in workflow.Config: a plan provider's CLI cannot call agency
+		// tools, so they need an API fallback.
+		if l, _, _ := o.Route(a.Role); l.IsPlan() && len(a.Tools) > 0 && l.Fallback == nil {
+			return fmt.Errorf("bundle %s: agent %q declares tools, but its role %q runs on plan provider %q, which cannot call agency tools: add a fallback, which receives them", b.Dir, name, a.Role, l.Provider)
+		}
+	}
+	return nil
+}
+
+// checkRoutes requires a route for the role of each agent of the bundle.
+func (o Operator) checkRoutes(b Bundle) error {
+	for _, name := range slices.Sorted(maps.Keys(b.Agents)) {
+		role := b.Agents[name].Role
+		if _, _, ok := o.Route(role); !ok {
+			return fmt.Errorf("bundle %s: agent %q: role %q has no entry in roles and there is no llm", b.Dir, name, role)
 		}
 	}
 	return nil

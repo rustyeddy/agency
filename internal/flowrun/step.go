@@ -10,7 +10,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/rustyeddy/agency/engine"
+	"github.com/rustyeddy/agency/engine/durable"
 	"github.com/rustyeddy/agency/engine/flow"
+	"github.com/rustyeddy/agency/internal/catalog"
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/model"
 	"github.com/rustyeddy/agency/internal/workflow"
@@ -67,6 +70,25 @@ type runRecord struct {
 	Repository string  `json:"repository,omitempty"`
 	Branch     string  `json:"base_branch,omitempty"`
 	Base       string  `json:"base_commit,omitempty"`
+	// Of revision 1 only: what a resumed run needs besides the fields above.
+	Bundle *savedBundle    `json:"bundle,omitempty"`
+	Input  json.RawMessage `json:"input,omitempty"`
+}
+
+// savedBundle is a catalog.Bundle as a run record keeps it.
+type savedBundle struct {
+	Description string                    `json:"description"`
+	Workflow    flow.Definition           `json:"workflow"`
+	Agents      map[string]catalog.Agent  `json:"agents"`
+	Skills      map[string]workflow.Skill `json:"skills"`
+}
+
+func saveBundle(b catalog.Bundle) *savedBundle {
+	return &savedBundle{Description: b.Description, Workflow: b.Workflow, Agents: b.Agents, Skills: b.Skills}
+}
+
+func (b savedBundle) bundle(dir string) catalog.Bundle {
+	return catalog.Bundle{Dir: dir, Description: b.Description, Workflow: b.Workflow, Agents: b.Agents, Skills: b.Skills}
 }
 
 // stepRecord is the payload of a step record.
@@ -88,6 +110,82 @@ type stepRecord struct {
 	FinishedAt time.Time       `json:"finished_at"`
 	ElapsedNS  *int64          `json:"elapsed_ns,omitempty"`
 }
+
+// adapter carries out the agent and approval actions of one run.
+type adapter struct {
+	r     *runner
+	runID string
+}
+
+// Execute carries out the step and records it.
+func (a adapter) Execute(ctx context.Context, action engine.ScheduledAction) (durable.Completion, error) {
+	req, err := a.request(action)
+	if err != nil {
+		return durable.Completion{}, err
+	}
+	outcome, output, err := a.r.step(ctx, a.runID, action.Action.Type, req)
+	if err != nil {
+		return durable.Completion{}, a.fail(req, err)
+	}
+	return a.completion(req, outcome, output)
+}
+
+// Reconcile looks for the record of a step that succeeded: the process ended
+// between that record and the commit. Any other step is carried out again,
+// which is safe, as agent tools only read and an approval has no effect of its
+// own.
+func (a adapter) Reconcile(_ context.Context, action engine.ScheduledAction) (durable.Reconciliation, error) {
+	var none durable.Reconciliation
+	req, err := a.request(action)
+	if err != nil {
+		return none, err
+	}
+	last, err := a.r.journal.Latest("step", stepID(a.runID, req.Step))
+	if errors.Is(err, journal.ErrNotFound) {
+		return durable.Reconciliation{Outcome: durable.NotDone}, nil
+	}
+	var rec stepRecord
+	if err == nil {
+		err = json.Unmarshal(last.Payload, &rec)
+	}
+	if err != nil {
+		return none, a.fail(req, fmt.Errorf("journal: %w", err))
+	}
+	if rec.Status != stepSucceeded {
+		return durable.Reconciliation{Outcome: durable.NotDone}, nil
+	}
+	c, err := a.completion(req, rec.Outcome, rec.Output)
+	if err != nil {
+		return none, err
+	}
+	return durable.Reconciliation{Outcome: durable.Done, Completion: c}, nil
+}
+
+func (a adapter) request(action engine.ScheduledAction) (flow.Request, error) {
+	var req flow.Request
+	if err := json.Unmarshal(action.Action.Data, &req); err != nil {
+		a.r.cause = fmt.Errorf("internal error: request of action %q: %w", action.ID, err)
+		return req, a.r.cause
+	}
+	return req, nil
+}
+
+// fail keeps the error of a step, which is the run's.
+func (a adapter) fail(req flow.Request, err error) error {
+	a.r.cause = fmt.Errorf("step %d (%s): %w", req.Step, req.State, err)
+	return a.r.cause
+}
+
+// completion reports the outcome of a step to the machine.
+func (a adapter) completion(req flow.Request, outcome string, output json.RawMessage) (durable.Completion, error) {
+	data, err := json.Marshal(flow.Report{Step: req.Step, Output: output})
+	if err != nil {
+		return durable.Completion{}, a.fail(req, err)
+	}
+	return durable.Completion{Result: engine.Result{Type: engine.EventType(outcome), Data: data}}, nil
+}
+
+func stepID(runID string, step uint64) string { return fmt.Sprintf("%s/step-%d", runID, step) }
 
 // step carries out one action and records it. It returns the outcome and output
 // to report to the machine, only if the record was written.
@@ -166,7 +264,7 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 		}
 		rec.Outcome, rec.Reason, rec.Output = "", nil, nil
 	}
-	if jerr := r.append("step", fmt.Sprintf("%s/step-%d", runID, req.Step), 1, rec.StartedAt, rec); jerr != nil {
+	if jerr := r.appendStep(stepID(runID, req.Step), rec); jerr != nil {
 		err = errors.Join(err, jerr)
 	}
 	ended := StepEnded{Step: req.Step, State: req.State, Name: req.Name, Failed: err != nil}
@@ -181,6 +279,19 @@ func (r *runner) step(ctx context.Context, runID, action string, req flow.Reques
 		return "", nil, err
 	}
 	return rec.Outcome, rec.Output, nil
+}
+
+// appendStep writes a step's record: the first revision of its ID, or the next
+// one if the step was carried out before.
+func (r *runner) appendStep(id string, rec stepRecord) error {
+	revision := 1
+	switch last, err := r.journal.Latest("step", id); {
+	case err == nil:
+		revision = last.Revision + 1
+	case !errors.Is(err, journal.ErrNotFound):
+		return fmt.Errorf("journal: %w", err)
+	}
+	return r.append("step", id, revision, rec.StartedAt, rec)
 }
 
 // callTool runs a tool of the run. The runtime refuses those an agent does not
