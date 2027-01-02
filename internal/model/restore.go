@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/rustyeddy/agency/accounting"
 	"github.com/rustyeddy/agency/internal/journal"
@@ -50,6 +51,23 @@ func (r *Runtime) restoreRun(runID string) error {
 	}
 	r.ledgers[runID] = l
 	return nil
+}
+
+// RecordedCall reads the payload of a model_call record: its run, when the call
+// ended, and the call as a tally counts it, which is as RestoreRun does. A
+// payload without a run or an end is an error: its call has no day.
+func RecordedCall(payload json.RawMessage) (runID string, ended time.Time, call accounting.Call, err error) {
+	var p recordedCall
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return "", time.Time{}, accounting.Call{}, fmt.Errorf("decode model_call record: %w", err)
+	}
+	switch {
+	case p.RunID == "":
+		return "", time.Time{}, accounting.Call{}, errors.New("model_call record: no run_id")
+	case p.FinishedAt.IsZero():
+		return "", time.Time{}, accounting.Call{}, errors.New("model_call record: no finished_at")
+	}
+	return p.RunID, p.FinishedAt, p.accounted(), nil
 }
 
 // readRun reads the payloads of a run's records of one kind, in the order of

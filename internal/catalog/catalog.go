@@ -66,6 +66,8 @@ type Operator struct {
 	Grants    map[string][]string     `json:"grants,omitempty"`
 	// Registered is nil unless workflows may be registered.
 	Registered *Registered `json:"registered,omitempty"`
+	// Daily is nil unless the hosted runs have a daily cap.
+	Daily *Daily `json:"daily,omitempty"`
 }
 
 // Catalog is the operator's file and the bundles it lists.
@@ -206,6 +208,11 @@ func (o Operator) validate() error {
 		}
 		seen[t.ID] = true
 		if err := t.Validate(); err != nil {
+			return err
+		}
+	}
+	if o.Daily != nil {
+		if err := o.Daily.validate(); err != nil {
 			return err
 		}
 	}
@@ -491,6 +498,9 @@ func checkFields(data []byte, t reflect.Type, parent, name string) error {
 	switch {
 	case t == reflect.TypeFor[json.RawMessage]():
 		return nil
+	case t == reflect.TypeFor[*Daily]() && string(bytes.TrimSpace(data)) == "null":
+		// It would decode as no field at all, which is no cap.
+		return fail(errors.New("must be an object"))
 	case t.Kind() == reflect.Pointer:
 		return checkFields(data, t.Elem(), parent, name)
 	case t.Kind() == reflect.Struct:

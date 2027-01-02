@@ -136,18 +136,14 @@ func (a adapter) Execute(ctx context.Context, action engine.ScheduledAction) (du
 	if err != nil {
 		return durable.Completion{}, err
 	}
-	// The wait for a slot is before the step, so it is in no record, and a run
-	// canceled while it waits has no step record.
-	if a.r.slots != nil && action.Action.Type == flow.ActionAgent {
-		select {
-		case a.r.slots <- struct{}{}:
-		case <-ctx.Done():
-			return durable.Completion{}, ctx.Err()
-		}
-		defer func() { <-a.r.slots }()
-		if err := ctx.Err(); err != nil {
+	// The wait for the daily cap and for a slot is before the step, so it is in
+	// no record, and a run canceled while it waits has no step record.
+	if a.r.admit != nil && action.Action.Type == flow.ActionAgent {
+		release, err := a.r.admit(ctx)
+		if err != nil {
 			return durable.Completion{}, err
 		}
+		defer release()
 	}
 	outcome, output, err := a.r.step(ctx, a.runID, action.Action.Type, req, a.r.o.Approve)
 	if err != nil {

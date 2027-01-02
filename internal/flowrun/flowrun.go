@@ -50,6 +50,9 @@ type Options struct {
 	// hosted says that the run is a Host's: its approvals are decided from
 	// outside, and it has a mode and a store of its own.
 	hosted bool
+	// countCall is given the payload of every model_call record before it is
+	// written; nil unless a Host has a daily cap.
+	countCall func(json.RawMessage) error
 	// registered says that the workflow is a registered one, not of the catalog.
 	registered bool
 }
@@ -197,11 +200,11 @@ type runner struct {
 	// own texts.
 	cause error
 
-	// Of a hosted run only, else nil. slots limits the agent steps of all runs
-	// at once. stepped is called after every step of the durable runner. idle
-	// waits while there is nothing to do. hold keeps reports of workers out until
-	// it is released.
-	slots   chan struct{}
+	// Of a hosted run only, else nil. admit waits until an agent step may start,
+	// as the slots and the daily cap of all runs allow. stepped is called after
+	// every step of the durable runner. idle waits while there is nothing to do.
+	// hold keeps reports of workers out until it is released.
+	admit   func(context.Context) (release func(), err error)
 	stepped func()
 	idle    func(context.Context) error
 	hold    func() (release func())
@@ -225,10 +228,19 @@ type session struct {
 type watched struct {
 	journal.Journal
 	failed atomic.Pointer[error]
+	count  func(json.RawMessage) error // Options.countCall; may be nil.
 }
 
 func (w *watched) Append(rec journal.Record) error {
-	err := w.Journal.Append(rec)
+	// A call is counted before its record is written, so that it counts even if
+	// it cannot be.
+	var err error
+	if w.count != nil && rec.Kind == "model_call" {
+		err = w.count(rec.Payload)
+	}
+	if err == nil {
+		err = w.Journal.Append(rec)
+	}
 	if err != nil {
 		first := err // Only a failed write puts an error on the heap.
 		w.failed.CompareAndSwap(nil, &first)
@@ -326,7 +338,7 @@ func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Opt
 	if err != nil {
 		return nil, cleanup, err
 	}
-	r.journal = &watched{Journal: files}
+	r.journal = &watched{Journal: files, count: o.countCall}
 	if o.wrapJournal != nil {
 		r.journal.Journal = o.wrapJournal(files)
 	}

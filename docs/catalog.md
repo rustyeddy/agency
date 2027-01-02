@@ -206,6 +206,7 @@ be missing from the totals, so a run can go past its limits by such a call.
 | Instructions and skills | The shared authority |
 | Which tools an agent asks for | What each tool runs, and which workflow may use it |
 | | Which roles and tools [registered workflows](#registered-workflows) may use |
+| | The [daily cap](#daily-cap) on hosted runs |
 
 A bundle that names a provider, model, limit, authority or command is refused as
 having an unknown field. A role name means the same route in every workflow.
@@ -240,6 +241,51 @@ having an unknown field. A role name means the same route in every workflow.
 `llm`, `roles`, `limits` and `tools` have the form and rules they have in the
 [configuration](architecture.md#configuration), and relative paths of a tool are
 resolved against this file's directory.
+
+### Daily cap
+
+The limits of `limits` hold per run, and do not limit the number of runs.
+`daily` caps what all runs of the workflow host (`internal/flowrun`) use in one
+day:
+
+```json
+"daily": {"max_tokens": 10000000, "max_cost_usd": 5, "time_zone": "America/New_York"}
+```
+
+Without `daily` there is no cap. `max_tokens` and `max_cost_usd` are both
+required and above 0; a 0 is not "no limit". **Only hosted runs count towards
+the cap and obey it, and no command starts a hosted run yet.** `agency catalog
+run` and `resume` are not affected.
+
+**What counts.** The usage is that of the `model_call` records
+([journal.md](journal.md)): every attempt, retries and failed calls included.
+Tokens include those of calls on a subscription plan. Dollars are the known cost
+of the other calls: a plan call has no charge, and a metered call of unknown
+cost counts its tokens only, so the dollars can be a lower bound. The cap is
+reached when either total is at or above its maximum.
+
+**When a day begins.** At midnight in `time_zone`, an IANA name. Without it, the
+local zone of the computer is used. A call counts for the day on which it ended.
+A clock that is set back does not clear the usage.
+
+**What happens then.** No agent step starts, on any route, until the next day. A
+run that reaches one has the status `waiting` for `daily_cap`. It holds no agent
+slot, nothing is written while it waits, and it has not failed. It looks at the
+clock once a minute. Approvals and worker steps call no model and do not wait;
+runs can still be started, and wait at their first agent step.
+
+**How far it can be passed.** A step under way is not stopped, and the cap is
+checked only before a step. So the cap can be passed by what the steps under way
+still use: at most as many as the host carries out at once, each within the
+limits of its run.
+
+**After a restart** the host adds up the day again from the journal before it
+carries on with any run. If a record it needs cannot be read, it does not open,
+as it could overspend without it. As with the limits of a run, a call that was
+cut off before its record was written is not counted.
+
+**To raise the cap**, edit the file and open the host again; the file is not
+read again while it is open.
 
 ### Registered workflows
 
