@@ -22,6 +22,7 @@ import (
 	"github.com/rustyeddy/agency/internal/journal"
 	"github.com/rustyeddy/agency/internal/llm/claude"
 	"github.com/rustyeddy/agency/internal/model"
+	"github.com/rustyeddy/agency/internal/workflow"
 )
 
 const apiLLM = `{"provider": "claude", "model": "m"}`
@@ -367,17 +368,35 @@ func TestRunReviewAndApproval(t *testing.T) {
 		t.Errorf("tool calls = %v", got)
 	}
 
-	if len(events) != 16 {
+	if len(events) != 17 {
 		t.Fatalf("events = %v", events)
 	}
-	if s, ok := events[0].(StepStarted); !ok || s != (StepStarted{RunID: res.RunID, Step: 1, State: "drafting", Name: "writer", Role: "Writer", Provider: "claude", Model: "m"}) {
+	defaults := workflow.Limits{MaxCallsPerRun: 25, MaxTokensPerRun: 200_000, MaxToolCallsPerRun: workflow.DefaultMaxToolCalls}
+	if s, ok := events[0].(RunStarted); !ok || s != (RunStarted{RunID: res.RunID, Limits: defaults}) {
 		t.Errorf("event 0 = %+v", events[0])
 	}
-	if s, ok := events[8].(StepStarted); !ok || s.Name != "publish" || s.Role != "" || s.Model != "" {
-		t.Errorf("event 8 = %+v", events[8])
+	for i, e := range events[1:] {
+		if _, ok := e.(RunStarted); ok {
+			t.Errorf("event %d = %+v", i+1, e)
+		}
 	}
-	if e, ok := events[15].(StepEnded); !ok || e.Step != 8 || e.Outcome != "granted" || e.Failed {
-		t.Errorf("event 15 = %+v", events[15])
+	if s, ok := events[1].(StepStarted); !ok || s != (StepStarted{RunID: res.RunID, Step: 1, State: "drafting", Name: "writer", Role: "Writer", Provider: "claude", Model: "m"}) {
+		t.Errorf("event 1 = %+v", events[1])
+	}
+	if s, ok := events[9].(StepStarted); !ok || s.Name != "publish" || s.Role != "" || s.Model != "" {
+		t.Errorf("event 9 = %+v", events[9])
+	}
+	if e, ok := events[16].(StepEnded); !ok || e.Step != 8 || e.Outcome != "granted" || e.Failed {
+		t.Errorf("event 16 = %+v", events[16])
+	}
+}
+
+func TestRefusedRunSendsNoEvent(t *testing.T) {
+	o := options(t, load(t, spec{}), newModels(t, ""))
+	o.Journal = ""
+	o.Progress = func(e Event) { t.Errorf("event %+v", e) }
+	if res, err := Run(context.Background(), o); err == nil || res.RunID != "" {
+		t.Fatalf("%+v, %v", res, err)
 	}
 }
 

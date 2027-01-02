@@ -49,12 +49,21 @@ plan attempts have no per-token charge.
 ```
 agency catalog run WORKFLOW --catalog FILE --journal DIR
     [--input TEXT | --input-file FILE] [--repo SHORTCUT] [--json]
+    [--max-calls N] [--max-tokens N] [--max-cost USD]
 ```
 
 `run` carries out a workflow of agents and approvals from start to end in one
 process. **It calls the configured models, which can cost money**, and runs the
 tools the operator granted. The limits of the operator's file apply to the whole
-run.
+run. `--max-calls`, `--max-tokens` and `--max-cost` each replace one of them
+(`max_calls_per_run`, `max_tokens_per_run` and `max_cost_usd_per_run`) for this
+run only, to raise or lower it; the file is not changed. A value must be
+positive.
+
+A limit is checked before each call, so the last call can go past it. The cost
+limit does not hold back calls on a subscription plan, which have no per-token
+charge; use the call and token limits for those. The run ID and the limits in
+force are shown when the run starts.
 
 `--journal` is required: every run and step is recorded
 ([journal.md](journal.md)). The input is optional, and is given to the workflow

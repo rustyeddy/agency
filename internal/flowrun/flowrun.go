@@ -243,6 +243,7 @@ func (r *runner) run(ctx context.Context) (Result, error) {
 		return Result{}, err // The run did not begin.
 	}
 	defer r.runtime.FinishRun(res.RunID)
+	r.progress(RunStarted{RunID: res.RunID, Limits: r.runtime.Limits()})
 
 	err := r.drive(ctx, &res)
 	switch {

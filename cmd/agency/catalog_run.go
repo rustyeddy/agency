@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +36,8 @@ const (
 
 func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog, error), asJSON *bool) *cobra.Command {
 	var journalDir, input, inputFile, shortcut string
+	var maxCalls, maxTokens int
+	var maxCost float64
 	cmd := &cobra.Command{
 		Use:   "run WORKFLOW",
 		Short: "Run a workflow of agents and approvals (calls the configured models)",
@@ -62,8 +66,28 @@ func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog
 					return err
 				}
 			}
+			switch {
+			case given("max-calls") && maxCalls <= 0:
+				return errors.New("--max-calls must be positive")
+			case given("max-tokens") && maxTokens <= 0:
+				return errors.New("--max-tokens must be positive")
+			// NaN is not greater than zero either.
+			case given("max-cost") && (!(maxCost > 0) || math.IsInf(maxCost, 0)):
+				return errors.New("--max-cost must be a positive amount")
+			}
 			if o.Catalog, err = load(); err != nil {
 				return err
+			}
+			// For this run only: the catalog's file is not written.
+			limits := &o.Catalog.Operator.Limits
+			if given("max-calls") {
+				limits.MaxCallsPerRun = maxCalls
+			}
+			if given("max-tokens") {
+				limits.MaxTokensPerRun = maxTokens
+			}
+			if given("max-cost") {
+				limits.MaxCostUSDPerRun = maxCost
 			}
 			if given("repo") {
 				m, err := target.LoadMap()
@@ -106,6 +130,9 @@ func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog
 	cmd.Flags().StringVar(&input, "input", "", "the workflow's input")
 	cmd.Flags().StringVar(&inputFile, "input-file", "", "read the workflow's input from this file (UTF-8, at most 1 MiB)")
 	cmd.Flags().StringVar(&shortcut, "repo", "", "shortcut of a mapped repository the agents work on; read-only")
+	cmd.Flags().IntVar(&maxCalls, "max-calls", 0, "model calls allowed in this run; replaces the catalog file's limit")
+	cmd.Flags().IntVar(&maxTokens, "max-tokens", 0, "tokens allowed in this run; replaces the catalog file's limit")
+	cmd.Flags().Float64Var(&maxCost, "max-cost", 0, "US dollars allowed in this run, for metered calls only; replaces the catalog file's limit")
 	return cmd
 }
 
@@ -227,7 +254,6 @@ type stepPrinter struct {
 	w        io.Writer
 	interval time.Duration
 
-	begun      bool
 	quit, done chan struct{} // Of the ticker; nil while there is none.
 	mu         sync.Mutex    // Guards writes to w.
 }
@@ -241,11 +267,14 @@ func (p *stepPrinter) printf(format string, args ...any) {
 // event is called from one goroutine.
 func (p *stepPrinter) event(e flowrun.Event) {
 	switch e := e.(type) {
-	case flowrun.StepStarted:
-		if !p.begun {
-			p.begun = true
-			p.printf("run %s\n", escaped(e.RunID))
+	case flowrun.RunStarted:
+		cost := "no cost limit"
+		if v := e.Limits.MaxCostUSDPerRun; v > 0 {
+			cost = "$" + strconv.FormatFloat(v, 'f', -1, 64) + " of metered calls"
 		}
+		p.printf("run %s\nlimits: %d calls, %d tokens, %d tool calls, %s\n", escaped(e.RunID),
+			e.Limits.MaxCallsPerRun, e.Limits.MaxTokensPerRun, e.Limits.MaxToolCallsPerRun, cost)
+	case flowrun.StepStarted:
 		if e.Role == "" {
 			p.printf("step %d: %s: waiting for you\n", e.Step, escaped(e.State))
 			return

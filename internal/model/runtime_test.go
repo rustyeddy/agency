@@ -323,11 +323,15 @@ func TestLimitsStopFurtherCalls(t *testing.T) {
 	for name, tc := range map[string]struct {
 		limits workflow.Limits
 		price  workflow.LLM
-		want   int // Max calls made before the limit stops the run.
+		want   int    // Max calls made before the limit stops the run.
+		names  string // The limit, as the error names it.
 	}{
-		"calls":  {workflow.Limits{MaxCallsPerRun: 2, MaxTokensPerRun: 1e9}, workflow.LLM{}, 2},
-		"tokens": {workflow.Limits{MaxCallsPerRun: 100, MaxTokensPerRun: 300}, workflow.LLM{}, 2},                                                                        // 150 tokens per call.
-		"cost":   {workflow.Limits{MaxCallsPerRun: 100, MaxTokensPerRun: 1e9, MaxCostUSDPerRun: 0.0002}, workflow.LLM{InputUSDPerMTok: 1000, OutputUSDPerMTok: 1000}, 1}, // $0.15 per call exceeds $0.0002 after one call.
+		"calls": {workflow.Limits{MaxCallsPerRun: 2, MaxTokensPerRun: 1e9}, workflow.LLM{}, 2, "call limit of 2"},
+		// 150 tokens per call.
+		"tokens": {workflow.Limits{MaxCallsPerRun: 100, MaxTokensPerRun: 300}, workflow.LLM{}, 2, "token limit of 300 (300 used)"},
+		// $0.15 per call exceeds $0.0002 after one call.
+		"cost": {workflow.Limits{MaxCallsPerRun: 100, MaxTokensPerRun: 1e9, MaxCostUSDPerRun: 0.0002},
+			workflow.LLM{InputUSDPerMTok: 1000, OutputUSDPerMTok: 1000}, 1, "cost limit of $0.0002 ($0.1500 spent)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := reply(goodJSON)
@@ -339,7 +343,7 @@ func TestLimitsStopFurtherCalls(t *testing.T) {
 			for i := 0; i < 10 && err == nil; i++ {
 				_, err = r.Execute(context.Background(), task("R"), nil)
 			}
-			if !errors.Is(err, ErrBudgetExceeded) || len(a.reqs) > tc.want {
+			if !errors.Is(err, ErrBudgetExceeded) || len(a.reqs) > tc.want || !strings.Contains(err.Error(), tc.names) {
 				t.Fatalf("calls=%d err=%v", len(a.reqs), err)
 			}
 		})

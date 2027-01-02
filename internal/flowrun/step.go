@@ -16,9 +16,16 @@ import (
 	"github.com/rustyeddy/agency/internal/workflow"
 )
 
-// Event is the progress of a run: a StepStarted or a StepEnded. Neither holds
-// text of a model.
+// Event is the progress of a run: a RunStarted, a StepStarted or a StepEnded.
+// None holds text of a model.
 type Event interface{ event() }
+
+// RunStarted is sent once, after the run's first record was written and before
+// its first step.
+type RunStarted struct {
+	RunID  string
+	Limits workflow.Limits // In force, with the defaults filled in.
+}
 
 // StepStarted is sent before a step is carried out.
 type StepStarted struct {
@@ -40,6 +47,7 @@ type StepEnded struct {
 	Elapsed time.Duration
 }
 
+func (RunStarted) event()  {}
 func (StepStarted) event() {}
 func (StepEnded) event()   {}
 
