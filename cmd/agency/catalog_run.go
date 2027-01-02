@@ -34,7 +34,7 @@ const (
 	approvalTries = 3
 )
 
-func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog, error), asJSON *bool) *cobra.Command {
+func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog, string, error), asJSON *bool) *cobra.Command {
 	var journalDir, input, inputFile, shortcut string
 	var maxCalls, maxTokens int
 	var maxCost float64
@@ -75,9 +75,12 @@ func newCatalogRunCommand(stdout, stderr io.Writer, load func() (catalog.Catalog
 			case given("max-cost") && (!(maxCost > 0) || math.IsInf(maxCost, 0)):
 				return errors.New("--max-cost must be a positive amount")
 			}
-			if o.Catalog, err = load(); err != nil {
+			var path string
+			if o.Catalog, path, err = load(); err != nil {
 				return err
 			}
+			// So that a run on the wrong catalog is noticed.
+			_, _ = fmt.Fprintf(stderr, "catalog %s\n", escaped(path))
 			// For this run only: the catalog's file is not written.
 			limits := &o.Catalog.Operator.Limits
 			if given("max-calls") {

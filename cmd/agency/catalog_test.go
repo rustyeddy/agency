@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -271,7 +273,67 @@ func TestCatalogRoleCost(t *testing.T) {
 	wantAll(t, text, "Estimated cost (USD): unknown (0/1)", "Reported cost: unknown (0/1)")
 }
 
+// defaultCatalogDir makes a temporary directory the home, and returns where the
+// default catalog of it belongs. The directory is not created.
+func defaultCatalogDir(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	return filepath.Join(home, ".config", "agency", "catalog")
+}
+
+func TestCatalogDefaultPath(t *testing.T) {
+	dir := defaultCatalogDir(t)
+	writeBundle(t, dir, "mine", "Write.", "Do it.")
+	writeCatalog(t, dir, testLLM, "mine") // A relative entry.
+
+	for _, args := range [][]string{{"catalog", "workflow", "list"}, {"catalog", "workflow", "show", "mine"}} {
+		var out, errOut bytes.Buffer
+		if err := execute(context.Background(), args, &out, &errOut); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		wantAll(t, out.String(), "mine")
+		if errOut.Len() != 0 {
+			t.Errorf("%v: wrote %q to standard error", args, errOut.String())
+		}
+	}
+
+	// A named catalog wins.
+	out := catalogOutput(t, exampleCatalog, "workflow", "list")
+	wantAll(t, out, "document-review")
+	if strings.Contains(out, "mine") {
+		t.Errorf("the default was read:\n%s", out)
+	}
+
+	_, err := runCLI(t, "catalog", "--catalog", "", "workflow", "list")
+	if err == nil || !strings.Contains(err.Error(), "--catalog needs a file") {
+		t.Errorf(`--catalog "": error = %v`, err)
+	}
+}
+
+func TestCatalogDefaultPathErrors(t *testing.T) {
+	dir := defaultCatalogDir(t)
+	path := filepath.Join(dir, "agency.json")
+
+	_, err := runCLI(t, "catalog", "workflow", "list")
+	if err == nil {
+		t.Fatal("no error without a default catalog")
+	}
+	wantAll(t, err.Error(), "no catalog at "+path+": ", "--catalog")
+
+	writeCatalog(t, dir, testLLM, "absent-bundle")
+	_, err = runCLI(t, "catalog", "workflow", "list")
+	if err == nil {
+		t.Fatal("no error with a missing bundle")
+	}
+	wantAll(t, err.Error(), "absent-bundle")
+	if strings.Contains(err.Error(), "no catalog at") {
+		t.Errorf("error = %v", err)
+	}
+}
+
 func TestCatalogErrors(t *testing.T) {
+	defaultCatalogDir(t) // Empty, for the case without --catalog.
 	missing := filepath.Join(t.TempDir(), "none")
 	for _, tc := range []struct {
 		args []string
