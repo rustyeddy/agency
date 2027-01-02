@@ -579,6 +579,21 @@ func (e entry) billing(res llm.Response, callErr error) accounting.Billing {
 	return accounting.Unconfirmed
 }
 
+// countedCost is the cost of a call that counts toward a limit: the provider's
+// trusted reported cost when there is one, otherwise the estimate.
+func countedCost(u llm.Usage, estimate *float64) *float64 {
+	if c, ok := u.TrustedCost(); ok {
+		return &c
+	}
+	return estimate
+}
+
+// tallyUsage is the usage the tally counts: the reported totals, or for a missing
+// total the details known to be part of it, as a lower bound never counted twice.
+func tallyUsage(u llm.Usage) accounting.Usage {
+	return accounting.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, MinTokens: u.LowerBound()}
+}
+
 // record accounts what call n did and logs its usage, if any was reported. It
 // returns the call's estimated cost, or nil when the role's prices do not cover
 // the tokens used. The run's cost limit counts the provider's trusted reported
@@ -591,19 +606,13 @@ func (r *Runtime) record(task job, e entry, n int, res llm.Response, callErr err
 		c := (float64(*u.InputTokens)*e.llm.InputUSDPerMTok + float64(*u.OutputTokens)*e.llm.OutputUSDPerMTok) / tokensPerMillion
 		cost = &c
 	}
-	counted := cost
-	c, charged := u.TrustedCost()
-	if charged {
-		counted = &c
-	}
+	_, charged := u.TrustedCost()
 	r.mu.Lock()
 	l := r.ledgerLocked(task.RunID)
 	l.models.Finish(n, accounting.Call{Role: task.Agent.Role, Requested: e.route(),
 		Served:  accounting.Route{Provider: res.Served.Provider, Model: res.Served.Model},
-		Billing: e.billing(res, callErr), CostUSD: counted,
-		// The reported totals, or for a missing total the details known to be
-		// part of it: a lower bound, never counted twice.
-		Usage: accounting.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, MinTokens: u.LowerBound()}})
+		Billing: e.billing(res, callErr), CostUSD: countedCost(u, cost),
+		Usage: tallyUsage(u)})
 	run := l.models.Totals()
 	r.mu.Unlock()
 	if !u.Reported() && !u.Detailed() && !charged {
@@ -637,6 +646,73 @@ func orUnknown[T int | int64 | float64](p *T) any {
 	return *p
 }
 
+// callRecord is the payload of a model_call journal record.
+type callRecord struct {
+	RunID   string `json:"run_id"`
+	AgentID string `json:"agent_id"`
+	Role    string `json:"role"`
+	// Step and State are the workflow step of an Answer; absent otherwise.
+	Step     uint64 `json:"step,omitempty"`
+	State    string `json:"state,omitempty"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Call     int    `json:"call"`    // Nth call of the run.
+	Attempt  int    `json:"attempt"` // 1-based attempt within the logical call.
+	// AttemptKind is first, retry (the same route again) or
+	// fallback_switch (the fallback, after the plan hit its limit
+	// during the call). Absent in older records.
+	AttemptKind   string `json:"attempt_kind"`
+	Status        string `json:"status"` // ok or error.
+	Error         string `json:"error,omitempty"`
+	UsageReported bool   `json:"usage_reported"` // At least one token count reported.
+	// UsageComplete is true when both counts were reported. Its presence
+	// also marks a record in which an absent count is unknown and a 0 is a
+	// reported 0; older records cannot tell those apart.
+	UsageComplete bool `json:"usage_complete"`
+	// UsageInvalid names the counts the provider reported as negative;
+	// they were dropped as unknown and are absent below.
+	UsageInvalid []string `json:"usage_invalid,omitempty"`
+	InputTokens  *int     `json:"input_tokens,omitempty"`
+	OutputTokens *int     `json:"output_tokens,omitempty"`
+	CostUSD      *float64 `json:"cost_usd,omitempty"` // The estimate from the prices below.
+	// The prices behind cost_usd, per million tokens, when configured.
+	InputUSDPerMTok  *float64 `json:"estimate_input_usd_per_mtok,omitempty"`
+	OutputUSDPerMTok *float64 `json:"estimate_output_usd_per_mtok,omitempty"`
+	// What answered, when the provider said; distinct from provider and
+	// model above, which are what was asked for.
+	ServedModel    string `json:"served_model,omitempty"`
+	ServedProvider string `json:"served_provider,omitempty"`
+	ResponseID     string `json:"response_id,omitempty"`
+	// Token details are parts of input_tokens and output_tokens.
+	CacheReadTokens  *int `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens *int `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  *int `json:"reasoning_tokens,omitempty"`
+	// The provider's stated charge, in its own unit; never a guess.
+	ReportedCost     *float64  `json:"reported_cost,omitempty"`
+	ReportedCostUnit string    `json:"reported_cost_unit,omitempty"`
+	BYOK             *bool     `json:"byok,omitempty"`
+	StartedAt        time.Time `json:"started_at"`
+	FinishedAt       time.Time `json:"finished_at"`
+	// ElapsedNS is the attempt's duration on a monotonic clock; older
+	// records have only the timestamps.
+	ElapsedNS *int64 `json:"elapsed_ns,omitempty"`
+
+	// Billing is "plan" for a call on a subscription plan through a CLI:
+	// no per-token charge, never counted against a dollar limit. Absent
+	// means metered API use, as in every record written before plans.
+	Billing string `json:"billing,omitempty"`
+	// NotionalCostUSD is a locally computed list-price figure for a plan
+	// call's tokens. It is not a charge and is never summed with costs.
+	NotionalCostUSD *float64 `json:"notional_cost_usd,omitempty"`
+	// Quota is the plan's usage read before the call; QuotaError says why
+	// there is none. QuotaReported is what the provider said with the call.
+	Quota         *llm.Quota `json:"quota,omitempty"`
+	QuotaError    string     `json:"quota_error,omitempty"`
+	QuotaReported *llm.Quota `json:"quota_reported,omitempty"`
+	// FallbackFrom is the plan this call replaced, and FallbackReason why.
+	switchNote
+}
+
 // journalCall records one model call attempt, whether it succeeded or not.
 func (r *Runtime) journalCall(task job, e entry, call, attempt int, kind string, timer workflow.Stopwatch, res llm.Response, cost *float64, invalid []string, callErr error, sw switchNote, qs quotaState) error {
 	u := res.Usage
@@ -644,71 +720,7 @@ func (r *Runtime) journalCall(task job, e entry, call, attempt int, kind string,
 	if r.Journal == nil {
 		return nil
 	}
-	p := struct {
-		RunID   string `json:"run_id"`
-		AgentID string `json:"agent_id"`
-		Role    string `json:"role"`
-		// Step and State are the workflow step of an Answer; absent otherwise.
-		Step     uint64 `json:"step,omitempty"`
-		State    string `json:"state,omitempty"`
-		Provider string `json:"provider"`
-		Model    string `json:"model"`
-		Call     int    `json:"call"`    // Nth call of the run.
-		Attempt  int    `json:"attempt"` // 1-based attempt within the logical call.
-		// AttemptKind is first, retry (the same route again) or
-		// fallback_switch (the fallback, after the plan hit its limit
-		// during the call). Absent in older records.
-		AttemptKind   string `json:"attempt_kind"`
-		Status        string `json:"status"` // ok or error.
-		Error         string `json:"error,omitempty"`
-		UsageReported bool   `json:"usage_reported"` // At least one token count reported.
-		// UsageComplete is true when both counts were reported. Its presence
-		// also marks a record in which an absent count is unknown and a 0 is a
-		// reported 0; older records cannot tell those apart.
-		UsageComplete bool `json:"usage_complete"`
-		// UsageInvalid names the counts the provider reported as negative;
-		// they were dropped as unknown and are absent below.
-		UsageInvalid []string `json:"usage_invalid,omitempty"`
-		InputTokens  *int     `json:"input_tokens,omitempty"`
-		OutputTokens *int     `json:"output_tokens,omitempty"`
-		CostUSD      *float64 `json:"cost_usd,omitempty"` // The estimate from the prices below.
-		// The prices behind cost_usd, per million tokens, when configured.
-		InputUSDPerMTok  *float64 `json:"estimate_input_usd_per_mtok,omitempty"`
-		OutputUSDPerMTok *float64 `json:"estimate_output_usd_per_mtok,omitempty"`
-		// What answered, when the provider said; distinct from provider and
-		// model above, which are what was asked for.
-		ServedModel    string `json:"served_model,omitempty"`
-		ServedProvider string `json:"served_provider,omitempty"`
-		ResponseID     string `json:"response_id,omitempty"`
-		// Token details are parts of input_tokens and output_tokens.
-		CacheReadTokens  *int `json:"cache_read_tokens,omitempty"`
-		CacheWriteTokens *int `json:"cache_write_tokens,omitempty"`
-		ReasoningTokens  *int `json:"reasoning_tokens,omitempty"`
-		// The provider's stated charge, in its own unit; never a guess.
-		ReportedCost     *float64  `json:"reported_cost,omitempty"`
-		ReportedCostUnit string    `json:"reported_cost_unit,omitempty"`
-		BYOK             *bool     `json:"byok,omitempty"`
-		StartedAt        time.Time `json:"started_at"`
-		FinishedAt       time.Time `json:"finished_at"`
-		// ElapsedNS is the attempt's duration on a monotonic clock; older
-		// records have only the timestamps.
-		ElapsedNS *int64 `json:"elapsed_ns,omitempty"`
-
-		// Billing is "plan" for a call on a subscription plan through a CLI:
-		// no per-token charge, never counted against a dollar limit. Absent
-		// means metered API use, as in every record written before plans.
-		Billing string `json:"billing,omitempty"`
-		// NotionalCostUSD is a locally computed list-price figure for a plan
-		// call's tokens. It is not a charge and is never summed with costs.
-		NotionalCostUSD *float64 `json:"notional_cost_usd,omitempty"`
-		// Quota is the plan's usage read before the call; QuotaError says why
-		// there is none. QuotaReported is what the provider said with the call.
-		Quota         *llm.Quota `json:"quota,omitempty"`
-		QuotaError    string     `json:"quota_error,omitempty"`
-		QuotaReported *llm.Quota `json:"quota_reported,omitempty"`
-		// FallbackFrom is the plan this call replaced, and FallbackReason why.
-		switchNote
-	}{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Step: task.step, State: task.state, Provider: e.llm.Provider, Model: e.llm.Model,
+	p := callRecord{RunID: task.RunID, AgentID: task.Agent.ID, Role: task.Agent.Role, Step: task.step, State: task.state, Provider: e.llm.Provider, Model: e.llm.Model,
 		Call: call, Attempt: attempt + 1, AttemptKind: kind, Status: "ok", UsageReported: u.Reported(), UsageComplete: u.Complete(), UsageInvalid: invalid, CostUSD: cost,
 		StartedAt: timer.Started, FinishedAt: finished, ElapsedNS: elapsed, switchNote: sw}
 	// The journal's convention differs from the tally's: an API entry's call has
