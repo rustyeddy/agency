@@ -92,39 +92,39 @@ func RunTrial(ctx context.Context, t Trial, checks []Check, opts CheckOptions, p
 	addCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), addTimeout)
 	defer cancel()
 	_, addErr := runGit(addCtx, root, hooks, "worktree", "add", "--detach", "--no-checkout", dir, merged)
+	if addErr != nil {
+		err = fmt.Errorf("trial merge: add worktree %s: %w", dir, addErr)
+		return "", nil, errors.Join(err, removeFailedAdd(ctx, root, hooks, dir, merged))
+	}
 	defer func() {
-		// A failed add may have left nothing.
-		if _, serr := os.Lstat(dir); addErr != nil && errors.Is(serr, fs.ErrNotExist) {
-			return
-		}
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trialRemoveTimeout)
 		defer cancel()
 		if _, rerr := runGit(rctx, root, hooks, "worktree", "remove", "--force", dir); rerr != nil {
-			err = errors.Join(err, fmt.Errorf("trial merge: the worktree %s was left, remove it yourself: %w", dir, rerr))
+			err = errors.Join(err, leftWorktree(dir, rerr))
 		}
 	}()
-	if addErr != nil {
-		return "", nil, fmt.Errorf("trial merge: add worktree %s: %w", dir, addErr)
-	}
 	if err := checkoutUnfiltered(ctx, dir, hooks); err != nil {
 		return "", nil, fmt.Errorf("trial merge: check out worktree %s: %w", dir, err)
 	}
 
-	if progress != nil {
-		var began time.Time
-		opts.beforeEach = func(c Check) {
+	var began time.Time
+	opts.beforeEach = func(c Check) {
+		if progress != nil {
 			progress(StageStarted{Stage: StageCheck, Argv: slices.Clone(c.Argv)})
-			began = time.Now()
 		}
-		opts.ran = func(c Check, res CheckResult) {
-			progress(StageEnded{Stage: StageCheck, Argv: slices.Clone(c.Argv), Elapsed: time.Since(began), Failed: res.Err != ""})
-		}
+		began = time.Now()
 	}
 	var left error // Why a check left the worktree unusable.
-	opts.afterEach = func(Check) error {
-		left = unchangedByCheck(ctx, dir)
-		return left
+	// The worktree is looked at before the end of the check is told, so that a
+	// check is not said to have passed when it is about to be refused.
+	opts.ran = func(c Check, res CheckResult) {
+		left = unchangedByCheck(ctx, dir, merged)
+		if progress != nil {
+			progress(StageEnded{Stage: StageCheck, Argv: slices.Clone(c.Argv), Elapsed: time.Since(began),
+				Failed: res.Err != "" || left != nil})
+		}
 	}
+	opts.afterEach = func(Check) error { return left }
 	results, err = RunChecks(ctx, dir, checks, opts)
 	// The result of a check that passed but left something says so too.
 	if n := len(results); left != nil && n > 0 && results[n-1].Err == "" {
@@ -183,17 +183,81 @@ func trialMerge(ctx context.Context, root, tip, commit string) (tree, merged str
 	return tree, merged, nil
 }
 
-// unchangedByCheck fails if a tracked file of the worktree at dir differs from
-// HEAD, or there is an untracked one. It is read even when ctx was cancelled.
-func unchangedByCheck(ctx context.Context, dir string) error {
+func leftWorktree(dir string, err error) error {
+	return fmt.Errorf("trial merge: the worktree %s was left, remove it yourself: %w", dir, err)
+}
+
+// removeFailedAdd removes what a failed "git worktree add" of merged at dir left
+// registered, whether or not it made the directory. A failed add proves nothing
+// about who owns dir, so only a registration at merged is removed, or one with no
+// commit yet whose directory holds no files. Any other is another's and is left.
+func removeFailedAdd(ctx context.Context, root string, hooks [][2]string, dir, merged string) error {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trialRemoveTimeout)
+	defer cancel()
+	want, err := realParent(dir)
+	if err != nil {
+		return leftWorktree(dir, err)
+	}
+	out, err := wholeOutput(rctx, root, hooks, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return leftWorktree(dir, err)
+	}
+	var path, head string
+	// Each entry is its lines and then an empty one, all ended by NUL.
+	for _, line := range strings.Split(out, "\x00") {
+		key, value, _ := strings.Cut(line, " ")
+		switch key {
+		case "worktree":
+			path, head = value, ""
+		case "HEAD":
+			head = value
+		case "":
+			if path != dir && path != want {
+				continue
+			}
+			unborn := strings.Trim(head, "0") == ""
+			if head != merged && !(unborn && noFiles(dir)) {
+				return nil
+			}
+			// Twice: an add that was killed leaves its entry locked.
+			if _, err := runGit(rctx, root, hooks, "worktree", "remove", "--force", "--force", path); err != nil {
+				return leftWorktree(dir, err)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// noFiles says whether dir is missing, or holds nothing but a .git file.
+func noFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	return err == nil && (len(entries) == 0 || len(entries) == 1 && entries[0].Name() == ".git" && entries[0].Type().IsRegular())
+}
+
+// unchangedByCheck fails if HEAD of the worktree at dir is not merged, a tracked
+// file differs from it, or there is an untracked one. It is read even when ctx
+// was cancelled.
+func unchangedByCheck(ctx context.Context, dir, merged string) error {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trialRemoveTimeout)
 	defer cancel()
 	off, err := overrides(sctx, dir)
 	if err != nil {
 		return fmt.Errorf("the worktree could not be looked at after the check: %w", err)
 	}
-	// Submodules are not looked into, so that nothing they configure runs.
-	res, err := runGit(sctx, dir, off, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all")
+	head, err := git(sctx, dir, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return fmt.Errorf("the worktree could not be looked at after the check: %w", err)
+	}
+	if head != merged {
+		return fmt.Errorf("the check moved HEAD from %s to %s", merged, head)
+	}
+	// Submodules are not looked into, so that nothing they configure runs. A
+	// changed pointer to one is still reported.
+	res, err := runGit(sctx, dir, off, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty")
 	if err != nil {
 		return fmt.Errorf("the worktree could not be looked at after the check: %w", err)
 	}

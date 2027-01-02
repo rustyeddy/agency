@@ -66,6 +66,17 @@ func wants(t *testing.T, text string, list ...string) {
 
 func TestDevelopRecheckThenMerge(t *testing.T) {
 	p := newMergeRig(t)
+	// Each run of the check adds a line, outside the worktree.
+	ran := filepath.Join(t.TempDir(), "ran")
+	p.checks("sh check.sh", map[string]string{"check.sh": "echo x >> '" + ran + "'\n"})
+	runs := func() int {
+		t.Helper()
+		data, err := os.ReadFile(ran)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(data), "\n")
+	}
 	tip := p.moveMain("other.txt", "x")
 	if _, err := p.merge(); err == nil {
 		t.Fatal("merged on a moved base")
@@ -78,8 +89,11 @@ func TestDevelopRecheckThenMerge(t *testing.T) {
 	if err := execute(context.Background(), []string{"develop", "recheck", p.run.RunID}, &out, &errOut); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
-	wants(t, out.String(), "Commit:       "+p.head, `"main" at `+tip, tip+` "other.txt"`, `"true": passed`, "NOT reviewed")
-	wants(t, errOut.String(), `recheck: check "true" running`+"\n", `recheck: check "true" passed (`)
+	wants(t, out.String(), "Commit:       "+p.head, `"main" at `+tip, tip+` "other.txt"`, `"sh check.sh": passed`, "NOT reviewed")
+	wants(t, errOut.String(), `recheck: check "sh check.sh" running`+"\n", `recheck: check "sh check.sh" passed (`)
+	if n := runs(); n != 1 {
+		t.Fatalf("the check ran %d times", n)
+	}
 	if !slices.Equal(before, p.leftovers()) || len(p.rechecks()) != 1 {
 		t.Errorf("%d records; left %q", len(p.rechecks()), p.leftovers())
 	}
@@ -90,6 +104,9 @@ func TestDevelopRecheckThenMerge(t *testing.T) {
 		t.Fatalf("%v\n%s", err, again)
 	}
 	wants(t, again, "Already rechecked", "nothing was run")
+	if n := runs(); n != 1 {
+		t.Errorf("the second recheck ran the check: %d runs", n)
+	}
 	if !maps.Equal(journal, fileBytes(t, filepath.Join(p.state, "agency", "journal"))) {
 		t.Error("the second recheck wrote something")
 	}
@@ -255,6 +272,26 @@ func TestDevelopMergeRefusesARecheckOfOtherChecks(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	wants(t, err.Error(), "the tip names", "develop the issue again")
+	// Nor does recheck call it a success.
+	out, err = p.recheck()
+	if err == nil || out != "" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	wants(t, err.Error(), "the tip names", "nothing was run", "develop the issue again")
+}
+
+func TestDevelopMergeWithAStaleOriginAfterARecheck(t *testing.T) {
+	p := newMergeRig(t)
+	tip := p.moveMain("other.txt", "x")
+	if out, err := p.recheck(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	p.git("update-ref", "refs/remotes/origin/main", p.run.Plan.Base)
+	out, err := p.merge()
+	if err == nil || out != "" || strings.Contains(err.Error(), "no recorded recheck") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	wants(t, err.Error(), "has moved", tip, "git fetch origin")
 }
 
 func TestDevelopRecheckPublishedRevision(t *testing.T) {

@@ -215,6 +215,17 @@ func TestDevelopPublishPreviewOnAMovedBase(t *testing.T) {
 			if got := strings.Contains(out, "is needed before the merge"); got != (tip != "") || tip != "" && !strings.Contains(out, moved) {
 				t.Errorf("tip %q:\n%s", tip, out)
 			}
+
+			// And the writes, which refused a moved base before.
+			p := publishing(r, run)
+			_, digest, _ := p.preview()
+			out, err = p.publish(digest)
+			if err != nil || !strings.Contains(out, "(opened; a draft)") || len(p.posts()) != 1 {
+				t.Fatalf("%v, %d posts\n%s", err, len(p.posts()), out)
+			}
+			if !strings.Contains(p.refs(), "refs/heads/"+p.branch+" "+p.head+"\n") {
+				t.Errorf("refs:\n%s", p.refs())
+			}
 		})
 	}
 }

@@ -911,7 +911,8 @@ It:
 1. reads GitHub's tip of the default branch, which you must have fetched, and
    refuses if it is the run's base or does not descend from it;
 2. says so, and runs nothing, if this commit already has a recorded recheck with
-   this tip;
+   this tip. It refuses instead if that record does not show that the checks the
+   tip names passed: a record is written once, so develop the issue again;
 3. merges the two locally, without touching a ref, and runs the checks that the
    **tip** names on the result, in a worktree of its own that is removed again.
    They run where the run's own did: in its image, or on the host if the
@@ -923,7 +924,8 @@ It:
 pushed, and there is no `--approve`, as nothing leaves your computer.
 
 Conflicts are named by file. A failed check prints the ends of its output. A
-check also fails if it moves `HEAD`, or leaves a file changed or untracked. After
+check also fails if it moves `HEAD`, or leaves a file or a submodule pointer
+changed, or a file untracked (what is inside a submodule is not looked at). After
 a conflict or a failed check nothing is recorded: develop the issue again on the
 new base. Neither is sent back to the coder. A git configuration that names a
 merge driver (`merge.*.driver`) is refused: a driver is a command, and GitHub

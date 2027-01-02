@@ -528,7 +528,15 @@ func mergeBase(ctx context.Context, local *repo.Repo, name string, l loadedRun, 
 	// A moved default branch is said as such, whether or not it was fetched.
 	var stale *repo.OriginError
 	if errors.As(err, &stale) && stale.GitHubTip != base {
-		return &MovedError{Branch: stale.Branch, Base: base, Tip: stale.GitHubTip}
+		_, found, rerr := recordedRecheck(l.journal, run, m.Commit, stale.GitHubTip)
+		if rerr != nil {
+			return rerr
+		}
+		if !found {
+			return &MovedError{Branch: stale.Branch, Base: base, Tip: stale.GitHubTip}
+		}
+		// It was rechecked with that tip: what is wrong is the checkout's origin.
+		return fmt.Errorf("the default branch %q has moved from %s to %q: %w", stale.Branch, base, stale.GitHubTip, err)
 	}
 	if err != nil {
 		return err

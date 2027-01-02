@@ -43,8 +43,8 @@ type Recheck struct {
 	Already bool
 }
 
-// MovedError is that of a merge where the default branch has moved from the
-// run's base, and no recheck of the commit with it can be used.
+// MovedError is that of a merge or recheck where the default branch has moved
+// from the run's base, and no recheck of the commit with it can be used.
 type MovedError struct {
 	Branch, Base, Tip string
 	// Why says what is wrong with the recorded recheck; empty if there is none.
@@ -188,14 +188,17 @@ func (s Service) Recheck(ctx context.Context, runID string, progress func(develo
 	if err != nil {
 		return none, err
 	}
-	if found {
-		out.RecheckRecord, out.Already = record, true
-		return out, nil
-	}
-
 	checks, _, err := local.ChecksAt(rctx, tip, branch)
 	if err != nil {
 		return none, err
+	}
+	if found {
+		// A record that merge would refuse is no success, and it is written once.
+		if why := passedRecheck(record, branch, checks); why != "" {
+			return none, &MovedError{Branch: branch, Base: base, Tip: tip, Why: why}
+		}
+		out.RecheckRecord, out.Already = record, true
+		return out, nil
 	}
 	worktree, err := newWorktreeDir("", r.Shortcut, run.Plan.Issue)
 	if err != nil {

@@ -56,8 +56,11 @@ func (f *developFlags) recheck(ctx context.Context, runID string, stdout, stderr
 		notMoved *delivery.NotMovedError
 		failed   *delivery.RecheckFailedError
 		conflict *develop.ConflictError
+		unusable *delivery.MovedError
 	)
 	switch {
+	case errors.As(err, &unusable):
+		return fmt.Errorf("%w\nnothing was run: develop the issue again on the new base", err)
 	case errors.As(err, &notMoved):
 		return fmt.Errorf("%w: `%s` needs no recheck", err, f.command("merge", runID))
 	case errors.As(err, &failed):
