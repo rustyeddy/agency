@@ -327,6 +327,18 @@ an earlier step matches no transition.
 pass through a state with `max_visits` or an approval, so that agents cannot
 loop without limit.
 
+A worker step may state how many attempts it has:
+
+```json
+"do": {"worker": "check-links", "attempts": 3}
+```
+
+The number is how often the step may be claimed in all: if a worker's claim
+expires and an attempt is left, the step is offered again. Left out, the step is
+never repeated automatically, which 1 also means. State it only for a step that
+is safe to repeat, because a worker whose claim expired may already have done
+some or all of the work.
+
 The package does not check who sent an event. A host must accept the outcome of
 an approval only from the operator.
 

@@ -321,6 +321,9 @@ func writeWorkflow(b *strings.Builder, w catalog.WorkflowInfo) {
 		for _, outcome := range slices.Sorted(maps.Keys(s.On)) {
 			fmt.Fprintf(b, "    %s -> %s\n", escaped(outcome), escaped(s.On[outcome]))
 		}
+		if s.Do != nil && s.Do.Attempts > 0 {
+			fmt.Fprintf(b, "    attempts: %d\n", s.Do.Attempts)
+		}
 		if s.MaxVisits > 0 {
 			fmt.Fprintf(b, "    max_visits: %d\n", s.MaxVisits)
 		}

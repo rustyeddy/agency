@@ -159,7 +159,7 @@ const (
 	statusStarted actionStatus = "started"
 	statusDone    actionStatus = "done"
 	statusWaiting actionStatus = "waiting" // to be finished from outside
-	statusLost    actionStatus = "lost"    // its last claim expired
+	statusLost    actionStatus = "lost"    // its last claim expired, until settled
 )
 
 type storedAction struct {
@@ -170,13 +170,23 @@ type storedAction struct {
 	Status   actionStatus `json:"status"`
 	Evidence []byte       `json:"evidence"`
 
-	// Digest identifies the completion given to [Runner.Complete] or
-	// [Runner.CompleteClaim].
+	// Digest identifies the completion given to [Runner.Complete],
+	// [Runner.CompleteClaim] or [Runner.Settle].
 	Digest []byte `json:"digest,omitempty"`
 
 	// Claim is the current claim, or the last one of a finished or lost action.
 	Claim    *storedClaim `json:"claim,omitempty"`
 	Attempts int          `json:"attempts,omitempty"` // claims made
+
+	// Settlements are the decisions made when the action was lost, oldest first.
+	Settlements []storedSettlement `json:"settlements,omitempty"`
+}
+
+type storedSettlement struct {
+	By      text      `json:"by"`
+	Reason  text      `json:"reason"`
+	Time    time.Time `json:"time"`
+	Offered bool      `json:"offered"`
 }
 
 type storedClaim struct {

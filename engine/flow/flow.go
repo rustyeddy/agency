@@ -43,11 +43,15 @@ type State struct {
 	Exhausted string            `json:"exhausted,omitempty"` // Entered instead, after MaxVisits.
 }
 
-// Do names who does the step. Exactly one field is set.
+// Do names who does the step. Exactly one of agent, worker and approval is set.
 type Do struct {
 	Agent    string `json:"agent,omitempty"`
 	Worker   string `json:"worker,omitempty"`
 	Approval string `json:"approval,omitempty"`
+
+	// Attempts is how often a worker step may be claimed in all. Zero means that
+	// it is left out: the step is never repeated automatically, as with 1.
+	Attempts int `json:"attempts,omitempty"`
 }
 
 const (
@@ -110,6 +114,7 @@ type writtenDo struct {
 	Agent    json.RawMessage `json:"agent"`
 	Worker   json.RawMessage `json:"worker"`
 	Approval json.RawMessage `json:"approval"`
+	Attempts json.RawMessage `json:"attempts"`
 }
 
 // Agents returns the names of the agents the steps name, sorted and without
@@ -196,6 +201,14 @@ func (d Definition) validateState(name string, w writtenState) error {
 	}
 	if !validName(set[0]) {
 		return fmt.Errorf(": do names %q, which is not a valid name", set[0])
+	}
+	if s.Do.Attempts != 0 || wd.Attempts != nil {
+		switch {
+		case s.Do.Worker == "":
+			return errors.New(": attempts needs a worker")
+		case s.Do.Attempts < 1:
+			return errors.New(": attempts is not positive")
+		}
 	}
 
 	if len(s.On) == 0 {

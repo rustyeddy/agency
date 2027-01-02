@@ -8,7 +8,8 @@
 // calls [Runner.Run]. An action is performed by an [Adapter], or, if its type is
 // declared external, finished by the host with [Runner.Complete]. A worker may
 // first take such an action for a limited time with [Runner.Claim], and then
-// finishes it with [Runner.CompleteClaim]. See
+// finishes it with [Runner.CompleteClaim]. An action that is lost, because its
+// last claim expired, is settled with [Runner.Offer] or [Runner.Settle]. See
 // docs/adr/0007-durable-runner.md.
 package durable
 
@@ -31,7 +32,7 @@ import (
 
 var (
 	// ErrPaused reports that the runner does no more work. A new [Open]
-	// evaluates the cause again.
+	// evaluates the cause again, except that of a lost action, see [ErrLost].
 	ErrPaused = errors.New("durable: runner paused")
 
 	// ErrDefinitionUnavailable is a cause of a pause: the instance was saved by
@@ -58,8 +59,12 @@ var (
 	ErrClaimEnded = errors.New("durable: claim has expired or was replaced")
 
 	// ErrLost is a cause of a pause: the last claim of an action expired and no
-	// attempt is left.
+	// attempt is left. The pause ends, without a new [Open], once every lost
+	// action is settled with [Runner.Offer] or [Runner.Settle].
 	ErrLost = errors.New("durable: the claim of an action expired")
+
+	// ErrNotLost reports a settlement of an action that is not lost.
+	ErrNotLost = errors.New("durable: action is not lost")
 )
 
 // Config describes the instance to open.
@@ -106,7 +111,8 @@ type Config[C any] struct {
 // Events are handled one at a time, in the order accepted. An unfinished action
 // that has an adapter is carried out before the next event is handled; a waiting
 // one, claimed or not, holds up nothing. A pause is held in memory only, except
-// that of a lost action, which follows from the saved state.
+// that of a lost action, which follows from the saved state and lasts until the
+// action is settled.
 type Runner[C any] struct {
 	store    *Store
 	instance string
@@ -149,6 +155,9 @@ type PendingAction struct {
 	// Lost reports that the last claim expired and no attempt is left. Waiting
 	// is then false.
 	Lost bool
+
+	// Settlements are the decisions made when the action was lost, oldest first.
+	Settlements []Settlement
 }
 
 // Status describes an instance.
@@ -390,7 +399,7 @@ func (r *Runner[C]) notify() {
 // refused with an error matching [ErrFinished]. Completions are compared byte for
 // byte. Complete works while an action is running and while the runner is paused.
 // A claimed action gives [ErrClaimed], and a lost one an error matching
-// [ErrLost].
+// [ErrLost]; that one is finished with [Runner.Settle].
 func (r *Runner[C]) Complete(ctx context.Context, actionID string, c Completion) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -452,7 +461,8 @@ func completionDigest(c Completion) []byte {
 // that has an adapter, or handles the oldest event, in that order of preference.
 //
 // A paused runner returns an error matching [ErrPaused]; while an action is lost,
-// it also matches [ErrLost]. If ctx is cancelled and an adapter returns an error,
+// it also matches [ErrLost], and Step goes on once every lost action is settled.
+// If ctx is cancelled and an adapter returns an error,
 // Step returns ctx.Err() without pausing.
 func (r *Runner[C]) Step(ctx context.Context) (progressed bool, err error) {
 	r.stepMu.Lock()
@@ -760,7 +770,7 @@ func (r *Runner[C]) finish(next *snapshot, i int, c Completion) {
 // event, a completed action, a claim or renewal, a timer or the expiry of a
 // claim. It returns nil when ctx is cancelled, and otherwise the error that
 // stopped it, which matches [ErrPaused] if the runner paused or an action is
-// lost.
+// lost. Settling the lost actions does not restart it: the host calls Run again.
 func (r *Runner[C]) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		progressed, err := r.Step(ctx)
@@ -822,7 +832,7 @@ func (r *Runner[C]) Status() Status[C] {
 	for _, a := range r.snap.Actions {
 		if a.Status != statusDone {
 			s.Actions = append(s.Actions, PendingAction{ScheduledAction: r.scheduled(a), Started: a.Status == statusStarted, Waiting: a.Status == statusWaiting,
-				Claim: publicClaim(a), Lost: a.Status == statusLost})
+				Claim: publicClaim(a), Lost: a.Status == statusLost, Settlements: publicSettlements(a)})
 		}
 	}
 	return s
