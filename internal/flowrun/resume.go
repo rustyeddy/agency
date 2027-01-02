@@ -217,7 +217,7 @@ func prepareSaved(ctx context.Context, runID string, first runRecord, o Options)
 	var bundle catalog.Bundle
 	if first.Registered {
 		bundle = first.Bundle.bundle("")
-		err = o.Catalog.Operator.CheckRegistered(bundle)
+		err = refuse(o.Catalog.Operator.CheckRegistered(bundle))
 	} else {
 		i := bundleIndex(o.Catalog, first.Workflow)
 		if i < 0 {
@@ -280,6 +280,7 @@ func (r *runner) resume(runID string, first runRecord, inst *durable.Runner[flow
 	sw := workflow.StartStopwatch(nil)
 	rec := first
 	rec.Bundle, rec.Input, rec.InputStored, rec.Status = nil, nil, false, statusRunning
+	rec.Request = nil // Of revision 1 only.
 	// In an end state there is nothing to carry out, so the session has only its
 	// final record.
 	next := revision + 1

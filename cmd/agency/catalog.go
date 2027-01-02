@@ -56,24 +56,7 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 
 	// load also returns the path of the operator's file it read.
 	load := func() (catalog.Catalog, string, error) {
-		path := file
-		if cmd.PersistentFlags().Changed("catalog") {
-			if path == "" {
-				return catalog.Catalog{}, "", errors.New("--catalog needs a file")
-			}
-		} else {
-			var err error
-			if path, err = catalog.DefaultPath(); err != nil {
-				return catalog.Catalog{}, "", fmt.Errorf("no default catalog, name one with --catalog: %w", err)
-			}
-			// Asked of the file itself: Load also gives fs.ErrNotExist for a
-			// missing bundle. Load reports every other error.
-			if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-				return catalog.Catalog{}, "", fmt.Errorf("no catalog at %s: create it (see docs/catalog.md) or name one with --catalog", path)
-			}
-		}
-		c, err := catalog.Load(path)
-		return c, path, err
+		return loadCatalog(file, cmd.PersistentFlags().Changed("catalog"))
 	}
 	// output writes v as JSON, or else what text builds.
 	output := func(v any, text func(*strings.Builder) error) error {
@@ -228,6 +211,28 @@ func newCatalogCommand(stdout, stderr io.Writer) *cobra.Command {
 		newCatalogResumeCommand(stdout, stderr, load, &asJSON),
 		newCatalogRunsCommand(output))
 	return cmd
+}
+
+// loadCatalog loads the catalog of the --catalog flag, which was given or not,
+// and returns the path of the operator's file it read.
+func loadCatalog(path string, given bool) (catalog.Catalog, string, error) {
+	if given {
+		if path == "" {
+			return catalog.Catalog{}, "", errors.New("--catalog needs a file")
+		}
+	} else {
+		var err error
+		if path, err = catalog.DefaultPath(); err != nil {
+			return catalog.Catalog{}, "", fmt.Errorf("no default catalog, name one with --catalog: %w", err)
+		}
+		// Asked of the file itself: Load also gives fs.ErrNotExist for a
+		// missing bundle. Load reports every other error.
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			return catalog.Catalog{}, "", fmt.Errorf("no catalog at %s: create it (see docs/catalog.md) or name one with --catalog", path)
+		}
+	}
+	c, err := catalog.Load(path)
+	return c, path, err
 }
 
 // readRoleCost reads what the journal in dir recorded under a role, over all

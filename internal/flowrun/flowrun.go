@@ -152,6 +152,7 @@ func (r *runner) begin() (session, error) {
 	rec := r.runRecord(id, sw)
 	first := rec
 	first.Bundle, first.Input, first.InputStored = saveBundle(r.bundle), r.o.Input, r.inputStored
+	first.Request = r.request
 	if err := r.append("run", id, 1, sw.Started, first); err != nil {
 		return session{}, err
 	}
@@ -195,7 +196,9 @@ type runner struct {
 	content content.Store
 	// inputStored says that the run's input is a reference.
 	inputStored bool
-	session     *repo.Session // Nil without a repository.
+	// request is kept by the first record; nil unless StartOnce begins the run.
+	request *requestRecord
+	session *repo.Session // Nil without a repository.
 	// cause is the error of an adapter, which the durable runner wraps in its
 	// own texts.
 	cause error
@@ -259,9 +262,16 @@ func (w *watched) err() error {
 // prepare does everything that can refuse a run, before anything is written to
 // the journal or a model is called. pin says which commit of the checkout to
 // read; without one it is the default branch's. The caller calls cleanup, also
-// on error.
+// on error. Its errors match ErrRefused, unless they are of the journal or of
+// the context.
 func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Options) (_ *runner, cleanup func(), err error) {
 	cleanup = func() {}
+	journaling := false
+	defer func() {
+		if !journaling && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			err = refuse(err)
+		}
+	}()
 	r := &runner{o: o, bundle: bundle, content: content.New(filepath.Join(o.Journal, contentDir))}
 	states := r.bundle.Workflow.States
 	approval := false
@@ -334,6 +344,7 @@ func prepare(ctx context.Context, o Options, bundle catalog.Bundle, pin repo.Opt
 			r.tools[id] = r.session.Observe(id, fn)
 		}
 	}
+	journaling = true
 	files, err := journal.Open(o.Journal)
 	if err != nil {
 		return nil, cleanup, err

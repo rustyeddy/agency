@@ -249,8 +249,10 @@ resume, pause until it is restored or an explicit migration is approved.
   execution. A caller-supplied event name cannot establish identity or grant
   authority. The CLI collects operator input; embedded hosts provide their
   own approval interface.
-- `agency serve` stays dry-run only, unauthenticated and loopback by default.
-  Remote execution requires a separate authorization design.
+- `agency serve` is dry-run, unauthenticated and loopback by default. With
+  `--execute` it [runs workflows](architecture.md#executing-workflows) for local
+  clients that hold its token. Remote execution requires a separate
+  authorization design.
 
 ## Migration from the current Go implementation
 

@@ -60,7 +60,7 @@ func (h *Host) Register(ctx context.Context, bundle []byte) (ref WorkflowRef, cr
 	defer h.calls.Done()
 	b, err := catalog.DecodeBundle(bytes.NewReader(bundle))
 	if err != nil {
-		return none, false, err
+		return none, false, refuse(err)
 	}
 	ref = WorkflowRef{ID: b.Workflow.ID, Version: b.Workflow.Version}
 	if err := h.checkRegistered(b); err != nil {
@@ -121,9 +121,9 @@ func sameJSON(a, b []byte) (bool, error) {
 // not.
 func (h *Host) checkRegistered(b catalog.Bundle) error {
 	if bundleIndex(h.o.Catalog, b.Workflow.ID) >= 0 {
-		return fmt.Errorf("workflow %q: %w", b.Workflow.ID, ErrReserved)
+		return refuse(fmt.Errorf("workflow %q: %w", b.Workflow.ID, ErrReserved))
 	}
-	return h.o.Catalog.Operator.CheckRegistered(b)
+	return refuse(h.o.Catalog.Operator.CheckRegistered(b))
 }
 
 // readWorkflow reads a registered version and when it was registered. Its error
@@ -229,5 +229,5 @@ func (h *Host) StartRegistered(ctx context.Context, ref WorkflowRef, input json.
 	if err := h.checkRegistered(b); err != nil {
 		return "", err
 	}
-	return h.start(ctx, b, true, input)
+	return h.start(ctx, b, true, input, nil)
 }

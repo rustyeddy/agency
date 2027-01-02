@@ -120,9 +120,11 @@ abandon can undo an external write.
   pins in both modes. An arbitrary event claiming approval conveys no authority.
   Remote clients cannot upload callbacks, executable commands or credentials
   as workflow definitions.
-- Today's `agency serve` remains dry-run only, unauthenticated and loopback by
-  default. Enabling remote execution requires an approved security design.
-  The choice between a subcommand and a separate daemon binary remains open.
+- Today's `agency serve` is dry-run, unauthenticated and loopback by default.
+  [`agency serve --execute`](architecture.md#executing-workflows)
+  ([ADR 0008](adr/0008-external-workflows.md)) runs workflows for local clients:
+  it listens on loopback only and needs a token. Listening on other addresses
+  requires an approved security design.
 
 ## Delivery and verification
 

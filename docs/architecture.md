@@ -27,12 +27,12 @@ CLI (cmd/agency)   internal/transport (HTTP)   MCP (future)
 
 | Package | Role |
 | --- | --- |
-| `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `catalog` lists and shows the workflow catalog, and `catalog run` runs one of its workflows through `internal/flowrun`. `develop` does not use the engine or the service. `plan TARGET` uses `internal/planner` to write a plan and `internal/delivery` to post it. |
+| `cmd/agency` | The commands: flags, questions and output, wired to the packages below. Commands: `validate`, `plan`, `run`, `serve`, `metrics`, `resolve`, `develop`, `version`. `catalog` lists and shows the workflow catalog, and `catalog run` runs one of its workflows through `internal/flowrun`. `serve --execute` puts the `Host` of `internal/flowrun` behind the [HTTP API](#http-api). `develop` does not use the engine or the service. `plan TARGET` uses `internal/planner` to write a plan and `internal/delivery` to post it. |
 | `internal/workflow` | Configuration types and validation, file-backed skill loading, and the engine: workflow ordering, per-agent tool allowlists, dry-run permissions, stop semantics and the `Observer` hook. |
 | `internal/catalog` | Loads workflow bundles (state machine, agents, skills) and checks them against the operator's file. Also reads a bundle given as one JSON value, to be registered. The operator's file may set a [daily cap](catalog.md#daily-cap) on hosted runs. Runs nothing; `agency catalog` lists and shows it. See [catalog.md](catalog.md). |
-| `internal/flowrun` | Runs one workflow of the catalog, its agents and approvals, on the model runtime and `engine/durable`, journals every step, and lists and resumes saved runs. It asks and prints nothing; `agency catalog run`, `runs` and `resume` do. Its `Host` owns many runs in one process, takes the decisions of their approvals, and offers their worker steps to workers, which claim them and report, while the operator settles one whose worker disappeared. It also keeps [registered workflows](catalog.md#registered-workflows) and starts runs of them; no command offers it yet. With a [daily cap](catalog.md#daily-cap), it adds up what its runs used on the day, from their `model_call` records, and starts no agent step once the cap is reached. |
+| `internal/flowrun` | Runs one workflow of the catalog, its agents and approvals, on the model runtime and `engine/durable`, journals every step, and lists and resumes saved runs. It asks and prints nothing; `agency catalog run`, `runs` and `resume` do. Its `Host` owns many runs in one process, takes the decisions of their approvals, and offers their worker steps to workers, which claim them and report, while the operator settles one whose worker disappeared. It also keeps [registered workflows](catalog.md#registered-workflows) and starts runs of them. A start with a request ID begins one run however often it is asked. A journal has one `Host` at a time. `agency serve --execute` offers it over HTTP; workers, approvals, resuming and settling are not offered yet. With a [daily cap](catalog.md#daily-cap), it adds up what its runs used on the day, from their `model_call` records, and starts no agent step once the cap is reached. |
 | `internal/service` | The application boundary for workflow use cases. `Open` builds the runtime, the tools, the journal and the engine from the configuration. It knows nothing about transports. |
-| `internal/transport` | HTTP handler over the service, and the HTTP server loop. Transports must not bypass the service. |
+| `internal/transport` | The HTTP handlers and the server loop: the dry-run API over the service, and the executing API over the `Host` of `internal/flowrun`, with its token. Transports must not bypass these. |
 | `internal/model` | `workflow.Runtime` on real LLM providers: limits, retries, the tool loop, strict output validation, per-call and per-tool-call journaling. |
 | `internal/repo` | The `--repo` target: identity, `.agency.json` settings and instructions read from the base commit, pull request pinning through `gh`, and the end-of-run check. See [sdlc.md](sdlc.md). It also holds the GitHub reads that `agency develop` uses. Its `Push` and `CreateDraft`, used only by an approved `agency develop publish`, and `MarkReady` and `MergePull`, used only by an approved `agency develop merge`, are the module's only writes to GitHub; `PullFastForward`, of the same command, is its only write to the checkout. None of them is a tool. |
 | `internal/target` | The operator's repository map (`~/.config/agency/repos.json`) and resolving `example 72` or a GitHub URL to one confirmed target. Read-only. |
@@ -97,8 +97,8 @@ The engine hands a runtime a `CallTool` function, the only way to run a tool.
 It refuses (wrapping `workflow.ErrToolRefused`) every call in dry-run mode,
 every tool the agent did not declare, and every tool with no registered
 implementation. `agency run --runtime model` registers the command tools;
-dry-run and `serve` register none, so no tool ever executes there, and no
-executable has to exist.
+dry-run and `serve` without `--execute` register none, so no tool ever executes
+there, and no executable has to exist.
 
 ### The model loop
 
@@ -252,8 +252,9 @@ calls `Answer` yet.
 
 ## HTTP API
 
-`agency serve` listens on `127.0.0.1:8090` by default and always uses the
-dry-run runtime. It has no authentication, so keep it on a loopback address.
+`agency serve` listens on `127.0.0.1:8090` by default. Without `--execute` it
+uses the dry-run runtime. It then has no authentication, so keep it on a
+loopback address.
 
 | Request                                                              | Response                                                                                        |
 |----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------|
@@ -261,7 +262,83 @@ dry-run runtime. It has no authentication, so keep it on a loopback address.
 | `GET /api/manager/{agents,skills,tools,workflows}`                   | The configured catalog.                                                                         |
 | `POST /api/manager/runs` with `{"workflow":"...","objective":"..."}` | The run, synchronously (one minute limit). Unknown workflow: 404. Failed run: 500 with the run. |
 
-Runs are not retained by the server, and `serve` opens no journal.
+Without `--execute`, runs are not retained by the server, and `serve` opens no
+journal.
+
+### Executing workflows
+
+```
+agency serve --execute --journal DIR [--catalog FILE] [--listen ADDR] [--max-agents N]
+```
+
+This serves the `Host` of `internal/flowrun`, so that a program in any language
+can register workflows, start runs and look at them. **Its runs call real
+models, which can cost money.** It is refused unless the operator's file sets a
+[daily cap](catalog.md#daily-cap). It listens on loopback only: any other
+address is refused, also one without a host such as `:8090`. `--config` is not
+used. A journal has one such server at a time. On a signal the server stops, then
+the host closes, and the next start carries on with the unfinished runs.
+
+**Token.** It is in `agency/serve/token` under `$XDG_STATE_HOME` or
+`~/.local/state`, and the log names the file. It is made, with mode 0600, if
+there is none, and kept over restarts. To change it, delete the file and start
+`serve` again. A file that is a symlink, is not yours, is open to your group or
+others, or does not hold one token of at least 26 letters or digits is refused.
+
+**Every request** needs a `Host` header naming `localhost` or a loopback address,
+and must have no `Origin` header (else 403): no web page uses this API, and there
+are no CORS headers. All but `GET /api/health` need
+`Authorization: Bearer TOKEN` (else 401).
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/health` | `{"ok":true,"mode":"execute"}` |
+| `GET /api/v1/workflows` | `{"workflows":[...]}`: those of the catalog and the registered ones. |
+| `POST /api/v1/workflows` with a [bundle](catalog.md#registered-workflows) of at most 1 MiB | 201 if new, 200 if it was there: `{"id","version","created"}` |
+| `GET /api/v1/runs` | `{"runs":[...]}` |
+| `POST /api/v1/runs` | 201 if new, with `Location`; 200 if repeated: the run. |
+| `GET /api/v1/runs/{id}` | The run with `input`, `outputs`, and `approval` and `work` if it has them. |
+| `GET /api/v1/usage` | What was used today against the daily cap. |
+
+A start is one JSON object:
+
+```json
+{"request_id": "article-42", "workflow": {"id": "article", "version": "1"}, "input": {}}
+```
+
+`request_id` is required: 1 to 63 letters, digits, `.`, `_` or `-`, the first a
+letter or digit. A client that got no answer sends the same request again and
+gets the same run, also after a restart. The same ID with another workflow,
+version or input (white space aside) is refused; a request that was refused
+leaves no trace, and its ID can be used again. The version is always named.
+`input` is optional and at most 10 MiB. A run that began and failed at once is a
+run: 201, with its status.
+
+`approval` and `work` have `name`, `state`, `step` and `outcomes`. `work` adds
+`attempts`, `lost` and, while it is claimed, `worker` and `expires`. Neither
+holds a claim token.
+
+Errors are `{"error":"..."}`:
+
+| Code | When |
+| --- | --- |
+| 400 | The body of a start is not the JSON expected. |
+| 401 | The token is missing or wrong. |
+| 403 | The `Host` header is not local, or there is an `Origin` header. |
+| 404 | No such workflow, version, run or path. |
+| 405 | Wrong method. |
+| 409 | The ID is the catalog's, the version is registered with other content, or the request ID was used for another request. |
+| 413 | The body or input is too large. |
+| 422 | Refused by the rules. |
+| 500 | Anything else. The cause is in the log. |
+| 503 | The host is closing. |
+
+```sh
+TOKEN=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/agency/serve/token")
+curl -sS http://127.0.0.1:8090/api/v1/runs \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"request_id":"article-42","workflow":{"id":"article","version":"1"},"input":"Rust and Go"}'
+```
 
 Adding an MCP transport should expose the same service operations rather than
 a parallel workflow engine.
