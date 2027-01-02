@@ -66,32 +66,50 @@ func TestRunTrialAfterAFailedAdd(t *testing.T) {
 		t.Fatal(err)
 	}
 	const theirs = `"$real" worktree add -q --detach "$dir" "$other" && echo x > "$dir/theirs.txt"`
+	// Another's add that has not yet set its HEAD.
+	const unborn = `"$real" "$@"; echo 'ref: refs/heads/none' > "$("$real" -C "$dir" rev-parse --absolute-git-dir)/HEAD"`
 	for name, c := range map[string]struct {
 		add  string // What "git worktree add" does before it fails.
-		kept bool
+		same bool   // Another's is at a trial merge of the same two commits.
+		kept string // A file of the directory that must be left.
+		want string // More that the error says.
 	}{
 		"registered, with the directory":    {add: `"$real" "$@"`},
 		"registered, without the directory": {add: `"$real" "$@"; rm -rf "$dir"`},
-		"another's worktree":                {add: theirs, kept: true},
+		"another's worktree":                {add: theirs, kept: "theirs.txt"},
+		"another's trial of the same two":   {add: theirs, same: true, kept: "theirs.txt"},
+		"no commit yet":                     {add: unborn, kept: ".git", want: "was left"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			trial := newTrial(t)
 			before := worktrees(t, trial.Checkout)
 			bin := t.TempDir()
-			write(t, filepath.Join(bin, "git"), "#!/bin/sh\nreal='"+gitPath+"'\ndir='"+trial.Dir+"'\nother='"+trial.Tip+"'\n"+
-				`if [ "$1 $2" = "worktree add" ]; then
+			// The dates are fixed, as of two trials in the same second.
+			fake := func(other string) {
+				write(t, filepath.Join(bin, "git"), "#!/bin/sh\nreal='"+gitPath+"'\ndir='"+trial.Dir+"'\nother='"+other+"'\n"+
+					`export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
+if [ "$1 $2" = "worktree add" ]; then
 `+c.add+`
 exit 1
 fi
 exec "$real" "$@"
 `, 0o755)
+			}
+			fake(trial.Tip)
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if c.same {
+				_, merged, err := trialMerge(context.Background(), trial.Checkout, trial.Tip, trial.Commit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fake(merged)
+			}
 			_, _, err := RunTrial(context.Background(), trial, []Check{{Argv: []string{"true"}}}, CheckOptions{Host: true}, nil)
-			if err == nil || !strings.Contains(err.Error(), "add worktree") {
+			if err == nil || !strings.Contains(err.Error(), "add worktree") || !strings.Contains(err.Error(), c.want) {
 				t.Fatal(err)
 			}
-			if c.kept {
-				if _, err := os.Stat(filepath.Join(trial.Dir, "theirs.txt")); err != nil {
+			if c.kept != "" {
+				if _, err := os.Stat(filepath.Join(trial.Dir, c.kept)); err != nil {
 					t.Errorf("another's file: %v", err)
 				}
 				return

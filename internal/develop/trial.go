@@ -5,6 +5,7 @@ package develop
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -172,7 +173,15 @@ func trialMerge(ctx context.Context, root, tip, commit string) (tree, merged str
 		who = append(who, [2]string{role + ".name", "agency"}, [2]string{role + ".email", "agency@localhost"})
 	}
 	who = append(who, [2]string{"commit.gpgSign", "false"}, [2]string{"i18n.commitEncoding", "UTF-8"})
-	res, err = runGit(ctx, root, who, "commit-tree", tree, "-p", tip, "-p", commit, "-m", "agency: trial merge of "+commit+" into "+tip)
+	// The nonce makes the commit this call's own: two trials of the same two in
+	// the same second would otherwise make one commit, and removeFailedAdd could
+	// not tell their worktrees apart.
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", "", fmt.Errorf("trial merge: %w", err)
+	}
+	res, err = runGit(ctx, root, who, "commit-tree", tree, "-p", tip, "-p", commit,
+		"-m", fmt.Sprintf("agency: trial merge of %s into %s\n\nTrial: %x", commit, tip, nonce))
 	if err != nil {
 		return "", "", fmt.Errorf("trial merge: %w", err)
 	}
@@ -189,8 +198,9 @@ func leftWorktree(dir string, err error) error {
 
 // removeFailedAdd removes what a failed "git worktree add" of merged at dir left
 // registered, whether or not it made the directory. A failed add proves nothing
-// about who owns dir, so only a registration at merged is removed, or one with no
-// commit yet whose directory holds no files. Any other is another's and is left.
+// about who owns dir, so only a registration at merged, which no other call
+// makes, is removed. One with no commit yet may be this call's or another's add
+// still running: it is left, and the error says so. Any other is another's.
 func removeFailedAdd(ctx context.Context, root string, hooks [][2]string, dir, merged string) error {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trialRemoveTimeout)
 	defer cancel()
@@ -215,8 +225,10 @@ func removeFailedAdd(ctx context.Context, root string, hooks [][2]string, dir, m
 			if path != dir && path != want {
 				continue
 			}
-			unborn := strings.Trim(head, "0") == ""
-			if head != merged && !(unborn && noFiles(dir)) {
+			if strings.Trim(head, "0") == "" {
+				return fmt.Errorf("trial merge: the worktree %s is registered with no commit yet and was left; check that no other run is using it before removing it", dir)
+			}
+			if head != merged {
 				return nil
 			}
 			// Twice: an add that was killed leaves its entry locked.
@@ -227,15 +239,6 @@ func removeFailedAdd(ctx context.Context, root string, hooks [][2]string, dir, m
 		}
 	}
 	return nil
-}
-
-// noFiles says whether dir is missing, or holds nothing but a .git file.
-func noFiles(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return true
-	}
-	return err == nil && (len(entries) == 0 || len(entries) == 1 && entries[0].Name() == ".git" && entries[0].Type().IsRegular())
 }
 
 // unchangedByCheck fails if HEAD of the worktree at dir is not merged, a tracked
